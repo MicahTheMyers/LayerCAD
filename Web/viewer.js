@@ -224,6 +224,8 @@ function startViewer() {
     let buildCameraOrigin = [0,0,0], viewRadius = 1;
     let cameraPan = [0,0,0], touchGesture = null;
     let selectedDetail = null, choosingSketchPlane = false;
+    const selectedElements = new Map();
+    let multiSelectEnabled = false;
     const dot = (a,b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
     const subtract = (a,b) => a.map((value,i) => value - b[i]);
     function cameraRows() {
@@ -299,7 +301,9 @@ function startViewer() {
         bindGeometry(buffer);
         const range = selectedDrawing >= 0 ? drawingRanges[selected]?.[selectedDrawing] :
             drawingRanges[selected]?.length > 1 ? null : partRanges[selected];
-        const activeRanges = selectedParts.size ? [...selectedParts].map(index => partRanges[index]) :
+        const activeRanges = selectedElements.size ? [...selectedElements.values()]
+            .filter(item => item.profile >= 0).map(item => drawingRanges[item.index]?.[item.profile]) :
+            selectedParts.size ? [...selectedParts].map(index => partRanges[index]) :
             selectedDetail ? [] : [range];
         const highlights = [...outsideRanges.filter(item => !activeRanges.includes(item)).map(range => [range,[1,.51,.26]]),
             ...activeRanges.filter(item => item?.[1] > item?.[0]).map(range => [range,[1,.75,.53]])]
@@ -530,8 +534,10 @@ function startViewer() {
                     const item = document.createElement("button");
                     item.className = "drawing-row";
                     item.textContent = drawing < count ? `Profile ${drawing + 1}` : `Path ${drawing - count + 1}`;
-                    item.setAttribute("aria-pressed", index === selected && drawing === selectedDrawing);
-                    item.onclick = () => selectPart(index,drawing);
+                    item.setAttribute("aria-pressed",selectedElements.size ?
+                        selectedElements.has(selectionKey(index,drawing)) : index === selected && drawing === selectedDrawing);
+                    item.onclick = event => event.ctrlKey || event.metaKey || multiSelectEnabled ?
+                        toggleElement(index,drawing,null) : selectPart(index,drawing);
                     section.append(item);
                 }
             });
@@ -573,6 +579,7 @@ function startViewer() {
         upload(result.triangles, result.sketchTriangles, result.ranges, result.drawings);
         project = next;
         selectedParts.clear();
+        selectedElements.clear();
         extrudeFace = selectedDetail = null;
         uploadPlate();
         refreshParts();
@@ -692,6 +699,44 @@ function startViewer() {
                 .map(item => item.SketchId === step.Id ? { ...item,SketchId:undefined,SketchProfileIndex:undefined } : item);
             return assignFeatureIds(result,step.Id);
         }
+        if (type === "batch-extrude") {
+            const { Distance:distance,Operation:operation,Sources:sources } = args;
+            if (!(Math.abs(distance) >= .01 && Math.abs(distance) <= 10000))
+                throw new Error("Enter an extrusion distance between 0.01 and 10,000 mm.");
+            const resolved = sources.map(source => {
+                if (source.Target) {
+                    const body = parts[featureIndex(parts,source.Target)];
+                    const face = replayPlanarFace(body,source.Point,source.Frame);
+                    return { source,part:{ ...faceExtrusionSource(face,body),SketchId:step.Id },profile:0 };
+                }
+                const sketch = parts[featureIndex(parts,source.Sketch)];
+                if (!sketchProfiles(sketch)[source.Profile]) throw new Error("A selected sketch profile is missing.");
+                return { source,part:sketch,profile:source.Profile };
+            });
+            if (operation !== "add")
+                return assignFeatureIds(applyExtrusionTools(parts,resolved.map(({ part,profile }) =>
+                    extrusionTriangles(part,profile,distance)),operation),step.Id);
+            let result = [...parts];
+            const faceCounts = new Map();
+            for (const { source } of resolved) if (source.Target)
+                faceCounts.set(source.Target,(faceCounts.get(source.Target) ?? 0)+1);
+            for (const { source,part,profile } of resolved) {
+                if (!source.Target) {
+                    const index = featureIndex(result,source.Sketch);
+                    if (!result[index].SketchId) result[index] = { ...result[index],SketchId:source.Link };
+                    result = extrudeSketch(result,index,distance,"add",-1,profile);
+                    continue;
+                }
+                const index = featureIndex(result,source.Target);
+                const extended = faceCounts.get(source.Target) === 1 ? extendRegularBody(result[index],part,distance) : null;
+                if (extended) result[index] = extended;
+                else {
+                    const count = result.length;
+                    result = extrudeSketch([...result,part],count,distance,"add",index,0).slice(0,count);
+                }
+            }
+            return assignFeatureIds(result,step.Id);
+        }
         if (type === "move" || type === "visibility" || type === "delete") {
             const indices = new Set(args.Targets.map(id => featureIndex(parts,id)));
             const removedSketches = new Set(parts.filter((part,i) => indices.has(i) &&
@@ -799,6 +844,7 @@ function startViewer() {
                 ];
             }
             case "extrude":
+            case "batch-extrude":
             case "face-extrude": return [["Distance","Distance",args.Distance],
                 ["Operation","Operation",args.Operation,true,[["add","Add"],["cut","Cut"],["merge","Merge"]]]];
             case "combine": return [["Operation","Operation",args.Operation,true,
@@ -948,6 +994,7 @@ function startViewer() {
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
     const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
     function selectPart(index,drawing = -1, toggle = false) {
+        selectedElements.clear();
         extrudeFace = selectedDetail = null;
         if (toggle) {
             if (!selectedParts.size && selected >= 0) selectedParts.add(selected);
@@ -961,6 +1008,33 @@ function startViewer() {
             selectedDrawing = drawing;
         }
         showWholeObjectReadout();
+        refreshParts();
+    }
+    function selectionKey(index,profile,detail = null) {
+        if (profile >= 0) return index + ":profile:" + profile;
+        const key = values => values.map(value => Math.round(value*1e5)).join(",");
+        if (detail.kind === "Corner") return index + ":corner:" + key(detail.point);
+        if (detail.kind === "Face") return index + ":face:" + key(worldPoint(detail.face.Center)) +
+            ":" + key(worldPoint(detail.face.Frame.Horizontal)) + ":" + key(worldPoint(detail.face.Frame.Vertical));
+        const edges = detail.edges.map(edge => edge.map(key).sort().join("/")).sort();
+        return index + ":edge:" + edges.join(";");
+    }
+    function toggleElement(index,profile,detail) {
+        if (!selectedElements.size && selected >= 0 && (selectedDrawing >= 0 || selectedDetail)) {
+            selectedElements.set(selectionKey(selected,selectedDrawing,selectedDetail),
+                { index:selected,profile:selectedDrawing,detail:selectedDetail });
+        }
+        const key = selectionKey(index,profile,detail);
+        if (selectedElements.has(key)) selectedElements.delete(key);
+        else selectedElements.set(key,{ index,profile,detail });
+        const active = [...selectedElements.values()].at(-1);
+        selectedParts.clear();
+        selected = active?.index ?? -1;
+        selectedDrawing = active?.profile ?? -1;
+        selectedDetail = active?.detail ?? null;
+        extrudeFace = null;
+        setSelectionReadout(null);
+        status.textContent = selectedElements.size ? `${selectedElements.size} elements selected.` : "Selection cleared.";
         refreshParts();
     }
     function extrudeSketch(parts, sketchIndex, distance, operation, bodyIndex = -1, profileIndex = -1) {
@@ -996,8 +1070,11 @@ function startViewer() {
             }
             return [...parts, ...prisms];
         }
+        return applyExtrusionTools(parts,prisms.map(solidMesh),operation);
+    }
+    function applyExtrusionTools(parts,profilesToApply,operation) {
+        if (operation !== "cut" && operation !== "merge") throw new Error("Choose Cut or Merge.");
         if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
-        const profilesToApply = prisms.map(solidMesh);
         if (operation === "cut") {
             let changed = false;
             const result = parts.flatMap(part => {
@@ -1760,6 +1837,12 @@ function startViewer() {
         return canExtrude(part) && profileIndex >= 0 && profileIndex < count ? { part, profileIndex } : null;
     }
     function batchExtrudeSources() {
+        if (selectedElements.size) return [...selectedElements.values()].flatMap(({ index,profile,detail }) => {
+            const part = project.Parts[index];
+            if (detail?.kind === "Face")
+                return [{ part:faceExtrusionSource(detail.face,part),profileIndex:0,body:part }];
+            return sketchProfiles(part)[profile] ? [{ part,profileIndex:profile }] : [];
+        });
         if (selectedParts.size < 2) return [];
         return [...selectedParts].flatMap(index => {
             const part = project.Parts[index];
@@ -1767,27 +1850,47 @@ function startViewer() {
                 sketchProfiles(part).map((_,profileIndex) => ({ part,profileIndex })) : [];
         });
     }
+    function extrusionTriangles(part,profileIndex,distance) {
+        const profile = sketchProfiles(part)[profileIndex].map(({X,Y}) => [X,Y]);
+        return extrudeProfile(profile,Math.abs(distance)).map(triangle =>
+            triangle.map(([x,y,z]) => modelPoint(part,[x,y,z+Math.min(0,distance)])));
+    }
     function updateExtrudePreview() {
         if (holeOpen() || bevelOpen()) return;
         extrusionPreview = null;
-        const distance = readLength(byId("build-extrude-distance"));
-        const batch = batchExtrudeSources(), target = buildExtrudeSource();
-        const sources = batch.length ? batch : target ? [target] : [];
-        if (!extrudePanel.hidden && sources.length && Math.abs(distance) >= 0.01 && Math.abs(distance) <= 10000) {
-            const triangles = [];
-            let start, end;
-            for (const { part,profileIndex } of sources) {
-                const profile = sketchProfiles(part)[profileIndex].map(({X,Y}) => [X,Y]);
-                for (const triangle of extrudeProfile(profile,Math.abs(distance)))
-                    triangles.push(triangle.map(([x,y,z]) => modelPoint(part,[x,y,z + Math.min(0,distance)])));
-                const center = profile.reduce(([x,y],[u,v]) => [x+u/profile.length,y+v/profile.length],[0,0]);
-                start ??= modelPoint(part,[...center,0]);
-                end ??= modelPoint(part,[...center,distance]);
+        if (!extrudePanel.hidden) {
+            const error = byId("extrude-error");
+            error.textContent = "";
+            try {
+                const distance = readLength(byId("build-extrude-distance"));
+                const batch = batchExtrudeSources(), target = selectedElements.size ? null : buildExtrudeSource();
+                const sources = batch.length ? batch : target ? [target] : [];
+                if (!selectedElements.size && !sources.length && selectedDetail?.kind === "Face")
+                    throw new Error("Choose a face with one closed boundary.");
+                const targetLabel = batch.length ? extrusionSelectionLabel(batch) : target ?
+                    target.part.Name + (sketchProfiles(target.part).length > 1 ? ` · Profile ${target.profileIndex+1}` : "") : "";
+                byId("extrude-target").textContent = targetLabel || "Select a closed drawing or a planar face.";
+                byId("apply-extrude").disabled = !sources.length;
+                if (sources.length && Math.abs(distance) >= .01 && Math.abs(distance) <= 10000) {
+                    const { part,profileIndex } = sources[0];
+                    const profile = sketchProfiles(part)[profileIndex];
+                    const center = profile.reduce(([x,y],point) =>
+                        [x+point.X/profile.length,y+point.Y/profile.length],[0,0]);
+                    setToolPreview(sources.flatMap(source => extrusionTriangles(source.part,source.profileIndex,distance)),
+                        modelPoint(part,[...center,0]),modelPoint(part,[...center,distance]),
+                        byId("build-extrude-operation").value === "Cut");
+                }
+            } catch (failure) {
+                error.textContent = failure.message;
+                byId("apply-extrude").disabled = true;
             }
-            setToolPreview(triangles,start,end,
-                byId("build-extrude-operation").value === "Cut");
         }
         redraw();
+    }
+    function extrusionSelectionLabel(sources) {
+        const faces = sources.filter(source => source.body).length, profiles = sources.length-faces;
+        return [faces ? `${faces} selected ${faces === 1 ? "face" : "faces"}` : "",
+            profiles ? `${profiles} selected sketch ${profiles === 1 ? "profile" : "profiles"}` : ""].filter(Boolean).join(" + ");
     }
     function setToolPreview(triangles, origin, end, cut, bevel = false) {
         let radius = 0;
@@ -1874,14 +1977,7 @@ function startViewer() {
     byId("build-extrude-distance").oninput = updateExtrudePreview;
     byId("build-extrude-operation").onchange = updateExtrudePreview;
     function updateExtrudeTarget() {
-        const source = buildExtrudeSource();
-        const batch = batchExtrudeSources();
-        const target = batch.length ? `${batch.length} selected sketch profiles` :
-            source ? source.part.Name + (sketchProfiles(source.part).length > 1 ?
-            ` · Profile ${source.profileIndex + 1}` : "") : "";
         byId("extrude-part").setAttribute("aria-pressed", !extrudePanel.hidden);
-        byId("extrude-target").textContent = target || "Select a closed drawing or a planar face.";
-        byId("apply-extrude").disabled = !target;
         updateExtrudePreview();
     }
     function closeExtrude() {
@@ -1996,9 +2092,13 @@ function startViewer() {
                 targets.append(polygon);
             }
         }
-        if (!editor.hidden || !selectedDetail) return;
+        if (!editor.hidden) return;
         const project = screenProjector(frame,width,height);
-        const { kind, point, edges } = selectedDetail;
+        const details = selectedElements.size ? [...selectedElements.values()].map(item => item.detail).filter(Boolean) :
+            selectedDetail ? [selectedDetail] : [];
+        for (const detail of details) drawSelectedDetail(overlay,project,detail);
+    }
+    function drawSelectedDetail(overlay,project,{ kind,point,edges }) {
         if (point) {
             const dot = document.createElementNS(svgNamespace,"circle");
             const [x,y] = project(point);
@@ -2034,7 +2134,7 @@ function startViewer() {
         pickingFace = false;
         extrudePanel.hidden = false;
         byId("extrude-error").textContent = "";
-        if (selectedDetail?.kind === "Face") {
+        if (!selectedElements.size && selectedDetail?.kind === "Face") {
             try { extrudeFace = faceExtrusionSource(selectedDetail.face, project.Parts[selected]); }
             catch (error) { byId("extrude-error").textContent = error.message; }
         }
@@ -2049,13 +2149,16 @@ function startViewer() {
             const distance = readLength(byId("build-extrude-distance"));
             const operation = byId("build-extrude-operation").value.toLowerCase();
             const batch = batchExtrudeSources();
+            if (selectedElements.size && !batch.length) throw new Error("Select a closed drawing or a planar face.");
             if (batch.length) {
-                if (!commitSketchExtrusion(batch,distance,operation)) {
+                const hasFaces = batch.some(source => source.body);
+                if (!(hasFaces || batch.length > 1 ? commitBatchExtrusion(batch,distance,operation) :
+                    commitSketchExtrusion(batch,distance,operation))) {
                     errorText.textContent = status.textContent;
                     return;
                 }
                 closeExtrude();
-                status.textContent = `Extruded ${batch.length} profiles · ${shownLength(distance)} ${units} · ${operation}`;
+                status.textContent = `Extruded ${batch.length} ${batch.length === 1 ? "region" : "regions"} · ${shownLength(distance)} ${units} · ${operation}`;
                 return;
             }
             const target = buildExtrudeSource();
@@ -2081,6 +2184,14 @@ function startViewer() {
             status.textContent = `Extruded ${shownLength(distance)} ${units} · ${operation}`;
         } catch (error) { errorText.textContent = error.message; }
     };
+    function commitBatchExtrusion(sources,distance,operation) {
+        const targets = sources.map(({ part,profileIndex,body }) => body ?
+            { ...part.Anchor,Target:body.WebFeatureId } :
+            { Sketch:part.WebFeatureId,Profile:profileIndex,Link:part.SketchId ?? crypto.randomUUID() });
+        const label = "Batch extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation];
+        return commitFeature("batch-extrude",label,{ Sources:targets,Distance:distance,Operation:operation },
+            parts => parts.findIndex(part => part.WebFeatureId === (targets[0].Target ?? targets[0].Sketch)));
+    }
     function commitSketchExtrusion(sources,distance,operation) {
         const list = sources.map(({part,profileIndex}) => ({
             Sketch:part.WebFeatureId,Profile:profileIndex,Link:part.SketchId ?? crypto.randomUUID()
@@ -2757,6 +2868,9 @@ function startViewer() {
         } catch (error) { status.textContent = error.message; }
     };
     function showSketch(active) {
+        selectedElements.clear();
+        multiSelectEnabled = false;
+        byId("multi-select").setAttribute("aria-pressed",false);
         if (holeOpen() || bevelOpen()) featureDialog.close();
         chooseSketchPlane(false);
         ++referenceSequence;
@@ -3111,6 +3225,7 @@ function startViewer() {
                 (forward ? "redo-point" : "undo-point")).click();
         } else if (editor.hidden) {
             if (command && key === "a") action = () => {
+                selectedElements.clear();
                 selectedParts.clear();
                 project.Parts.forEach((part,index) => { if (!part.Hidden) selectedParts.add(index); });
                 selected = [...selectedParts].at(-1) ?? -1;
@@ -3142,6 +3257,7 @@ function startViewer() {
             if (!command && key === "i") action = () => byId("measure").click();
             if (key === "escape" && measurement) action = () => byId("measure").click();
             if (key === "escape" && !action && selectionReadout) action = () => setSelectionReadout(null);
+            if (key === "escape" && !action && selectedElements.size) action = () => selectPart(-1);
             if (key === "backspace" || key === "delete") action = () => byId("remove-part").click();
         } else if (key === "t" && !command) {
             action = () => byId("sketch-trim").click();
@@ -3236,7 +3352,7 @@ function startViewer() {
                         const { X,Y,Z } = step.Args.Part;
                         return { ...step,Args:{ ...step.Args,Part:{ ...part,X,Y,Z } } };
                     }
-                    if (i <= recorded || step.Type !== "extrude") return step;
+                    if (i <= recorded || !["extrude","batch-extrude"].includes(step.Type)) return step;
                     return { ...step,Args:{ ...step.Args,Sources:step.Args.Sources.map(source => {
                         if (source.Sketch !== previous.WebFeatureId || source.Profile < 0) return source;
                         const profile = closed.findIndex(drawing => drawing.originalProfile === source.Profile);
@@ -3812,10 +3928,15 @@ function startViewer() {
         byId("window-select").setAttribute("aria-pressed",mode === "window");
         byId("lasso-select").setAttribute("aria-pressed",mode === "lasso");
     };
+    byId("multi-select").onclick = event => {
+        multiSelectEnabled = !multiSelectEnabled;
+        event.currentTarget.setAttribute("aria-pressed",multiSelectEnabled);
+    };
     function selectionPolygon(start,end) {
         return [start,[end[0],start[1]],end,[start[0],end[1]]];
     }
     function completeAreaSelection(drag) {
+        selectedElements.clear();
         const view = canvas.getBoundingClientRect();
         const projectPoint = screenProjector(cameraFrame(),view.width,view.height);
         const path = drag.path;
@@ -3902,22 +4023,24 @@ function startViewer() {
                 pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,touch,true) : null;
             setSelectionReadout(hitEdge ? edgeMeasurement(hitEdge) : null);
             if (!pickingFace) {
-                const previous = selected;
-                extrudeFace = selectedDetail = null;
-                byId("extrude-error").textContent = "";
                 const hit = pickScenePoint(x,y,frame);
-                const nearestTriangle = hit?.i ?? -1;
-                selected = hit?.index ?? -1;
-                selectedDrawing = -1;
-                if (selected >= 0) {
-                    selectedDrawing = drawingRanges[selected]?.findIndex(([start,end]) => nearestTriangle >= start && nearestTriangle < end) ?? -1;
-                }
-                if ((event.ctrlKey || event.metaKey) && extrudePanel.hidden) {
-                    const pick = selected;
-                    selected = previous;
-                    if (pick >= 0) selectPart(pick,-1,true);
+                const index = hit?.index ?? -1;
+                const drawing = index < 0 ? -1 : drawingRanges[index]?.findIndex(([start,end]) =>
+                    hit.i >= start && hit.i < end) ?? -1;
+                if (event.ctrlKey || event.metaKey || multiSelectEnabled) {
+                    if (drawing >= 0) toggleElement(index,drawing,null);
+                    else {
+                        const part = project.Parts[index], face = pickFace(part);
+                        if (face) toggleElement(index,-1,pickDetail({ ...face,Owner:part },pointer[0],pointer[1],bounds));
+                        else if (index >= 0) selectPart(index,-1,true);
+                    }
                     return;
                 }
+                selectedElements.clear();
+                extrudeFace = selectedDetail = null;
+                byId("extrude-error").textContent = "";
+                selected = index;
+                selectedDrawing = drawing;
                 if (event.detail === 2 && selected >= 0 && extrudePanel.hidden && !featureDialog.open) {
                     selectPart(selected,selectedDrawing);
                     return;
@@ -3949,6 +4072,7 @@ function startViewer() {
                 }
                 if (!face) throw new Error("Select a planar face or a closed sketch.");
                 extrudeFace = faceExtrusionSource(face, project.Parts[selected]);
+                selectedDetail = { kind:"Face",face,edges:worldFaceEdges(face) };
                 updateExtrudeTarget();
                 return;
             }
