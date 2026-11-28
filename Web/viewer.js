@@ -3158,13 +3158,10 @@ function startViewer() {
         const output = byId("selection-readout");
         output.hidden = !value;
         if (!value) return;
+        const length = distance => (distance/unitScale()).toFixed(2) + " " + units;
         if (value.objectIndex !== undefined) {
-            if (!booleanEngine) {
-                output.textContent = booleanEngine === undefined ? "Calculating volume…" : "Volume unavailable";
-                return;
-            }
             const index = value.objectIndex;
-            if (!objectVolumes.has(index)) {
+            if (booleanEngine && !objectVolumes.has(index)) {
                 let volume = null;
                 const [start,end] = partRanges[index] ?? [0,0];
                 if (end > start && end*3 <= solidVertexCount) {
@@ -3174,15 +3171,20 @@ function startViewer() {
                 objectVolumes.set(index,volume);
             }
             const volume = objectVolumes.get(index);
-            output.textContent = volume === null ? "Volume unavailable for this mesh" :
-                `Volume ${(volume/unitScale()**3).toFixed(2)} ${units}³`;
+            const readout = [volume != null ? `Volume ${(volume/unitScale()**3).toFixed(2)} ${units}³` :
+                booleanEngine === undefined ? "Calculating volume…" : "Volume unavailable"];
+            const bounds = partBounds[index];
+            if (bounds) {
+                const [width,depth,height] = subtract(bounds.max,bounds.min);
+                readout.push("Width " + length(width),"Depth " + length(depth),"Height " + length(height));
+            }
+            output.textContent = readout.join(" · ");
             return;
         }
         if (value.area !== undefined) {
             output.textContent = `Face area ${(value.area/unitScale()**2).toFixed(2)} ${units}²`;
             return;
         }
-        const length = distance => (distance/unitScale()).toFixed(2) + " " + units;
         output.textContent = value.diameter ? `Circumference ${length(Math.PI*value.distance)} · Ø ${length(value.distance)}` :
             "Edge length " + length(value.distance);
     }
