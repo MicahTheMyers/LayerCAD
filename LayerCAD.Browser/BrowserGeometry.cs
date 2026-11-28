@@ -145,7 +145,10 @@ public static partial class BrowserGeometry
 
         var cuts = (part.BevelCuts ?? []).ToDictionary(cut => cut.Target);
         var selected = targets.ToArray();
-        foreach (var target in selected) cuts[target] = new BoxBevelCut(target, amount, Rounded: rounded);
+        var angle = rounded ? null : request.BevelAngle;
+        if (angle is double degrees && (!double.IsFinite(degrees) || degrees is < 1 or > 89))
+            throw new ArgumentException("Enter a bevel angle between 1° and 89°.");
+        foreach (var target in selected) cuts[target] = new BoxBevelCut(target, amount, Rounded: rounded, Angle: angle);
         var result = part with { Bevel = 0, BevelCuts = cuts.Values.ToArray() };
         if (!result.IsValid()) throw new ArgumentException("The bevel is too large or this geometry cannot be beveled.");
         return (result, selected);
@@ -189,7 +192,7 @@ public static partial class BrowserGeometry
             if (radial.LengthSquared < 1e-8) radial = round.Prism.Frame.Horizontal.Vector;
             radial.Normalize();
             origin = center + radial * round.Radius;
-            direction = -(radial + axis * handle.Z);
+            direction = -(radial + axis * (handle.Z * cut.Slope));
             length = amount / direction.Length;
             direction.Normalize();
             highlight = triangle =>
@@ -248,10 +251,17 @@ public static partial class BrowserGeometry
 
     private static BuildChange HoleChange(string json, double diameter)
     {
-        var placement = GetHolePlacement(FeatureRequest(json));
+        var request = FeatureRequest(json);
+        var placement = GetHolePlacement(request);
         if (!Part.ValidDimension(diameter))
             throw new ArgumentException("Enter a positive hole diameter.");
-        var change = placement.Preview(diameter, depth: 0, through: true);
+        var seat = request.HoleType switch
+        {
+            "Counterbore" => new HoleSeat(HoleSeatKind.Counterbore, request.SeatDiameter, Depth: request.SeatSize),
+            "Countersink" => new HoleSeat(HoleSeatKind.Countersink, request.SeatDiameter, Angle: request.SeatSize),
+            _ => null
+        };
+        var change = placement.Preview(diameter, request.Depth, request.Through, seat);
         return change ?? throw new ArgumentException("The hole does not fit at that point. Use a smaller diameter or pick another point.");
     }
 
@@ -261,7 +271,8 @@ public static partial class BrowserGeometry
             ? placement : throw new ArgumentException("Select a clear point on a flat end or face.");
 
     [JSExport]
-    public static string Thread(string json, int surfaceIndex, string metric, double length, double pitch, double depth, double chamfer)
+    public static string Thread(string json, int surfaceIndex, string metric, double length, double pitch, double depth,
+        double chamfer, bool leftHanded, bool reverse)
     {
         var part = JsonSerializer.Deserialize(json, BrowserJson.Default.Part)
             ?? throw new ArgumentException("Select a body.");
@@ -275,7 +286,10 @@ public static partial class BrowserGeometry
             var hole = holes[surfaceIndex];
             if (hole.Seat is not null && (hole.Seat.Kind != HoleSeatKind.Countersink || hole.Seat.Angle != 90))
                 throw new ArgumentException("The hole already has a different seat.");
-            holes[surfaceIndex] = hole with { Seat = new HoleSeat(HoleSeatKind.Countersink, hole.Diameter + 2 * chamfer, Angle: 90) };
+            if (reverse && !hole.Through)
+                throw new ArgumentException("A blind hole can only be threaded from its opening.");
+            holes[surfaceIndex] = hole with { FromEnd = reverse ? !hole.FromEnd : hole.FromEnd,
+                Seat = new HoleSeat(HoleSeatKind.Countersink, hole.Diameter + 2 * chamfer, Angle: 90) };
             part = part with { Holes = holes };
             if (!HoleGeometry.IsValid(part) || ThreadSurface.Get(part, surfaceIndex) is not { } shortened)
                 throw new ArgumentException("Reduce the chamfer to fit the hole opening.");
@@ -298,9 +312,14 @@ public static partial class BrowserGeometry
         pitch = size?.Pitch ?? pitch;
         depth = size?.RadialDepth(surface.External) ?? depth;
         if (length == 0) length = Math.Min(surface.Length, pitch * 40);
-        var fromEnd = surfaceIndex < 0 || part.Holes![surfaceIndex].FromEnd ||
-            part.Holes[surfaceIndex].Through && part.Holes[surfaceIndex].Seat is null;
-        var thread = new ThreadSpec(surfaceIndex, pitch, depth, length, false, fromEnd, size?.Name,
+        var fromEnd = surfaceIndex < 0 ? !reverse : part.Holes![surfaceIndex].FromEnd;
+        if (reverse && surfaceIndex >= 0 && chamfer == 0)
+        {
+            if (!part.Holes![surfaceIndex].Through)
+                throw new ArgumentException("A blind hole can only be threaded from its opening.");
+            fromEnd = !fromEnd;
+        }
+        var thread = new ThreadSpec(surfaceIndex, pitch, depth, length, leftHanded, fromEnd, size?.Name,
             StartChamfer: surfaceIndex < 0 ? chamfer : 0);
         return FeatureResult(part with { Threads = [.. (part.Threads ?? []).Where(item => item.Surface != surfaceIndex), thread] },
             "The thread does not fit this surface. Try a shorter length or allow more clearance.");
@@ -373,6 +392,8 @@ internal partial class BrowserJson : JsonSerializerContext;
 
 internal sealed record FacePickRequest(Part Part, Point3D Origin, Vector3D Direction);
 internal sealed record FacePickResult(Point3D Center, SketchFrame Frame, SketchPoint[][] Guide, double Distance, Point3D Point);
-internal sealed record FeaturePickRequest(Part Part, string? Kind, Point3D? Point, SketchFrame? Frame);
+internal sealed record FeaturePickRequest(Part Part, string? Kind, Point3D? Point, SketchFrame? Frame,
+    bool Through = true, double Depth = 0, string? HoleType = null, double SeatDiameter = 0, double SeatSize = 0,
+    double? BevelAngle = null);
 internal sealed record FeaturePreviewResult(IReadOnlyList<Triangle> Region, Point3D Origin, Point3D End);
 internal sealed record ConstraintRequest(SketchPoint[] Points, ProfileConstraint[] Rules, int Preferred);

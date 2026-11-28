@@ -1,0 +1,10 @@
+{
+  "name": "LayerCAD",
+  "short_name": "LayerCAD",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0a1422",
+  "theme_color": "#0a1422",
+  "icons": [{ "src": "./layercad.ico", "sizes": "any", "type": "image/x-icon" }]
+}
