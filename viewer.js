@@ -366,9 +366,24 @@ function startViewer() {
     const undo = [], redo = [];
     const collapsedGroups = new Set();
     const byId = id => document.getElementById(id);
+    let units = "mm";
+    const unitScale = () => units === "in" ? 25.4 : 1;
+    const shownLength = (value,digits = 5) => Number((value/unitScale()).toFixed(digits));
+    const readLength = input => input.valueAsNumber*unitScale();
+    const writeLength = (input,value) => { input.value = shownLength(value); };
+    function promptLengths(message, values, indices = null) {
+        const isLength = index => indices === null || indices.includes(index);
+        const initial = String(values).split(",").map((value,i) =>
+            isLength(i) && Number.isFinite(Number(value)) ? shownLength(Number(value)) : value.trim());
+        const answer = prompt(message.replaceAll("(mm)", "(" + units + ")"),initial.join(", "));
+        return answer?.split(",").map((value,i) => {
+            const field = value.trim();
+            return isLength(i) && field && Number.isFinite(Number(field)) ? Number(field)*unitScale() : field;
+        }).join(",") ?? null;
+    }
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=8").then(module => {
+    import("./boolean.mjs?v=9").then(module => {
         booleanEngine = module;
         refreshParts();
     }).catch(() => {
@@ -440,7 +455,7 @@ function startViewer() {
             return min[0] < -bed.X/2-1e-5 || max[0] > bed.X/2+1e-5 ||
                 min[1] < -bed.Y/2-1e-5 || max[1] > bed.Y/2+1e-5 || min[2] < -1e-5 || max[2] > bed.Z+1e-5;
         });
-        byId("volume-label").textContent = `${bed.X} × ${bed.Y} × ${bed.Z} mm build volume`;
+        byId("volume-label").textContent = `${[bed.X,bed.Y,bed.Z].map(value => shownLength(value,3)).join(" × ")} ${units} build volume`;
         const dimension = value => Number.isFinite(value) && value > 0 ? value : 220;
         const x = dimension(project.Bed?.X) / 2, y = dimension(project.Bed?.Y) / 2;
         if (!sceneTriangles.length) modelRadius = Math.hypot(x, y) * 0.8;
@@ -511,7 +526,7 @@ function startViewer() {
             });
         }
         const part = project.Parts[selected];
-        byId("edit-sketch").disabled = !editor.hidden || part?.Kind !== "Sketch" || !!part.Dimensions ||
+        byId("edit-sketch").disabled = !editor.hidden || part?.Kind !== "Sketch" ||
             !(part.Profile?.length || part.OpenPaths?.length);
         byId("extrude-part").disabled = !editor.hidden;
         updateExtrudeTarget();
@@ -536,6 +551,7 @@ function startViewer() {
         byId("remove-part").disabled = !editor.hidden || !part;
         byId("export-selected").disabled = !solid;
         byId("drop-to-bed").disabled = !solid;
+        byId("hole-pattern").disabled = !solid || !part.Holes?.length;
         byId("undo").disabled = !editor.hidden || !undo.length;
         byId("redo").disabled = !editor.hidden || !redo.length;
         save.disabled = !project.Parts.length;
@@ -688,7 +704,7 @@ function startViewer() {
         return result;
     }
     byId("mirror-body").onclick = () => {
-        const answer = prompt("Mirror plane and position (mm): XY, XZ, or YZ", "YZ, 0");
+        const answer = promptLengths("Mirror plane and position (mm): XY, XZ, or YZ", "YZ, 0",[1]);
         if (answer === null) return;
         const [plane, distance, ...extra] = answer.toUpperCase().split(",").map(value => value.trim());
         const axis = new Map([["XY",2],["XZ",1],["YZ",0]]).get(plane);
@@ -705,7 +721,7 @@ function startViewer() {
         } catch (error) { status.textContent = error.message; }
     };
     byId("circular-pattern").onclick = () => {
-        const answer = prompt("Copies, angle between copies (degrees), center X, center Y (mm)", "3, 90, 0, 0");
+        const answer = promptLengths("Copies, angle between copies (degrees), center X, center Y (mm)", "3, 90, 0, 0",[2,3]);
         if (answer === null) return;
         const values = answer.split(",").map(Number);
         const [count, angle, cx, cy] = values;
@@ -727,8 +743,38 @@ function startViewer() {
             changeParts([...project.Parts, ...copies]);
         } catch (error) { status.textContent = error.message; }
     };
+    byId("hole-pattern").onclick = () => {
+        const body = project.Parts[selected];
+        if (!body?.Holes?.length) return;
+        byId("part-menu").hidden = true;
+        const answer = promptLengths("Hole number, instances, total angle (°), center U and V (mm)", "1, 4, 360, 0, 0",[3,4]);
+        if (answer === null) return;
+        const fields = answer.split(",").map(Number);
+        const [number,count,angle,u,v] = fields;
+        const hole = body.Holes[number-1];
+        if (fields.length !== 5 || !fields.every(Number.isFinite) || !Number.isInteger(number) || !hole ||
+            !Number.isInteger(count) || count < 2 || count > 64 || angle < 0.1 || angle > 360) {
+            status.textContent = "Choose an existing hole, 2–64 instances, and an angle up to 360°.";
+            return;
+        }
+        const x = hole.Center.X-u, y = hole.Center.Y-v;
+        if (Math.hypot(x,y) < 1e-6) {
+            status.textContent = "Move the pattern center away from the original hole.";
+            return;
+        }
+        const radians = angle*Math.PI/180/(angle === 360 ? count : count-1);
+        const holes = Array.from({length:count-1},(_,i) => {
+            const a = radians*(i+1), c = Math.cos(a), s = Math.sin(a);
+            return { ...hole, Center:{ X:u+x*c-y*s, Y:v+x*s+y*c } };
+        });
+        const thread = body.Threads?.find(item => item.Surface === number-1);
+        const replacement = { ...body, Holes:[...body.Holes,...holes], Threads:thread ?
+            [...body.Threads,...holes.map((_,i) => ({ ...thread, Surface:body.Holes.length+i }))] : body.Threads };
+        if (changeParts(project.Parts.map(part => part === body ? replacement : part),selected,17))
+            status.textContent = `Added ${holes.length} patterned holes.`;
+    };
     byId("split-body").onclick = () => {
-        const input = prompt("Split plane and position (mm): XY, XZ, or YZ", "XY, 5");
+        const input = promptLengths("Split plane and position (mm): XY, XZ, or YZ", "XY, 5",[1]);
         if (input === null) return;
         const [plane, distance, ...extra] = input.toUpperCase().split(",").map(value => value.trim());
         const axis = new Map([["XY",[0,0,1]],["XZ",[0,1,0]],["YZ",[1,0,0]]]).get(plane);
@@ -790,7 +836,7 @@ function startViewer() {
     };
     byId("shell").onclick = () => {
         const stock = project.Parts[selected];
-        const answer = prompt("Wall thickness (mm)", "2");
+        const answer = promptLengths("Wall thickness (mm)", "2");
         if (answer === null) return;
         const thickness = Number(answer);
         if (!(thickness >= 0.01 && thickness < stock.Height && 2*thickness < stock.Width &&
@@ -875,8 +921,8 @@ function startViewer() {
         const labels = { bevel: "Size (mm)", hole: "Diameter (mm)", thread: "Length (mm, 0 for auto)" };
         const names = { bevel: "Bevel", hole: "Hole", thread: "Thread" };
         byId("feature-title").textContent = names[tool];
-        byId("feature-amount-label").firstElementChild.textContent = labels[tool];
-        featureAmount.value = { bevel: 2, hole: 5, thread: 0 }[tool];
+        byId("feature-amount-label").firstElementChild.textContent = labels[tool].replace("mm",units);
+        writeLength(featureAmount,{ bevel:2, hole:5, thread:0 }[tool]);
         byId("feature-error").textContent = "";
         byId("apply-feature").disabled = false;
         byId("hole-hint").hidden = tool !== "hole";
@@ -888,7 +934,7 @@ function startViewer() {
         byId("hole-options").hidden = tool !== "hole";
         byId("hole-type").value = "Straight";
         byId("hole-through").checked = true;
-        byId("hole-depth").value = 5;
+        writeLength(byId("hole-depth"),5);
         byId("hole-depth-label").hidden = byId("hole-seat-label").hidden = byId("hole-seat-size-label").hidden = true;
         byId("feature-bevel-style-label").hidden = tool !== "bevel";
         byId("feature-bevel-style").value = "Flat";
@@ -926,7 +972,7 @@ function startViewer() {
             for (const point of [detail.face.Center, detail.face.Point]) {
                 activeFeature.request.Point = point;
                 try {
-                    featureAmount.value = geometryEngine.holeDefaultDiameter(JSON.stringify(activeFeature.request));
+                    writeLength(featureAmount,geometryEngine.holeDefaultDiameter(JSON.stringify(activeFeature.request)));
                     break;
                 } catch {
                     activeFeature.request.Point = detail.face.Center;
@@ -936,10 +982,10 @@ function startViewer() {
         const valid = updateFeaturePreview();
         if (!valid && tool === "bevel") {
             for (let amount = 1; amount >= 0.015625; amount /= 2) {
-                featureAmount.value = amount;
+                writeLength(featureAmount,amount);
                 if (updateFeaturePreview()) return;
             }
-            featureAmount.value = 2;
+            writeLength(featureAmount,2);
             updateFeaturePreview();
         }
     }
@@ -1039,7 +1085,7 @@ function startViewer() {
             const { tool, request } = activeFeature;
             activeFeature.beveledMesh = null;
             activeFeature.editedMesh = null;
-            const amount = featureAmount.valueAsNumber;
+            const amount = readLength(featureAmount);
             if (Number.isFinite(amount) && amount > 0) {
                 if (tool === "hole") {
                     const type = byId("hole-type").value, through = byId("hole-through").checked;
@@ -1047,10 +1093,10 @@ function startViewer() {
                     byId("hole-depth-label").hidden = through;
                     byId("hole-seat-label").hidden = byId("hole-seat-size-label").hidden = !seat;
                     byId("hole-seat-size-label").firstElementChild.textContent =
-                        type === "Countersink" ? "Included angle (°)" : "Seat depth (mm)";
-                    const depth = byId("hole-depth").valueAsNumber;
-                    const diameter = byId("hole-seat-diameter").valueAsNumber;
-                    const size = byId("hole-seat-size").valueAsNumber;
+                        type === "Countersink" ? "Included angle (°)" : `Seat depth (${units})`;
+                    const depth = readLength(byId("hole-depth"));
+                    const diameter = readLength(byId("hole-seat-diameter"));
+                    const size = (type === "Countersink" ? byId("hole-seat-size").valueAsNumber : readLength(byId("hole-seat-size")));
                     if (!through && !(depth >= 0.01)) throw new Error("Enter a positive hole depth.");
                     if (seat && (!(diameter > amount) || !(size >= 0.01)))
                         throw new Error("Enter a larger opening diameter and a positive seat depth or angle.");
@@ -1075,8 +1121,8 @@ function startViewer() {
     byId("bevel-options").oninput = updateFeaturePreview;
     byId("hole-options").oninput = event => {
         if (event.target.id === "hole-type") {
-            byId("hole-seat-size").value = event.target.value === "Countersink" ? 90 : 2;
-            byId("hole-seat-diameter").value = Math.max(0.02,featureAmount.valueAsNumber * 1.5);
+            byId("hole-seat-size").value = event.target.value === "Countersink" ? 90 : shownLength(2);
+            writeLength(byId("hole-seat-diameter"),Math.max(0.02,readLength(featureAmount) * 1.5));
         }
         updateFeaturePreview();
     };
@@ -1132,7 +1178,7 @@ function startViewer() {
         event.preventDefault();
         if (byId("apply-feature").disabled) return;
         const { tool, part, index, request } = activeFeature;
-        const amount = featureAmount.valueAsNumber;
+        const amount = readLength(featureAmount);
         const errorText = byId("feature-error");
         try {
             if (project.Parts[index] !== part) throw new Error("The selected body changed. Reopen the tool.");
@@ -1140,8 +1186,8 @@ function startViewer() {
             const output = mesh ? null : tool === "thread"
                 ? geometryEngine.thread(JSON.stringify(part), Number(featureSurface.value),
                     customThread() ? "custom" : featureMetric.value, amount,
-                    byId("feature-pitch").valueAsNumber, byId("feature-depth").valueAsNumber,
-                    byId("feature-chamfer").valueAsNumber, byId("thread-left").checked, byId("thread-reverse").checked)
+                    readLength(byId("feature-pitch")), readLength(byId("feature-depth")),
+                    readLength(byId("feature-chamfer")), byId("thread-left").checked, byId("thread-reverse").checked)
                 : tool === "bevel" ? geometryEngine.bevel(JSON.stringify(activeFeature.bevelRequest ?? request), amount,
                     byId("feature-bevel-style").value === "Rounded") : geometryEngine.hole(JSON.stringify(request), amount);
             const updated = output === null ? meshBody(part.Name,mesh) : JSON.parse(output);
@@ -1172,9 +1218,9 @@ function startViewer() {
                     (part.OpenPaths ?? []).map(path => ({ ...part, Profile: null, AdditionalProfiles: null,
                         Constraints: null, Dimensions: null, OpenPaths: [path] })));
                 if (paths.length < (tool === "Web" ? 2 : 1)) throw new Error("Show the open sketch paths to reinforce.");
-                const answer = prompt(`Thickness and height (mm), then ${tool === "Web" ? "two or more path numbers" : "one path number"}\n` +
+                const answer = promptLengths(`Thickness and height (mm), then ${tool === "Web" ? "two or more path numbers" : "one path number"}\n` +
                     paths.map((part, index) => `${index + 1}. ${part.Name}`).join("\n"),
-                    tool === "Web" ? "2, 8, 1, 2" : "2, 8, 1");
+                    tool === "Web" ? "2, 8, 1, 2" : "2, 8, 1",[0,1]);
                 if (answer === null) return;
                 const [thickness, height, ...indices] = answer.split(",").map(Number);
                 if (!(thickness >= 0.01 && thickness <= 10000 && height >= 0.01 && height <= 10000) ||
@@ -1197,7 +1243,7 @@ function startViewer() {
                     if (!profile) throw new Error("Show a separate closed profile for Sweep.");
                     sources = [profile, path];
                 } else {
-                    const answer = prompt("Outer radius and wall thickness (mm)", "5, 1");
+                    const answer = promptLengths("Outer radius and wall thickness (mm)", "5, 1");
                     if (answer === null) return;
                     values = answer.split(",").map(Number);
                     if (values.length !== 2 || !values.every(Number.isFinite)) throw new Error("Enter a radius and wall thickness.");
@@ -1215,7 +1261,8 @@ function startViewer() {
                     if (sketch?.Kind !== "Sketch" || !sketch.Profile) throw new Error("Select a closed sketch to revolve.");
                     sources = [sketch];
                 }
-                const answer = prompt(...fields[tool]);
+                const answer = ["Sphere","Torus","Coil"].includes(tool) ?
+                    promptLengths(...fields[tool],tool === "Coil" ? [0,1,2] : null) : prompt(...fields[tool]);
                 if (answer === null) return;
                 values = answer.split(",").map(Number);
                 if (values.length !== fields[tool][1].split(",").length || !values.every(Number.isFinite))
@@ -1234,7 +1281,7 @@ function startViewer() {
         const kind = prompt("Primitive type: Box, Cylinder, or Tube", "Box")?.trim().toLowerCase();
         const types = { box: "Box", cylinder: "Cylinder", tube: "Tube" };
         if (!kind || !Object.hasOwn(types, kind)) return;
-        const raw = prompt(kind === "box" ? "Width, depth, height (mm)" :
+        const raw = promptLengths(kind === "box" ? "Width, depth, height (mm)" :
             kind === "tube" ? "Outer diameter, inner diameter, height (mm)" :
                 "Diameter, height (mm)", kind === "cylinder" ? "30, 20" : "30, 20, 10");
         if (raw === null) return;
@@ -1252,7 +1299,7 @@ function startViewer() {
     };
     byId("pattern").onclick = () => {
         const source = project.Parts[selected];
-        const input = prompt("Number of copies, then X, Y, Z spacing (mm)", "3, 30, 0, 0");
+        const input = promptLengths("Number of copies, then X, Y, Z spacing (mm)", "3, 30, 0, 0",[1,2,3]);
         if (input === null) return;
         const values = input.split(",").map(Number);
         const [count, x, y, z] = values;
@@ -1289,7 +1336,7 @@ function startViewer() {
     function updateExtrudePreview() {
         if (holeOpen() || bevelOpen()) return;
         extrusionPreview = null;
-        const distance = byId("build-extrude-distance").valueAsNumber;
+        const distance = readLength(byId("build-extrude-distance"));
         const batch = batchExtrudeSources(), target = buildExtrudeSource();
         const sources = batch.length ? batch : target ? [target] : [];
         if (!extrudePanel.hidden && sources.length && Math.abs(distance) >= 0.01 && Math.abs(distance) <= 10000) {
@@ -1355,7 +1402,7 @@ function startViewer() {
         const bevel = bevelOpen();
         const input = bevel ? featureAmount : byId("build-extrude-distance");
         if (!bevel && extrudePanel.hidden) return;
-        const amount = input.valueAsNumber;
+        const amount = readLength(input);
         if (!Number.isFinite(amount) || !amount) return;
         const { width, height } = canvas.getBoundingClientRect();
         const project = screenProjector(cameraFrame(),width,height);
@@ -1376,13 +1423,13 @@ function startViewer() {
             (drag.bevel ? !bevelOpen() : extrudePanel.hidden)) return;
         const [x,y] = drag.direction;
         const change = ((event.clientX-drag.x)*x + (event.clientY-drag.y)*y)/drag.sensitivity;
-        const step = drag.bevel ? 0.1 : 1;
+        const step = units === "in" ? 2.54 : drag.bevel ? 0.1 : 1;
         const amount = Number((drag.amount+Math.round(change/step)*step).toFixed(2));
         const next = drag.bevel ? Math.max(0.01,amount) : Math.max(-10000,Math.min(10000,amount));
         if (next === drag.last || Math.abs(next) < 0.01) return;
-        drag.input.value = next;
+        writeLength(drag.input,next);
         if (drag.bevel && !updateFeaturePreview()) {
-            drag.input.value = drag.last;
+            writeLength(drag.input,drag.last);
             updateFeaturePreview();
             return;
         }
@@ -1564,7 +1611,7 @@ function startViewer() {
         const errorText = byId("extrude-error");
         errorText.textContent = "";
         try {
-            const distance = byId("build-extrude-distance").valueAsNumber;
+            const distance = readLength(byId("build-extrude-distance"));
             const operation = byId("build-extrude-operation").value.toLowerCase();
             const batch = batchExtrudeSources();
             if (batch.length) {
@@ -1576,7 +1623,7 @@ function startViewer() {
                     return;
                 }
                 closeExtrude();
-                status.textContent = `Extruded ${batch.length} profiles · ${distance} mm · ${operation}`;
+                status.textContent = `Extruded ${batch.length} profiles · ${shownLength(distance)} ${units} · ${operation}`;
                 return;
             }
             const target = buildExtrudeSource();
@@ -1597,12 +1644,12 @@ function startViewer() {
                 return;
             }
             closeExtrude();
-            status.textContent = `Extruded ${distance} mm · ${operation}`;
+            status.textContent = `Extruded ${shownLength(distance)} ${units} · ${operation}`;
         } catch (error) { errorText.textContent = error.message; }
     };
     byId("move-part").onclick = () => {
         const indices = selectedParts.size ? selectedParts : new Set([selected]);
-        const value = prompt("Move by X, Y, Z (mm)", "0, 0, 0");
+        const value = promptLengths("Move by X, Y, Z (mm)", "0, 0, 0");
         const offsets = value?.split(",").map(Number);
         if (!offsets || offsets.length !== 3 || !offsets.every(Number.isFinite)) return;
         const links = new Set([...indices].map(index => project.Parts[index])
@@ -1625,7 +1672,7 @@ function startViewer() {
         if (project.Parts[editing]) return project.Parts[editing];
         if (faceSketch) return { ...faceSketch.Center, FaceFrame: faceSketch.Frame };
         const part = { Plane: byId("plane-choice").value, X: 0, Y: 0, Z: 0 };
-        const [X,Y,Z] = modelPoint(part, [0,0,byId("plane-offset").valueAsNumber || 0]);
+        const [X,Y,Z] = modelPoint(part, [0,0,readLength(byId("plane-offset")) || 0]);
         return { ...part, X, Y, Z };
     }
     byId("plane-choice").onchange = fit;
@@ -1688,7 +1735,7 @@ function startViewer() {
             throw new Error("Place at least two distinct consecutive points for the open path.");
         if (!open) extrudeProfile(outline,1);
         return { open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
-            originalProfile: drawings[activeDrawing]?.originalProfile };
+            originalProfile: drawings[activeDrawing]?.originalProfile, dimensions:drawings[activeDrawing]?.dimensions };
     }
     function allDrawings(closePolyline = false) {
         const result = [...drawings];
@@ -1808,11 +1855,13 @@ function startViewer() {
         byId("sketch-trim").setAttribute("aria-pressed",mode === "trim");
         byId("sketch-combine").setAttribute("aria-pressed",mode === "combine");
         byId("sketch-break").setAttribute("aria-pressed",mode === "break");
+        byId("sketch-offset").setAttribute("aria-pressed",mode === "offset");
         if (mode === "trim") status.textContent = "Hover or tap a segment to trim it.";
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
+        if (mode === "offset") status.textContent = "Select a closed profile to offset.";
     }
-    for (const mode of ["trim","combine","break"]) {
+    for (const mode of ["trim","combine","break","offset"]) {
         byId("sketch-"+mode).onclick = event => {
             const menu = event.currentTarget.closest("details");
             if (menu) menu.open = false;
@@ -1884,6 +1933,21 @@ function startViewer() {
     }
     function applySketchModify(event) {
         try {
+            if (sketchModify === "offset") {
+                if (!booleanEngine) throw new Error("The geometry engine is still loading.");
+                const index = sketchProfileAt(event);
+                if (index < 0) return;
+                const answer = promptLengths("Offset distance (mm). Positive is outward, negative is inward.", "2");
+                if (answer === null) return;
+                const value = Number(answer);
+                if (!(Math.abs(value) >= .01 && Math.abs(value) <= 10000)) throw new Error("Enter an offset of 0.01–10,000 mm.");
+                const points = booleanEngine.offsetSketchProfile(drawings[index].outline.map(({X,Y}) => [X,Y]),value);
+                if (points.length > 256) throw new Error("The offset exceeds 256 vertices.");
+                extrudeProfile(points,1);
+                replaceSketchDrawings([...drawings,{ open:false,points,outline:points.map(([X,Y])=>({X,Y})),
+                    shape:"Polygon",rules:[] }],"Offset profile added.");
+                return;
+            }
             if (sketchModify === "combine") {
                 const selected = sketchProfileAt(event);
                 if (selected < 0) return;
@@ -2013,8 +2077,8 @@ function startViewer() {
         }
     };
     byId("reference-settings").onclick = () => {
-        const answer = prompt("Image width, center X, center Y (mm), and opacity (%)",
-            [reference.Width, reference.X, reference.Y, reference.Opacity * 100].join(", "));
+        const answer = promptLengths("Image width, center X, center Y (mm), and opacity (%)",
+            [reference.Width, reference.X, reference.Y, reference.Opacity * 100].join(", "),[0,1,2]);
         if (answer === null) return;
         const [width, x, y, opacity] = answer.split(",").map(Number);
         updateReference(width / reference.Width, x, y, opacity / 100);
@@ -2125,6 +2189,7 @@ function startViewer() {
         const fixedShape = twoPointShape();
         const profile = fixedShape && points.length === 2 ? shapeProfile(shape.value, points) : points;
         const open = shape.value === "Open path";
+        drawSketchDimensions(profile,open);
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
         const drawingGroup = byId("sketch-drawings");
@@ -2157,12 +2222,94 @@ function startViewer() {
             button.setAttribute("aria-pressed", button.dataset.shape === shape.value);
         }
         const vertex = vertexPicker.value;
-        vertexPicker.replaceChildren(...points.map(([x,y], i) => new Option(`${i + 1}   ${x}, ${y}`, String(i))));
+        vertexPicker.replaceChildren(...points.map(([x,y], i) => new Option(`${i + 1}   ${shownLength(x)}, ${shownLength(y)}`, String(i))));
         if (vertex && Number(vertex) < points.length) vertexPicker.value = vertex;
         rulePicker.disabled = !geometryEngine || shape.value !== "Polygon" || points.length < 3;
         for (const id of ["move-vertex", "remove-vertex"]) byId(id).disabled = !points.length || !!rules.length;
         byId("add-vertex").disabled = !!rules.length;
     }
+    const inlineDimension = byId("inline-dimension");
+    const dimensionLayer = byId("sketch-dimensions");
+    function drawSketchDimensions(profile,open) {
+        dimensionLayer.replaceChildren();
+        const index = points.length ? activeDrawing : drawings.length-1;
+        if (!points.length && index >= 0) {
+            profile = drawings[index].outline.map(({X,Y}) => [X,Y]);
+            open = drawings[index].open;
+        }
+        if (profile.length < 2 || open) return;
+        const [xs,ys] = [0,1].map(axis => profile.map(point => point[axis]));
+        const left = Math.min(...xs)+110, right = Math.max(...xs)+110;
+        const top = 110-Math.max(...ys), bottom = 110-Math.min(...ys);
+        for (const axis of [0,1]) {
+            const width = axis === 0, distance = width ? right-left : bottom-top;
+            if (!(distance > 0)) continue;
+            const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+            const label = document.createElementNS("http://www.w3.org/2000/svg","text");
+            const x = width ? (left+right)/2 : right+6, y = width ? top-6 : (top+bottom)/2;
+            const line = width ? `M${left} ${top}v-5h${distance}v5 M${left+1.4} ${top-6}l-1.4 1 1.4 1 M${right-1.4} ${top-6}l1.4 1 -1.4 1` :
+                `M${right} ${top}h5v${distance}h-5 M${right+4} ${top+1.4}l1 -1.4 1 1.4 M${right+4} ${bottom-1.4}l1 1.4 1 -1.4`;
+            path.setAttribute("d",line);
+            label.setAttribute("x",x); label.setAttribute("y",y);
+            label.setAttribute("font-size",3.8);
+            if (width) label.setAttribute("text-anchor","middle");
+            label.textContent = shownLength(distance,units === "in" ? 3 : 2) + " " + units;
+            label.addEventListener("pointerdown",event => {
+                if (event.button !== 0 || sketchModify) return;
+                event.stopPropagation();
+                event.preventDefault();
+                const bounds = label.getBoundingClientRect();
+                inlineDimension.style.left = Math.max(0,Math.min(bounds.left,innerWidth-90)) + "px";
+                inlineDimension.style.top = Math.max(0,Math.min(bounds.top-6,innerHeight-32)) + "px";
+                writeLength(inlineDimension,distance);
+                inlineDimension.dataset.axis = axis;
+                inlineDimension.dataset.index = index;
+                inlineDimension.hidden = false;
+                inlineDimension.focus();
+                inlineDimension.select();
+            });
+            dimensionLayer.append(path,label);
+        }
+    }
+    inlineDimension.onblur = () => { inlineDimension.hidden = true; };
+    inlineDimension.onkeydown = event => {
+        if (event.key === "Escape") { event.stopPropagation(); inlineDimension.blur(); return; }
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+            const axis = Number(inlineDimension.dataset.axis), size = readLength(inlineDimension);
+            if (!(size >= 0.01 && size <= 10000)) throw new Error("Enter a size between 0.01 and 10,000 mm.");
+            const before = allDrawings();
+            const index = Number(inlineDimension.dataset.index);
+            const target = index < 0 ? before.length-1 : index;
+            const drawing = before[target];
+            if (drawing.open || drawing.rules.length)
+                throw new Error("Dimension editing requires a closed drawing without vertex constraints.");
+            const vertices = drawing.outline.map(({X,Y}) => [X,Y]);
+            const low = [0,1].map(i => Math.min(...vertices.map(point => point[i])));
+            const span = low.map((value,i) => Math.max(...vertices.map(point => point[i]))-value);
+            const center = low.map((value,i) => value+span[i]/2);
+            const radii = vertices.map(point => Math.hypot(...subtract(point,center)));
+            const round = drawing.shape === "Circle" || vertices.length >= 96 &&
+                radii.every(value => Math.abs(value-radii[0]) <= radii[0]*1e-8);
+            const desired = span.map((value,i) => i === axis || round ? size : value);
+            const resized = vertices.map(point => point.map((value,i) => {
+                const anchor = drawing.dimensions?.Centered || round ? center[i] : low[i];
+                return anchor+(value-anchor)*desired[i]/span[i];
+            }));
+            extrudeProfile(resized,1);
+            const dimensions = { ...drawing.dimensions, Width:desired[0], Height:desired[1] };
+            const next = [...before];
+            next[target] = { ...drawing, points:resized, outline:resized.map(([X,Y])=>({X,Y})), shape:"Polygon", dimensions };
+            topologyUndo.push(before);
+            topologyRedo.length = 0;
+            drawings.splice(0,drawings.length,...next);
+            activateDrawing(-1);
+            inlineDimension.blur();
+            status.textContent = "Sketch dimension updated.";
+        } catch (error) { status.textContent = error.message; }
+    };
     function showSketch(active) {
         if (holeOpen() || bevelOpen()) featureDialog.close();
         chooseSketchPlane(false);
@@ -2177,6 +2324,7 @@ function startViewer() {
                 `M ${110+a.X} ${110-a.Y} L ${110+b.X} ${110-b.Y}`).join(" "));
         }
         editor.hidden = !active;
+        inlineDimension.hidden = true;
         byId("selection-tools").hidden = byId("measure").hidden = active;
         measurement = null;
         byId("measure").setAttribute("aria-pressed",false);
@@ -2252,7 +2400,7 @@ function startViewer() {
         pickingFace = false;
         const part = project.Parts[selected];
         byId("plane-choice").value = part.Plane ?? "XY";
-        byId("plane-offset").value = part.Plane === "XZ" ? -part.Y : part.Plane === "YZ" ? part.X : part.Z;
+        writeLength(byId("plane-offset"),part.Plane === "XZ" ? -part.Y : part.Plane === "YZ" ? part.X : part.Z);
         byId("plane-choice").disabled = byId("plane-offset").disabled = true;
         const closed = [part.Profile,...(part.AdditionalProfiles ?? [])].filter(Boolean);
         const paths = part.OpenPaths ?? [];
@@ -2260,7 +2408,8 @@ function startViewer() {
         const existing = [...closed,...paths].map((outline,index) => ({
             open: index >= closed.length, outline, points: outline.map(({X,Y}) => [X,Y]),
             shape: index < closed.length ? "Polygon" : "Open path", rules: part.Constraints?.[index] ?? [],
-            originalProfile: index < closed.length ? index : undefined
+            originalProfile: index < closed.length ? index : undefined,
+            dimensions:part.Dimensions?.[index]
         }));
         const joined = closeSketchPaths(existing);
         if (joined !== existing) topologyUndo.push(existing);
@@ -2357,7 +2506,8 @@ function startViewer() {
             if (snapped) return [0,0];
             if (drawing) return drawing.candidate;
         }
-        return local.map(Math.round);
+        const step = units === "in" ? 1.27 : 1;
+        return local.map(value => Math.round(value/step)*step);
     }
     plane.addEventListener("pointermove", event => {
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
@@ -2410,7 +2560,7 @@ function startViewer() {
             const distance = Math.hypot(x-a, y-b);
             if (distance < 0.01) return;
             calibration = null;
-            const answer = prompt("Actual distance (mm)", distance.toFixed(2));
+            const answer = promptLengths("Actual distance (mm)",distance);
             if (answer === null) { sketchHint(); return; }
             const scale = Number(answer) / distance;
             if (updateReference(scale, a + (reference.X-a)*scale, b + (reference.Y-b)*scale, reference.Opacity))
@@ -2442,10 +2592,10 @@ function startViewer() {
             twoPointShape() && points.length === 2) && switchDrawing(-1,shape.value,false,true)) return;
         drawSketch();
     }
-    const vertexInput = () => ["vertex-x", "vertex-y"].map(id => byId(id).valueAsNumber);
+    const vertexInput = () => ["vertex-x","vertex-y"].map(id => readLength(byId(id)));
     vertexPicker.onchange = () => {
         const point = points[vertexPicker.selectedIndex];
-        if (point) [byId("vertex-x").value, byId("vertex-y").value] = point;
+        if (point) ["vertex-x","vertex-y"].forEach((id,i) => writeLength(byId(id),point[i]));
     };
     byId("add-vertex").onclick = () => {
         const next = vertexInput();
@@ -2550,7 +2700,7 @@ function startViewer() {
     byId("extrude").onclick = () => finishSketch(true);
     function finishSketch(extrude) {
         try {
-            const height = document.querySelector("#height").valueAsNumber;
+            const height = readLength(byId("height"));
             const next = allDrawings();
             const drawingsToSave = activeDrawing < 0 && points.length ? joinSketchDrawing(next,next.length-1) : next;
             if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
@@ -2559,8 +2709,9 @@ function startViewer() {
             if (extrude && !closed.length) throw new Error("Extrude requires a closed profile.");
             const profiles = closed.map(drawing => drawing.outline);
             const constraints = [...closed,...paths].map(drawing => drawing.rules.length ? drawing.rules : null);
+            const dimensions = closed.map(drawing => drawing.dimensions ?? null);
             const plane = byId("plane-choice").value;
-            const offset = byId("plane-offset").valueAsNumber;
+            const offset = readLength(byId("plane-offset"));
             if (editing < 0 && (!Number.isFinite(offset) || Math.abs(offset) > 10000))
                 throw new Error("Enter a plane offset between −10,000 and 10,000 mm.");
             const [X,Y,Z] = editing < 0 ? modelPoint({ Plane: plane, X: 0, Y: 0, Z: 0 }, [0,0,offset]) : [0,0,0];
@@ -2574,7 +2725,8 @@ function startViewer() {
                 ...previous, Profile: profiles[0] ?? null, AdditionalProfiles: profiles.length > 1 ? profiles.slice(1) : undefined,
                 OpenPaths: paths.length ? paths.map(drawing => drawing.outline) : undefined,
                 SketchId: link, Hidden: previous?.Hidden || false, ReferenceImage: reference ?? undefined,
-                Constraints: constraints.some(Boolean) ? constraints : undefined };
+                Constraints: constraints.some(Boolean) ? constraints : undefined,
+                Dimensions:dimensions.some(Boolean) ? dimensions : undefined };
             if (previous?.SketchId) {
                 for (let i = 0; i < list.length; i++) {
                     const item = list[i];
@@ -2589,9 +2741,10 @@ function startViewer() {
             const parts = extrude ? extrudeSketch(list, index, height, operation, bodyIndex) : list;
             if (!changeParts(parts, extrude && bodyIndex >= 0 ? bodyIndex :
                 !extrude || operation === "cut" ? parts.indexOf(list[index]) : parts.length - 1,
-                reference ? 22 : constraints.some(Boolean) ? 21 : paths.length ? 17 : profiles.length > 1 ? 14 : 11)) return;
+                reference ? 22 : constraints.some(Boolean) ? 21 : dimensions.some(Boolean) ? 20 :
+                    paths.length ? 17 : profiles.length > 1 ? 14 : 11)) return;
             showSketch(false);
-            status.textContent = extrude ? `Extruded ${height} mm · Drag to orbit · Pinch or scroll to zoom` : "Sketch saved.";
+            status.textContent = extrude ? `Extruded ${shownLength(height)} ${units} · Drag to orbit · Pinch or scroll to zoom` : "Sketch saved.";
         } catch (error) {
             status.textContent = error.message;
         }
@@ -2718,7 +2871,7 @@ function startViewer() {
     };
     byId("build-volume").onclick = event => {
         const { X, Y, Z } = project.Bed ?? emptyProject().Bed;
-        const answer = prompt("Build volume X, Y, Z (mm)", `${X}, ${Y}, ${Z}`);
+        const answer = promptLengths("Build volume X, Y, Z (mm)",`${X}, ${Y}, ${Z}`);
         if (answer === null) return;
         const dimensions = answer.split(",").map(Number);
         if (dimensions.length !== 3 || !dimensions.every(value => value >= 1 && value <= 10000)) {
@@ -2885,7 +3038,7 @@ function startViewer() {
                 if (measurement.length === 1) status.textContent = "Pick the second point.";
                 else {
                     const offsets = subtract(measurement[1],measurement[0]);
-                    status.textContent = `${Math.hypot(...offsets).toFixed(2)} mm · ΔX ${offsets[0].toFixed(2)} · ΔY ${offsets[1].toFixed(2)} · ΔZ ${offsets[2].toFixed(2)}`;
+                    status.textContent = `${(Math.hypot(...offsets)/unitScale()).toFixed(2)} ${units} · ΔX ${shownLength(offsets[0],2)} · ΔY ${shownLength(offsets[1],2)} · ΔZ ${shownLength(offsets[2],2)}`;
                     measurement.length = 0;
                 }
                 return;
@@ -3111,6 +3264,43 @@ function startViewer() {
             event.pointerType === "touch" && event.target.closest("#view, #sketch-plane"))
             event.preventDefault();
     });
+    const unitsChoice = byId("display-units");
+    function changeDisplayUnits(next) {
+        if (next === units) return;
+        const inputs = ["height","build-extrude-distance","plane-offset","vertex-x","vertex-y",
+            "feature-amount","feature-chamfer","feature-pitch","feature-depth","inline-dimension","hole-depth","hole-seat-diameter"];
+        if (byId("hole-type").value !== "Countersink") inputs.push("hole-seat-size");
+        const previous = units, factor = unitScale();
+        units = next;
+        for (const id of inputs) {
+            const input = byId(id);
+            const value = input.valueAsNumber;
+            if (Number.isFinite(value)) writeLength(input,value*factor);
+            for (const range of ["min","max"]) if (input[range]) input[range] = input[range]*factor/unitScale();
+        }
+        for (const label of document.querySelectorAll("label")) {
+            for (const node of label.childNodes) if (node.nodeType === Node.TEXT_NODE)
+                node.textContent = node.textContent.replace("(" + previous + ")", "(" + units + ")");
+        }
+        const featureLabel = byId("feature-amount-label").firstElementChild;
+        featureLabel.textContent = featureLabel.textContent.replace(previous,units);
+        inlineDimension.setAttribute("aria-label","Sketch dimension in " + (units === "in" ? "inches" : "millimeters"));
+        uploadPlate();
+        if (!editor.hidden) drawSketch();
+        if (featureDialog.open) updateFeaturePreview();
+        else updateExtrudePreview();
+        redraw();
+    }
+    unitsChoice.onchange = () => {
+        changeDisplayUnits(unitsChoice.value);
+        try { localStorage.setItem("layercad.displayUnits",units); } catch {}
+    };
+    try {
+        if (localStorage.getItem("layercad.displayUnits") === "in") {
+            unitsChoice.value = "in";
+            changeDisplayUnits("in");
+        }
+    } catch {}
     new ResizeObserver(redraw).observe(canvas);
     uploadPlate();
     fit();
