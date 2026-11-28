@@ -59,6 +59,114 @@ function binaryStl(triangles) {
     return bytes;
 }
 
+function sketchCurveCenter([a,b,c]) {
+    if (!c) return a;
+    const x = b[0]-a[0], y = b[1]-a[1], u = c[0]-a[0], v = c[1]-a[1];
+    const divisor = 2*(x*v-y*u), first = x*x+y*y, second = u*u+v*v;
+    return [a[0]+(first*v-second*y)/divisor,a[1]+(second*x-first*u)/divisor];
+}
+
+function solveSketchRelations(drawings,relations,pin = null) {
+    const byKey = new Map(drawings.map((drawing,index) => [drawing.key,index]));
+    const involved = new Set(relations.flatMap(({A,B}) => [A.Drawing,B.Drawing]));
+    const next = drawings.map(drawing => involved.has(drawing.key) ?
+        { ...drawing, points:drawing.points.map(point => point.slice()) } : drawing);
+    const find = ({ Drawing }) => next[byKey.get(Drawing)];
+    const point = ref => find(ref).points[ref.Point];
+    const edge = ref => {
+        const drawing = find(ref);
+        return [drawing.points[ref.Edge],drawing.points[(ref.Edge+1)%drawing.points.length]];
+    };
+    const length = ([a,b]) => Math.hypot(b[0]-a[0],b[1]-a[1]);
+    const radius = points => length([sketchCurveCenter(points),points[points.length === 2 ? 1 : 0]]);
+    const rows = [];
+    // Hold the driving coordinate or drawing at the value the user just entered.
+    const fixed = pin ? next[byKey.get(pin.drawing)]?.points ?? [] : [];
+    const pinned = new Set(pin?.point === undefined ? fixed : fixed.slice(pin.point,pin.point+1));
+    function row(points,value) {
+        rows.push({ value,variables:[...new Set(points)].filter(point => !pinned.has(point))
+            .flatMap(point => [[point,0],[point,1]]) });
+    }
+    function join(a,b) {
+        for (const axis of [0,1]) row([a,b],() => a[axis]-b[axis]);
+    }
+    for (const { Kind,A,B } of relations) {
+        if (Kind === "Coincident") join(point(A),point(B));
+        if (Kind === "Equal") {
+            const first = A.Edge === undefined ? find(A).points : edge(A);
+            const second = B.Edge === undefined ? find(B).points : edge(B);
+            const measure = A.Edge === undefined ? radius : length;
+            const controls = points => measure === radius && points.length === 2 && !pinned.has(points[1]) ?
+                points.slice(1) : points;
+            row([...controls(first),...controls(second)],() => measure(first)-measure(second));
+        }
+        if (Kind === "Tangent") {
+            const [a,b] = edge(A), curve = find(B).points, tip = point(B);
+            const joinAt = point(A);
+            join(joinAt,tip);
+            row([a,b,...curve],() => {
+                const center = sketchCurveCenter(curve);
+                return ((b[0]-a[0])*(tip[0]-center[0])+(b[1]-a[1])*(tip[1]-center[1]))/length([a,b]);
+            });
+        }
+    }
+    for (const drawing of next) {
+        if (!involved.has(drawing.key)) continue;
+        const { points,locks,rules } = drawing;
+        if (drawing.axisAligned && points.length === 4) for (let i = 0; i < 4; i++) {
+            const a = points[i], b = points[(i+1)%4], axis = i%2 === 0 ? 1 : 0;
+            row([a,b],() => a[axis]-b[axis]);
+        }
+        for (const { Vertex,Kind } of rules) {
+            const a = points[Vertex], b = points[(Vertex+1)%points.length];
+            if (Number(Kind) === 2) {
+                for (const axis of [0,1]) row([a],() => a[axis]);
+            } else {
+                const axis = Number(Kind) === 0 ? 1 : 0;
+                row([a,b],() => a[axis]-b[axis]);
+            }
+        }
+        locks?.Values.forEach((value,axis) => {
+            if (!value) return;
+            if (["Line","Open path","Polygon"].includes(locks.Tool)) {
+                const pair = points.slice(axis,axis+2);
+                row(pair,() => length(pair)-value);
+            } else if (locks.Tool === "Circle" && drawing.shape === "Circle") {
+                row(points,() => 2*length(points)-value);
+            } else {
+                row(points,() => {
+                    const values = points.map(point => point[axis]);
+                    return Math.max(...values)-Math.min(...values)-value;
+                });
+            }
+        });
+    }
+    const tolerance = 1e-8;
+    const satisfies = () => rows.every(row => Math.abs(row.value()) <= tolerance);
+    for (let pass = 0; pass < 240 && !satisfies(); pass++) {
+        for (const { value,variables } of rows) {
+            const residual = value();
+            if (!Number.isFinite(residual)) throw new Error("The constraint would collapse a line or flatten an arc.");
+            if (Math.abs(residual) <= tolerance || !variables.length) continue;
+            const gradient = variables.map(([point,axis]) => {
+                const original = point[axis], step = 1e-5;
+                point[axis] = original+step;
+                const plus = value();
+                point[axis] = original-step;
+                const minus = value();
+                point[axis] = original;
+                return (plus-minus)/(2*step);
+            });
+            const norm = gradient.reduce((sum,derivative) => sum+derivative*derivative,0);
+            if (!(norm > 1e-14 && Number.isFinite(norm))) continue;
+            const step = Math.max(-10,Math.min(10,residual/norm));
+            variables.forEach(([point,axis],index) => { point[axis] -= step*gradient[index]; });
+        }
+    }
+    if (!satisfies()) throw new Error("These constraints or locked dimensions conflict with the requested change.");
+    return next;
+}
+
 function shapeProfile(shape, points) {
     if (shape === "Polygon") return points;
     if (["Arc","Three-point circle","Three-point rectangle","Slot"].includes(shape)) {
@@ -79,8 +187,7 @@ function shapeProfile(shape, points) {
                 at(center,Math.abs(height),heading+offset+i*Math.PI/48));
             return [...half(b,-Math.PI/2),...half(a,Math.PI/2)];
         }
-        const square = u*u+v*v;
-        const center = [a[0]+(length**2*v-square*y)/(2*turn),a[1]+(square*x-length**2*u)/(2*turn)];
+        const center = sketchCurveCenter(points);
         const radius = Math.hypot(a[0]-center[0],a[1]-center[1]);
         const angle = ([px,py]) => Math.atan2(py-center[1],px-center[0]);
         const full = Math.PI*2, start = angle(a);
@@ -210,7 +317,7 @@ function splitSketchProfile(outline,path) {
     return regions;
 }
 
-function stitchSketchPath(points, drawings, start) {
+function stitchSketchPath(points, drawings, start, protectedDrawing = () => false) {
     const match = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]) <= 1e-7;
     const used = new Set([start]);
     let path = points;
@@ -220,7 +327,8 @@ function stitchSketchPath(points, drawings, start) {
             const end = prepend ? path[0] : path.at(-1);
             const candidates = [];
             drawings.forEach((drawing,index) => {
-                if (!drawing.open || used.has(index) || drawing.rules.length || drawing.locks) return;
+                if (!drawing.open || used.has(index) || drawing.rules.length || drawing.locks ||
+                    drawing.shape === "Arc" || protectedDrawing(drawing)) return;
                 const next = drawing.outline.map(({X,Y}) => [X,Y]);
                 if (match(end,next[0])) candidates.push({ index, points:next });
                 if (match(end,next.at(-1))) candidates.push({ index, points:next.slice().reverse() });
@@ -303,4 +411,4 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     return { removed,pieces,shared };
 }
 
-if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,stitchSketchPath,trimSketchSegment};
+if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,stitchSketchPath,trimSketchSegment};

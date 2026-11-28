@@ -2244,6 +2244,13 @@ function startViewer() {
     let drawingDrag = null, drawingMove = null;
     let rules = [];
     let drawingLocks = null;
+    let relations = [], relationPick = null, relationHover = null;
+    const relationButtons = Object.fromEntries(["Coincident","Tangent","Equal"].map(kind =>
+        [kind,byId("constraint-"+kind.toLowerCase())]));
+    const relationMarkers = byId("sketch-relation-markers");
+    const relationList = byId("sketch-relations");
+    const related = drawing => drawing?.key && relations.some(({A,B}) => A.Drawing === drawing.key || B.Drawing === drawing.key);
+    const snapshot = (items = drawings) => ({ drawings:items.slice(),relations });
     const rulePicker = byId("constraint-rule");
     const vertexPicker = byId("constraint-vertex");
     rulePicker.onchange = () => {
@@ -2255,6 +2262,12 @@ function startViewer() {
         if (rules.some(item => item.Vertex === Vertex && item.Kind === Kind)) return;
         try {
             const next = [...rules, { Vertex, Kind }];
+            if (related(drawings[activeDrawing])) {
+                const before = allDrawings();
+                const updated = before.map((drawing,i) => i === activeDrawing ? { ...drawing,rules:next } : drawing);
+                commitRelationEdit(before,resolveRelations(updated,relations),relations,activeDrawing);
+                return;
+            }
             const solved = JSON.parse(geometryEngine.constrain(JSON.stringify({
                 Points: points.map(([X,Y]) => ({ X,Y })), Rules: next, Preferred: Vertex
             })));
@@ -2300,9 +2313,10 @@ function startViewer() {
     const placementLocks = [null,null];
     const lockedOutline = () => shape.value === "Polygon" && drawingLocks && !segmentDimensions(drawingLocks.Tool);
     const canUndoSketchPoint = () => points.length && !rules.length &&
-        (!drawingLocks || points.length > (drawings[activeDrawing]?.points.length ?? 0));
+        !related(drawings[activeDrawing]) && (!drawingLocks || points.length > (drawings[activeDrawing]?.points.length ?? 0));
     function placementLabels() {
-        if (editor.hidden || !points.length || rules.length || lockedOutline() || sketchModify || calibration || drawingDrag)
+        if (editor.hidden || !points.length || rules.length || lockedOutline() || related(drawings[activeDrawing]) ||
+            sketchModify || calibration || drawingDrag)
             return [];
         if (shapePointCount() && points.length >= shapePointCount()) return [];
         return placementNames(shape.value);
@@ -2362,9 +2376,10 @@ function startViewer() {
             point.every((value, axis) => value === outline[i-1][axis]))))
             throw new Error("Place at least two distinct consecutive points for the open path.");
         if (!open) extrudeProfile(outline,1);
-        return { open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
+        return { key:drawings[activeDrawing]?.key ?? crypto.randomUUID(),
+            open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
             originalProfile: drawings[activeDrawing]?.originalProfile, dimensions:drawings[activeDrawing]?.dimensions,
-            locks:drawingLocks };
+            axisAligned:drawings[activeDrawing]?.axisAligned, locks:drawingLocks };
     }
     function allDrawings(closePolyline = false) {
         const result = [...drawings];
@@ -2376,7 +2391,7 @@ function startViewer() {
     function extendSketchProfile(path, drawings) {
         if (!booleanEngine) return null;
         for (const [index,drawing] of drawings.entries()) {
-            if (drawing.open || drawing.rules.length || drawing.locks) continue;
+            if (drawing.open || drawing.rules.length || drawing.locks || related(drawing)) continue;
             const outline = drawing.outline.map(({X,Y}) => [X,Y]);
             for (const arc of sketchProfileArcs(outline,path.at(-1),path[0])) {
                 const loop = [...path,...arc];
@@ -2391,11 +2406,11 @@ function startViewer() {
     }
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
-        if (drawing.rules.length || drawing.locks) return next;
+        if (drawing.rules.length || drawing.locks || drawing.shape === "Arc" || related(drawing)) return next;
         let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
         let used = new Set([index]), open = drawing.open;
         if (open) {
-            const path = stitchSketchPath(joined,next,index);
+            const path = stitchSketchPath(joined,next,index,related);
             ({ points:joined, used } = path);
             open = !path.closed;
             if (open) {
@@ -2413,7 +2428,7 @@ function startViewer() {
             // Restart after each join so a bridge can connect several profiles.
             for (let i = 0; i < next.length; i++) {
                 const other = next[i];
-                if (used.has(i) || other.open || other.rules.length || other.locks) continue;
+                if (used.has(i) || other.open || other.rules.length || other.locks || related(other)) continue;
                 const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
                 if (!merged || merged.length > 256) continue;
                 joined = merged;
@@ -2465,6 +2480,7 @@ function startViewer() {
             if (i === index || drawing.open) return [drawing];
             const regions = splitSketchProfile(drawing.outline.map(({X,Y}) => [X,Y]),path);
             if (regions.length < 2) return [drawing];
+            if (related(drawing)) throw new Error("Remove the affected sketch constraints before splitting this profile.");
             split = true;
             return regions.map((points,region) => ({
                 open:false, points, outline:points.map(([X,Y]) => ({X,Y})),
@@ -2487,7 +2503,7 @@ function startViewer() {
             if (onlyIfJoined && joined === next) return false;
             const placedLine = activeDrawing < 0 && shape.value === "Line" && points.length === 2;
             if (joined !== next || placedLine) {
-                topologyUndo.push(split !== next || placedLine ? drawings.slice() : next);
+                topologyUndo.push(snapshot(split !== next || placedLine ? drawings : next));
                 topologyRedo.length = 0;
             }
             drawings.splice(0,drawings.length,...joined);
@@ -2507,6 +2523,9 @@ function startViewer() {
     }
     function setSketchModify(mode) {
         sketchModify = mode;
+        relationPick = relationHover = null;
+        for (const [kind,button] of Object.entries(relationButtons)) button.setAttribute("aria-pressed",mode === kind);
+        paintRelationMarkers();
         firstCombineProfile = -1;
         modifyPreview.removeAttribute("points");
         byId("sketch-trim").setAttribute("aria-pressed",mode === "trim");
@@ -2517,6 +2536,210 @@ function startViewer() {
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select a closed profile to offset.";
+        if (relationButtons[mode]) showRelationHint();
+    }
+    const isSketchCurve = drawing => ["Circle","Three-point circle","Arc"].includes(drawing.shape);
+    const isSketchStraight = drawing => straightPath(drawing.shape) || drawing.shape === "Polygon";
+    function regenerateDrawing(drawing, controls = drawing.points) {
+        const profile = isSketchStraight(drawing) ? controls : shapeProfile(drawing.shape,controls);
+        if (!drawing.open) extrudeProfile(profile,1);
+        else if (profile.length < 2 || profile.some((point,i) => i && Math.hypot(...subtract(point,profile[i-1])) < 1e-8))
+            throw new Error("That change would collapse an open segment.");
+        return { ...drawing,points:controls,outline:profile.map(([X,Y]) => ({X,Y})) };
+    }
+    function restoreSketchDrawing(drawing,saved) {
+        const key = typeof saved?.Key === "string" ? saved.Key : crypto.randomUUID();
+        drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true };
+        if (["Circle","Three-point circle","Arc"].includes(saved?.Shape) &&
+            (saved.Shape === "Arc") === drawing.open &&
+            saved.Points?.length === (saved.Shape === "Circle" ? 2 : 3) && Array.isArray(saved.Points) &&
+            saved.Points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) {
+            try { return regenerateDrawing({ ...drawing,shape:saved.Shape },saved.Points); }
+            catch { return drawing; }
+        }
+        if (!drawing.open && drawing.points.length === 96 &&
+            (!drawing.locks || drawing.locks.Tool === "Circle")) {
+            const center = [0,1].map(axis => drawing.points.reduce((sum,p) => sum+p[axis],0)/96);
+            const radius = Math.hypot(...subtract(drawing.points[0],center));
+            if (radius > .01 && drawing.points.every(point => Math.abs(Math.hypot(...subtract(point,center))-radius) < 1e-7))
+                return { ...drawing,shape:"Circle",points:[center,[center[0]+radius,center[1]]] };
+        }
+        return drawing;
+    }
+    function readSketchRelations(saved,items) {
+        if (!Array.isArray(saved)) return [];
+        const byKey = new Map(items.map(drawing => [drawing.key,drawing]));
+        const validPoint = (ref,drawing) => Number.isInteger(ref.Point) && ref.Point >= 0 && ref.Point < drawing.points.length;
+        const validEdge = (ref,drawing) => isSketchStraight(drawing) && Number.isInteger(ref.Edge) &&
+            ref.Edge >= 0 && ref.Edge < drawing.points.length-(drawing.open ? 1 : 0);
+        return saved.slice(0,128).filter(relation => {
+            const { Kind,A,B } = relation ?? {};
+            const a = byKey.get(A?.Drawing), b = byKey.get(B?.Drawing);
+            if (!a || !b) return false;
+            if (Kind === "Coincident") return validPoint(A,a) && validPoint(B,b);
+            if (Kind === "Equal") return validEdge(A,a) && validEdge(B,b) ||
+                A.Edge === undefined && B.Edge === undefined && isSketchCurve(a) && isSketchCurve(b);
+            return Kind === "Tangent" && validEdge(A,a) && validPoint(A,a) &&
+                [A.Edge,(A.Edge+1)%a.points.length].includes(A.Point) && b.shape === "Arc" && [0,1].includes(B.Point);
+        });
+    }
+    function resolveRelations(items,next,pin) {
+        if (!next.length) return items;
+        return solveSketchRelations(items,next,pin).map((drawing,i) =>
+            drawing === items[i] ? drawing : regenerateDrawing(drawing));
+    }
+    function commitRelationEdit(before,next,nextRelations,index = -1) {
+        topologyUndo.push(snapshot(before));
+        topologyRedo.length = 0;
+        relations = nextRelations;
+        drawings.splice(0,drawings.length,...next);
+        activateDrawing(index);
+    }
+    function showRelationHint() {
+        const text = {
+            Coincident:["Pick the first point.","Pick the point to join to it."],
+            Tangent:["Pick a line segment near the intended join.","Pick the endpoint of the arc to make tangent."],
+            Equal:["Pick a line segment, circle, or arc.","Pick another segment or round curve of the same type."]
+        };
+        status.textContent = text[sketchModify][relationPick ? 1 : 0];
+    }
+    function relationEntity(drawing) {
+        if (!["Rectangle","Triangle"].includes(drawing.shape)) return drawing;
+        return { ...drawing,shape:"Polygon",axisAligned:drawing.shape === "Rectangle",
+            points:drawing.outline.map(({X,Y}) => [X,Y]) };
+    }
+    for (const [kind,button] of Object.entries(relationButtons)) button.onclick = () => {
+        button.closest("details").open = false;
+        if (sketchModify === kind) { setSketchModify(null); sketchHint(); return; }
+        if (!startDrawing()) return;
+        drawings.splice(0,drawings.length,...drawings.map(drawing =>
+            drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() }));
+        setSketchModify(kind);
+        drawSketch();
+    };
+    function relationAt(event) {
+        const matrix = sketchSurface.getScreenCTM();
+        const screen = ([x,y]) => {
+            const p = new DOMPoint(x+110,110-y).matrixTransform(matrix);
+            return [p.x,p.y];
+        };
+        const pointer = [event.clientX,event.clientY];
+        let nearest = null, best = event.pointerType === "touch" ? 19 : 12;
+        function consider(drawing,samples,ref) {
+            for (let i = 0; i < Math.max(1,samples.length-1); i++) {
+                const a = screen(samples[i]), b = screen(samples[i+1] ?? samples[i]);
+                const [dx,dy] = subtract(b,a), [x,y] = subtract(pointer,a);
+                const t = Math.max(0,Math.min(1,(x*dx+y*dy)/(dx*dx+dy*dy || 1)));
+                const distance = Math.hypot(x-t*dx,y-t*dy);
+                const Point = sketchModify === "Tangent" && ref.Edge !== undefined ?
+                    (t <= .5 ? ref.Edge : (ref.Edge+1)%drawing.points.length) : ref.Point;
+                if (distance >= best || sketchModify !== "Tangent" && relationPick?.Drawing === drawing.key &&
+                    relationPick.Edge === ref.Edge && relationPick.Point === Point) continue;
+                best = distance;
+                nearest = { Drawing:drawing.key,...ref,Point };
+            }
+        }
+        for (const item of drawings) {
+            const drawing = relationEntity(item);
+            const { points } = drawing;
+            const straight = isSketchStraight(drawing);
+            const secondTangent = sketchModify === "Tangent" && relationPick;
+            if (sketchModify === "Coincident" || secondTangent) {
+                const indices = straight && !secondTangent ? points.map((_,i) => i) :
+                    drawing.shape === "Arc" ? [0,1] : drawing.shape === "Circle" && !secondTangent ? [0] : [];
+                for (const i of indices) consider(drawing,[points[i]],{ Point:i });
+            } else if (straight && !(sketchModify === "Equal" && relationPick && relationPick.Edge === undefined)) {
+                for (let i = 0; i < points.length-(drawing.open ? 1 : 0); i++)
+                    consider(drawing,[points[i],points[(i+1)%points.length]],{ Edge:i });
+            } else if (sketchModify === "Equal" && isSketchCurve(drawing) &&
+                       (!relationPick || relationPick.Edge === undefined)) {
+                const curve = drawing.outline.map(({X,Y}) => [X,Y]);
+                if (!drawing.open) curve.push(curve[0]);
+                consider(drawing,curve,{});
+            }
+        }
+        return nearest;
+    }
+    function relationSamples(ref) {
+        const drawing = relationEntity(drawings.find(item => item.key === ref.Drawing));
+        if (ref.Edge !== undefined) return [drawing.points[ref.Edge],drawing.points[(ref.Edge+1)%drawing.points.length]];
+        if (ref.Point !== undefined) return [drawing.points[ref.Point]];
+        const curve = drawing.outline.map(({X,Y}) => [X,Y]);
+        if (!drawing.open) curve.push(curve[0]);
+        return curve;
+    }
+    function paintRelationMarkers() {
+        relationMarkers.replaceChildren();
+        for (const [ref,selected] of [[relationHover,false],[relationPick,true]]) {
+            if (!ref) continue;
+            const samples = relationSamples(ref);
+            const addPoint = ([x,y]) => {
+                const marker = document.createElementNS("http://www.w3.org/2000/svg","circle");
+                marker.setAttribute("cx",110+x);
+                marker.setAttribute("cy",110-y);
+                marker.setAttribute("r",2.4);
+                marker.classList.toggle("selected",selected);
+                relationMarkers.append(marker);
+            };
+            if (samples.length === 1) addPoint(samples[0]);
+            else {
+                const marker = document.createElementNS("http://www.w3.org/2000/svg","polyline");
+                marker.setAttribute("points",svgPoints(samples));
+                marker.classList.toggle("selected",selected);
+                relationMarkers.append(marker);
+                if (ref.Point !== undefined) addPoint(samples[ref.Point === ref.Edge ? 0 : 1]);
+            }
+        }
+    }
+    function applySketchRelation(event) {
+        const hit = relationAt(event);
+        if (!hit) return;
+        if (!relationPick) { relationPick = hit; paintRelationMarkers(); showRelationHint(); return; }
+        const A = relationPick, B = hit;
+        const same = (a,b) => a.Drawing === b.Drawing && a.Edge === b.Edge && a.Point === b.Point;
+        if (same(A,B)) { status.textContent = "Pick a different point or edge."; return; }
+        const Kind = sketchModify;
+        if (relations.some(item => item.Kind === Kind && (same(item.A,A) && same(item.B,B) ||
+            Kind !== "Tangent" && same(item.A,B) && same(item.B,A)))) {
+            status.textContent = "That constraint is already applied.";
+            return;
+        }
+        try {
+            if (relations.length >= 128) throw new Error("A sketch can contain up to 128 geometric constraints.");
+            const next = [...relations,{ Kind,A,B }];
+            const candidates = drawings.map(drawing =>
+                drawing.key === A.Drawing || drawing.key === B.Drawing ? relationEntity(drawing) : drawing);
+            let solved;
+            if (A.Drawing !== B.Drawing) {
+                try { solved = resolveRelations(candidates,next,{ drawing:A.Drawing }); }
+                catch { solved = resolveRelations(candidates,next); }
+            } else solved = resolveRelations(candidates,next);
+            relationHover = relationPick = null;
+            commitRelationEdit(drawings,solved,next);
+            status.textContent = relationButtons[Kind].textContent+" applied.";
+        } catch (error) { status.textContent = error.message; }
+    }
+    function drawRelationList() {
+        relationList.hidden = !relations.length;
+        relationList.replaceChildren(...relations.map((relation,index) => {
+            const row = document.createElement("li");
+            const button = document.createElement("button");
+            const label = relationButtons[relation.Kind].textContent;
+            const number = ref => drawings.findIndex(drawing => drawing.key === ref.Drawing)+1;
+            row.append(document.createTextNode(`${label} · ${number(relation.A)}, ${number(relation.B)} `));
+            button.type = "button";
+            button.textContent = "Remove";
+            button.setAttribute("aria-label",`Remove ${label} constraint ${index+1}`);
+            button.onclick = () => {
+                try {
+                    const before = allDrawings();
+                    commitRelationEdit(before,before,relations.filter((_,i) => i !== index),activeDrawing);
+                    status.textContent = "Sketch constraint removed.";
+                } catch (error) { status.textContent = error.message; }
+            };
+            row.append(button);
+            return row;
+        }));
     }
     for (const mode of ["trim","combine","break","offset"]) {
         byId("sketch-"+mode).onclick = event => {
@@ -2528,7 +2751,10 @@ function startViewer() {
     }
     function replaceSketchDrawings(next, message) {
         if (next.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
-        topologyUndo.push(drawings.slice());
+        const retained = new Set(next.map(drawing => drawing.key));
+        if (relations.some(({A,B}) => !retained.has(A.Drawing) || !retained.has(B.Drawing)))
+            throw new Error("Remove the affected sketch constraints before changing this outline.");
+        topologyUndo.push(snapshot());
         topologyRedo.length = 0;
         drawings.splice(0,drawings.length,...next);
         setSketchModify(sketchModify);
@@ -2589,6 +2815,7 @@ function startViewer() {
         return -1;
     }
     function applySketchModify(event) {
+        if (relationButtons[sketchModify]) { applySketchRelation(event); return; }
         try {
             if (sketchModify === "offset") {
                 if (!booleanEngine) throw new Error("The geometry engine is still loading.");
@@ -2646,17 +2873,19 @@ function startViewer() {
     }
     function stepSketchTopology(from,to) {
         if (!from.length) return false;
-        to.push(drawings.slice());
-        drawings.splice(0,drawings.length,...from.pop());
+        to.push(snapshot());
+        const previous = from.pop();
+        drawings.splice(0,drawings.length,...previous.drawings);
+        relations = previous.relations;
         setSketchModify(sketchModify);
         activateDrawing(-1);
         return true;
     }
     function cancelSketchDrawing() {
         if (drawingDrag) {
-            const { id, index, before, moving } = drawingDrag;
+            const { id, before, moving } = drawingDrag;
             drawingDrag = null;
-            if (moving) setDrawingPoints(index,before);
+            if (moving) applyDrawingPositions(before);
             if (drawingCenters.hasPointerCapture(id)) drawingCenters.releasePointerCapture(id);
             drawSketch();
             status.textContent = "Drawing move canceled.";
@@ -2784,6 +3013,21 @@ function startViewer() {
                 outline: drawing.outline.map(({X,Y}) => ({ X:X+dx,Y:Y+dy })) };
         }
     }
+    function connectedDrawings(index) {
+        if (!related(drawings[index])) return [index];
+        const keys = new Set([drawings[index].key]);
+        for (let count = 0; count !== keys.size;) {
+            count = keys.size;
+            for (const { A,B } of relations) if (keys.has(A.Drawing) || keys.has(B.Drawing)) {
+                keys.add(A.Drawing);
+                keys.add(B.Drawing);
+            }
+        }
+        return drawings.flatMap((drawing,i) => keys.has(drawing.key) ? [i] : []);
+    }
+    function applyDrawingPositions(positions) {
+        for (const [index,points] of positions) setDrawingPoints(index,points);
+    }
     drawingCenters.addEventListener("pointerdown",event => {
         const marker = event.target.closest("[data-drawing]");
         if (!marker || !event.isPrimary || event.button !== 0 || calibration || sketchModify ||
@@ -2791,15 +3035,15 @@ function startViewer() {
         event.stopPropagation();
         event.preventDefault();
         const index = Number(marker.dataset.drawing);
-        const constraints = index === activeDrawing ? rules : drawings[index].rules;
-        if (constraints.some(rule => Number(rule.Kind) === 2)) {
-            status.textContent = "Clear the drawing's origin constraint to move it.";
+        const group = connectedDrawings(index);
+        if (group.some(i => (i === activeDrawing ? rules : drawings[i].rules).some(rule => Number(rule.Kind) === 2))) {
+            status.textContent = "Clear the origin constraint before moving these drawings.";
             return;
         }
-        drawingDrag = { id:event.pointerId, index, readyAt:performance.now()+250,
+        drawingDrag = { id:event.pointerId, readyAt:performance.now()+250,
             start:[event.clientX,event.clientY], position:sketchPoint(event),
             center:[Number(marker.getAttribute("cx"))-110,110-Number(marker.getAttribute("cy"))],
-            before:drawingPoints(index).slice(), moving:false };
+            before:group.map(i => [i,drawingPoints(i).slice()]), moving:false };
         drawingCenters.setPointerCapture(event.pointerId);
     });
     drawingCenters.addEventListener("pointermove",event => {
@@ -2816,7 +3060,7 @@ function startViewer() {
         const [x,y] = drawingDrag.center;
         const snapped = withinSketchSnapRange([x+dx,y+dy],event.pointerType);
         if (snapped) { dx = -x; dy = -y; }
-        setDrawingPoints(drawingDrag.index,drawingDrag.before.map(([x,y]) => [x+dx,y+dy]));
+        applyDrawingPositions(drawingDrag.before.map(([index,points]) => [index,points.map(([x,y]) => [x+dx,y+dy])]));
         drawSketch();
         sketchOrigin.classList.toggle("snapped",snapped);
     });
@@ -2824,9 +3068,9 @@ function startViewer() {
         if (calibration) return;
         event.stopPropagation();
         if (event.pointerId !== drawingDrag?.id) return;
-        const { index,before,moving } = drawingDrag;
+        const { before,moving } = drawingDrag;
         if (moving) {
-            drawingMove = { index,before,after:drawingPoints(index).slice(),undone:false };
+            drawingMove = { before,after:before.map(([i]) => [i,drawingPoints(i).slice()]),undone:false };
             redoPoints.length = 0;
         }
         drawingDrag = null;
@@ -2834,7 +3078,7 @@ function startViewer() {
     });
     for (const event of ["pointercancel","lostpointercapture"]) drawingCenters.addEventListener(event,() => {
         if (drawingDrag?.moving) {
-            setDrawingPoints(drawingDrag.index,drawingDrag.before);
+            applyDrawingPositions(drawingDrag.before);
             drawSketch();
         }
         drawingDrag = null;
@@ -2863,6 +3107,8 @@ function startViewer() {
             drawingGroup.append(element);
             addDrawingCenter(drawing.outline.map(({X,Y}) => [X,Y]),drawing.open,index);
         });
+        paintRelationMarkers();
+        drawRelationList();
         addDrawingCenter(profile,open,activeDrawing);
         drawingChoice.replaceChildren(...drawings.map((drawing,index) =>
             new Option(`${index + 1}. ${drawing.shape}`,String(index))), new Option("New drawing","-1"));
@@ -2886,9 +3132,9 @@ function startViewer() {
         vertexPicker.replaceChildren(...points.map(([x,y], i) => new Option(`${i + 1}   ${shownLength(x)}, ${shownLength(y)}`, String(i))));
         if (vertex && Number(vertex) < points.length) vertexPicker.value = vertex;
         rulePicker.disabled = !geometryEngine || shape.value !== "Polygon" || points.length < 3 || !!drawingLocks;
-        for (const id of ["move-vertex", "remove-vertex"])
-            byId(id).disabled = !points.length || !!rules.length || !!drawingLocks;
-        byId("add-vertex").disabled = !!rules.length || !!lockedOutline();
+        byId("move-vertex").disabled = !points.length || !!rules.length || !!drawingLocks;
+        byId("remove-vertex").disabled = !points.length || !!rules.length || !!drawingLocks || !!related(drawings[activeDrawing]);
+        byId("add-vertex").disabled = !!rules.length || !!lockedOutline() || !!related(drawings[activeDrawing]);
         renderPlacement();
     }
     const inlineDimension = byId("inline-dimension");
@@ -2921,7 +3167,8 @@ function startViewer() {
     function drawSketchDimensions(profile,open) {
         dimensionLayer.replaceChildren();
         const index = points.length ? activeDrawing : drawings.length-1;
-        const locks = points.length ? drawingLocks : drawings[index]?.locks;
+        const drawing = drawings[index];
+        const locks = points.length ? drawingLocks : drawing?.locks;
         if (!points.length && index >= 0) {
             profile = drawings[index].outline.map(({X,Y}) => [X,Y]);
             open = drawings[index].open;
@@ -2937,13 +3184,29 @@ function startViewer() {
             });
             return;
         }
+        const tool = points.length ? shape.value : drawing?.shape;
+        const controls = points.length ? points : drawing?.points;
+        if (tool === "Arc" && controls?.length === 3) {
+            const radius = Math.hypot(...subtract(controls[0],sketchCurveCenter(controls)));
+            const [x,y] = controls[2];
+            if (Number.isFinite(radius)) addDimensionLabel(index,0,110+x,105-y,radius,"Radius",false,true);
+            return;
+        }
+        if (open && straightPath(tool) && profile.length === 2) {
+            const [a,b] = profile;
+            addDimensionLabel(index,0,110+(a[0]+b[0])/2,105-(a[1]+b[1])/2,Math.hypot(...subtract(a,b)),"",false,true);
+            return;
+        }
         if (open) return;
         const [xs,ys] = [0,1].map(axis => profile.map(point => point[axis]));
         const left = Math.min(...xs)+110, right = Math.max(...xs)+110;
         const top = 110-Math.max(...ys), bottom = 110-Math.min(...ys);
-        const names = locks ? placementNames(locks.Tool) : [];
+        const names = locks ? placementNames(locks.Tool) :
+            ["Circle","Three-point circle"].includes(tool) ? ["Diameter"] : [];
         if (names.length === 1) {
-            addDimensionLabel(index,0,(left+right)/2,top-6,locks.Values[0],names[0],true,true);
+            const diameter = tool === "Three-point circle" ?
+                2*Math.hypot(...subtract(controls[0],sketchCurveCenter(controls))) : right-left;
+            addDimensionLabel(index,0,(left+right)/2,top-6,locks?.Values[0] ?? diameter,names[0],!!locks,true);
             return;
         }
         for (const axis of [0,1]) {
@@ -2960,9 +3223,18 @@ function startViewer() {
     }
     function resizeDimensionedDrawing(drawing,axis,size) {
         const locks = drawing.locks;
+        if (isSketchCurve(drawing)) {
+            const center = sketchCurveCenter(drawing.points);
+            const radialPoint = drawing.points[drawing.shape === "Circle" ? 1 : 0];
+            const diameter = drawing.open ? 2*size : size;
+            const factor = diameter/(2*Math.hypot(...subtract(radialPoint,center)));
+            const dimensions = drawing.dimensions ? { ...drawing.dimensions,Width:diameter,Height:diameter } : undefined;
+            return regenerateDrawing({ ...drawing,dimensions,locks:locks ? { ...locks,Values:[size] } : null },
+                drawing.points.map(point => point.map((value,i) => center[i]+(value-center[i])*factor)));
+        }
         const vertices = drawing.outline.map(({X,Y}) => [X,Y]);
         let resized, dimensions = drawing.dimensions;
-        if (locks && segmentDimensions(locks.Tool)) {
+        if (drawing.open && vertices.length === 2 || locks && segmentDimensions(locks.Tool)) {
             const delta = subtract(vertices[axis+1],vertices[axis]);
             const factor = size/Math.hypot(...delta)-1;
             resized = vertices.map((point,i) => i <= axis ? point : point.map((value,j) => value+factor*delta[j]));
@@ -3005,14 +3277,14 @@ function startViewer() {
             const index = Number(inlineDimension.dataset.index);
             const target = index < 0 ? before.length-1 : index;
             const drawing = before[target];
-            if (!drawing || drawing.rules.length || drawing.open && !drawing.locks)
+            if (!drawing || drawing.rules.length ||
+                drawing.open && !drawing.locks && drawing.outline.length !== 2 && drawing.shape !== "Arc")
                 throw new Error("Select an editable drawing dimension.");
             const next = [...before];
             next[target] = resizeDimensionedDrawing(drawing,axis,size);
-            topologyUndo.push(before);
-            topologyRedo.length = 0;
-            drawings.splice(0,drawings.length,...next);
-            activateDrawing(drawing.locks ? target : -1);
+            const constrained = related(drawing);
+            commitRelationEdit(before,constrained ? resolveRelations(next,relations,{ drawing:drawing.key }) : next,
+                relations,drawing.locks || constrained ? target : -1);
             inlineDimension.blur();
             status.textContent = "Sketch dimension updated.";
         } catch (error) { status.textContent = error.message; }
@@ -3072,6 +3344,7 @@ function startViewer() {
         editing = -1;
         rules = [];
         drawingLocks = null;
+        relations = [];
         shape.value = "Open path";
         faceSketch = face;
         pickingFace = false;
@@ -3119,15 +3392,16 @@ function startViewer() {
         const closed = [part.Profile,...(part.AdditionalProfiles ?? [])].filter(Boolean);
         const paths = part.OpenPaths ?? [];
         topologyUndo.length = topologyRedo.length = 0;
-        const existing = [...closed,...paths].map((outline,index) => ({
+        const existing = [...closed,...paths].map((outline,index) => restoreSketchDrawing({
             open: index >= closed.length, outline, points: outline.map(({X,Y}) => [X,Y]),
             shape: index < closed.length ? "Polygon" : "Open path", rules: part.Constraints?.[index] ?? [],
             originalProfile: index < closed.length ? index : undefined,
             dimensions:part.Dimensions?.[index],
             locks:readDrawingLocks(part.LockedDimensions?.[index],outline.length)
-        }));
+        },part.SketchControls?.[index]));
+        relations = readSketchRelations(part.SketchRelations,existing);
         const joined = closeSketchPaths(existing);
-        if (joined !== existing) topologyUndo.push(existing);
+        if (joined !== existing) topologyUndo.push(snapshot(existing));
         drawings.splice(0,drawings.length,...joined);
         const drawingIndex = selectedDrawing >= 0 && selectedDrawing < existing.length ? selectedDrawing : 0;
         activateDrawing(joined === existing ? drawingIndex : -1,"Open path");
@@ -3236,6 +3510,13 @@ function startViewer() {
     plane.addEventListener("pointermove", event => {
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
         if (sketchModify) {
+            if (relationButtons[sketchModify]) {
+                const target = relationAt(event);
+                if (JSON.stringify(target) !== JSON.stringify(relationHover)) {
+                    relationHover = target;
+                    paintRelationMarkers();
+                }
+            }
             if (sketchModify === "trim") {
                 const hit = sketchSegmentAt(event);
                 if (hit?.removed.length) modifyPreview.setAttribute("points",svgPoints(hit.removed));
@@ -3275,6 +3556,7 @@ function startViewer() {
     }
     plane.addEventListener("pointerleave", () => {
         if (sketchModify === "trim") modifyPreview.removeAttribute("points");
+        relationHover = null;
         drawSketch();
     });
     plane.addEventListener("pointerup", event => {
@@ -3309,7 +3591,7 @@ function startViewer() {
         addSketchPoint(sketchPoint(event,true));
     });
     function addSketchPoint(next) {
-        if (points.length >= 256 || rules.length || lockedOutline()) return;
+        if (points.length >= 256 || rules.length || lockedOutline() || related(drawings[activeDrawing])) return;
         next = lockedEndpoint(next);
         if (next.some(value => Math.abs(value) > 110)) return;
         if (shape.value === "Open path" && points.length >= 3 && next.every((value,i) => value === points[0][i])) {
@@ -3364,6 +3646,16 @@ function startViewer() {
         if (i < 0 || !next.every(value => Number.isFinite(value) && Math.abs(value) <= 110)) return;
         if (twoPointShape() && points.length === 2 &&
             next.filter((value, axis) => value === points[1-i][axis]).length >= (requiresBothAxes() ? 1 : 2)) return;
+        if (related(drawings[activeDrawing])) {
+            try {
+                const before = allDrawings(), updated = [...before];
+                const drawing = before[activeDrawing];
+                updated[activeDrawing] = { ...drawing,points: drawing.points.map((point,j) => i === j ? next : point) };
+                commitRelationEdit(before,resolveRelations(updated,relations,{ drawing:drawing.key,point:i }),relations,activeDrawing);
+                status.textContent = "Vertex moved and sketch constraints updated.";
+            } catch (error) { status.textContent = error.message; }
+            return;
+        }
         points[i] = next;
         drawingMove = null;
         redoPoints.length = 0;
@@ -3379,7 +3671,7 @@ function startViewer() {
     byId("redo-point").onclick = () => {
         resetPlacement();
         if (drawingMove?.undone) {
-            setDrawingPoints(drawingMove.index,drawingMove.after);
+            applyDrawingPositions(drawingMove.after);
             drawingMove.undone = false;
         } else if (redoPoints.length && !rules.length) {
             const { point,locks } = redoPoints.pop();
@@ -3391,7 +3683,7 @@ function startViewer() {
     undoPoint.addEventListener("click", () => {
         resetPlacement();
         if (drawingMove && !drawingMove.undone) {
-            setDrawingPoints(drawingMove.index,drawingMove.before);
+            applyDrawingPositions(drawingMove.before);
             drawingMove.undone = true;
             drawSketch();
             return;
@@ -3510,6 +3802,9 @@ function startViewer() {
             const constraints = [...closed,...paths].map(drawing => drawing.rules.length ? drawing.rules : null);
             const dimensions = closed.map(drawing => drawing.dimensions ?? null);
             const locks = [...closed,...paths].map(drawing => drawing.locks ?? null);
+            const controls = [...closed,...paths].map(drawing => isSketchCurve(drawing) || related(drawing) || drawing.axisAligned ?
+                { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
+                    ...(isSketchCurve(drawing) && { Shape:drawing.shape, Points:drawing.points }) } : null);
             const plane = byId("plane-choice").value;
             const offset = readLength(byId("plane-offset"));
             if (editing < 0 && (!Number.isFinite(offset) || Math.abs(offset) > 10000))
@@ -3527,7 +3822,9 @@ function startViewer() {
                 SketchId: link, Hidden: previous?.Hidden || false, ReferenceImage: reference ?? undefined,
                 Constraints: constraints.some(Boolean) ? constraints : undefined,
                 Dimensions:dimensions.some(Boolean) ? dimensions : undefined,
-                LockedDimensions:locks.some(Boolean) ? locks : undefined };
+                LockedDimensions:locks.some(Boolean) ? locks : undefined,
+                SketchControls:controls.some(Boolean) ? controls : undefined,
+                SketchRelations:relations.length ? relations : undefined };
             if (previous?.SketchId) {
                 for (let i = 0; i < list.length; i++) {
                     const item = list[i];
