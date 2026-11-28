@@ -363,6 +363,7 @@ function startViewer() {
     let project = emptyProject(), selected = -1, editing = -1;
     const selectedParts = new Set();
     let measurement = null, areaSelection = null, selectionMode = "window", partBounds = [];
+    let clickedEdge = null;
     let measurementGeometry;
     let copiedParts = [];
     const undo = [], redo = [];
@@ -441,6 +442,7 @@ function startViewer() {
         sceneTriangles = triangles;
         measurementGeometry = null;
         if (measurement) measurement = {};
+        setEdgeReadout(null);
         partRanges = ranges;
         drawingRanges = drawings;
         selectedDrawing = -1;
@@ -620,6 +622,7 @@ function startViewer() {
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
     const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
     function selectPart(index,drawing = -1, toggle = false) {
+        setEdgeReadout(null);
         extrudeFace = selectedDetail = null;
         if (toggle) {
             if (!selectedParts.size && selected >= 0) selectedParts.add(selected);
@@ -2337,6 +2340,7 @@ function startViewer() {
         editor.hidden = !active;
         inlineDimension.hidden = true;
         byId("selection-tools").hidden = active;
+        setEdgeReadout(null);
         measurement = null;
         byId("measure").setAttribute("aria-pressed",false);
         byId("measure-points").hidden = true;
@@ -2675,6 +2679,7 @@ function startViewer() {
                 (forward ? "redo-point" : "undo-point")).click();
         } else if (editor.hidden) {
             if (command && key === "a") action = () => {
+                setEdgeReadout(null);
                 selectedParts.clear();
                 project.Parts.forEach((part,index) => { if (!part.Hidden) selectedParts.add(index); });
                 selected = [...selectedParts].at(-1) ?? -1;
@@ -2704,6 +2709,7 @@ function startViewer() {
             if (command && key === "b") action = () => byId("bevel").click();
             if (!command && key === "i") action = () => byId("measure").click();
             if (key === "escape" && measurement) action = () => byId("measure").click();
+            if (key === "escape" && !action && clickedEdge) action = () => setEdgeReadout(null);
             if (key === "backspace" || key === "delete") action = () => byId("remove-part").click();
         } else if (key === "t" && !command) {
             action = () => byId("sketch-trim").click();
@@ -3024,7 +3030,7 @@ function startViewer() {
         }
         return { creases,corners,centers };
     }
-    function pickMeasurementPoint(pointer,frame,width,height,touch) {
+    function pickMeasurementPoint(pointer,frame,width,height,touch,edgeOnly = false) {
         measurementGeometry ??= buildMeasurementGeometry();
         const { creases,corners,centers } = measurementGeometry;
         const tolerance = touch ? 16 : 10;
@@ -3052,14 +3058,16 @@ function startViewer() {
                 return !hit || candidate.depth <= hit.depth + 1e-6;
             });
         }
-        for (const { center,radius,normal } of centers) {
-            const minorRadius = radius*scale/(2*modelRadius)*Math.abs(dot(normal,frame.rows[2]));
-            if (minorRadius >= 1)
-                offer("center",projectPoint(center),center,null,Math.min(touch ? 12 : 8,minorRadius*.7));
+        if (!edgeOnly) {
+            for (const { center,radius,normal } of centers) {
+                const minorRadius = radius*scale/(2*modelRadius)*Math.abs(dot(normal,frame.rows[2]));
+                if (minorRadius >= 1)
+                    offer("center",projectPoint(center),center,null,Math.min(touch ? 12 : 8,minorRadius*.7));
+            }
+            const center = visibleCandidate(candidates.center);
+            if (center) return center;
+            for (const corner of corners) offer("corner",projectVertex(corner),corner.point);
         }
-        const center = visibleCandidate(candidates.center);
-        if (center) return center;
-        for (const corner of corners) offer("corner",projectVertex(corner),corner.point);
         for (const edge of creases) {
             const { a,b } = edge;
             const [x,y] = projectVertex(a), [u,v] = projectVertex(b);
@@ -3070,7 +3078,7 @@ function startViewer() {
             offer("edge",[x+t*dx,y+t*dy],a.point.map((value,i) => value+t*(b.point[i]-value)),edge);
         }
         const snap = visibleCandidate([...candidates.corner,...candidates.edge]);
-        if (snap) return snap;
+        if (snap || edgeOnly) return snap;
         const hit = at(pointer);
         return hit ? { kind:"face",point:hit.point } : null;
     }
@@ -3128,6 +3136,15 @@ function startViewer() {
         const distance = points.slice(1).reduce((sum,next,i) => sum+Math.hypot(...subtract(next,points[i])),0);
         const straight = !closed && Math.abs(distance-Math.hypot(...subtract(end,start))) <= 1e-8*Math.max(1,distance);
         return { start,end,distance,path:straight ? null : points,labelPoint:closed ? point : null };
+    }
+    function setEdgeReadout(edge = clickedEdge) {
+        clickedEdge = edge;
+        const output = byId("edge-length");
+        output.hidden = !edge;
+        if (!edge) return;
+        const length = distance => (distance/unitScale()).toFixed(2) + " " + units;
+        output.textContent = edge.diameter ? `Circumference ${length(Math.PI*edge.distance)} · Ø ${length(edge.distance)}` :
+            "Edge length " + length(edge.distance);
     }
     const measurementResult = byId("measure-result"), measurementSnap = byId("measure-snap");
     function drawMeasurement(frame,width,height) {
@@ -3206,6 +3223,7 @@ function startViewer() {
     const measureHint = "Click an edge for its size, or pick points such as hole centers.";
     byId("measure").onclick = event => {
         measurement = measurement ? null : {};
+        setEdgeReadout(null);
         event.currentTarget.setAttribute("aria-pressed",!!measurement);
         measurePoints.hidden = !measurement;
         measurePoints.setAttribute("aria-pressed",false);
@@ -3215,6 +3233,7 @@ function startViewer() {
     measurePoints.onclick = () => {
         const active = measurePoints.getAttribute("aria-pressed") !== "true";
         measurement = {};
+        setEdgeReadout(null);
         measurePoints.setAttribute("aria-pressed",active);
         status.textContent = active ? "Pick two points on the model." : measureHint;
         redraw();
@@ -3228,6 +3247,7 @@ function startViewer() {
         return [start,[end[0],start[1]],end,[start[0],end[1]]];
     }
     function completeAreaSelection(drag) {
+        setEdgeReadout(null);
         const view = canvas.getBoundingClientRect();
         const projectPoint = screenProjector(cameraFrame(),view.width,view.height);
         const path = drag.path;
@@ -3272,15 +3292,17 @@ function startViewer() {
             const fit = viewportScale(bounds.width, bounds.height);
             const x = (2 * (event.clientX - bounds.left) - bounds.width) / fit;
             const y = (bounds.height - 2 * (event.clientY - bounds.top)) / fit;
+            const pointer = [event.clientX-bounds.left,event.clientY-bounds.top];
+            const touch = event.pointerType === "touch";
             const frame = cameraFrame();
             const [right,up,direction] = frame.rows;
             if (measurement) {
-                const pointer = [event.clientX-bounds.left,event.clientY-bounds.top];
-                const hit = pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,event.pointerType === "touch");
+                const hit = pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,touch);
+                const edge = hit?.edge ? edgeMeasurement(hit) : null;
+                setEdgeReadout(edge);
                 if (!hit) return;
                 if (!measurement.start || measurement.end) {
-                    if (hit.edge && !event.shiftKey && measurePoints.getAttribute("aria-pressed") !== "true") {
-                        const edge = edgeMeasurement(hit);
+                    if (edge && !event.shiftKey && measurePoints.getAttribute("aria-pressed") !== "true") {
                         measurement = { start:edge.start,end:edge.end,edge };
                         const size = (edge.distance/unitScale()).toFixed(2) + " " + units;
                         status.textContent = edge.diameter ? "Diameter " + size : "Edge length " + size;
@@ -3297,6 +3319,9 @@ function startViewer() {
                 redraw();
                 return;
             }
+            const hitEdge = !pickingFace && extrudePanel.hidden && !featureDialog.open ?
+                pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,touch,true) : null;
+            setEdgeReadout(hitEdge ? edgeMeasurement(hitEdge) : null);
             if (!pickingFace) {
                 const previous = selected;
                 extrudeFace = selectedDetail = null;
@@ -3555,6 +3580,7 @@ function startViewer() {
         const featureLabel = byId("feature-amount-label").firstElementChild;
         featureLabel.textContent = featureLabel.textContent.replace(previous,units);
         inlineDimension.setAttribute("aria-label","Sketch dimension in " + (units === "in" ? "inches" : "millimeters"));
+        setEdgeReadout();
         uploadPlate();
         if (!editor.hidden) drawSketch();
         if (featureDialog.open) updateFeaturePreview();
