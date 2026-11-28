@@ -184,7 +184,7 @@ main { border: 0; }
   -webkit-touch-callout: none;
   touch-action: none;
 }
-#drawing-centers circle { fill: #132d42; stroke: #8ad9ff; stroke-width: 1.5px; vector-effect: non-scaling-stroke; cursor: grab; touch-action: none; }
+#drawing-centers circle { fill: #8ad9ff; stroke: transparent; stroke-width: 4px; pointer-events: all; cursor: grab; touch-action: none; }
 #drawing-centers circle:active { cursor: grabbing; }
 #pan-view { min-height: 26px; padding: 3px 8px; font-size: 11px; }
 #pan-view[aria-pressed=true] { background: #236989; border-color: #83daff; }
