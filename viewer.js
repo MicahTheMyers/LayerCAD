@@ -2339,6 +2339,7 @@ function startViewer() {
         byId("selection-tools").hidden = active;
         measurement = null;
         byId("measure").setAttribute("aria-pressed",false);
+        byId("measure-points").hidden = true;
         if (!active) setSketchModify(null);
         if (active) fit();
         else if (buildView) {
@@ -3026,23 +3027,24 @@ function startViewer() {
             return projected.get(vertex);
         };
         const candidates = { corner:[], edge:[] };
-        function offer(kind,screen,point) {
+        function offer(kind,screen,point,edge) {
             const distance = Math.hypot(screen[0]-pointer[0],screen[1]-pointer[1]);
             const nearest = candidates[kind];
             if (distance > tolerance || nearest.length === 4 && distance > nearest[3].distance) return;
             const depth = dot(frame.rows[2],subtract(point,frame.target))/modelRadius;
-            nearest.push({ kind,screen,point,distance,depth });
+            nearest.push({ kind,screen,point,edge,distance,depth });
             nearest.sort((a,b) => a.distance-b.distance || a.depth-b.depth);
             if (nearest.length > 4) nearest.pop();
         }
         for (const corner of corners) offer("corner",projectVertex(corner),corner.point);
-        for (const { a,b } of creases) {
+        for (const edge of creases) {
+            const { a,b } = edge;
             const [x,y] = projectVertex(a), [u,v] = projectVertex(b);
             const dx = u-x, dy = v-y, length = dx*dx+dy*dy;
             if (!length || pointer[0] < Math.min(x,u)-tolerance || pointer[0] > Math.max(x,u)+tolerance ||
                 pointer[1] < Math.min(y,v)-tolerance || pointer[1] > Math.max(y,v)+tolerance) continue;
             const t = Math.max(0,Math.min(1,((pointer[0]-x)*dx+(pointer[1]-y)*dy)/length));
-            offer("edge",[x+t*dx,y+t*dy],a.point.map((value,i) => value+t*(b.point[i]-value)));
+            offer("edge",[x+t*dx,y+t*dy],a.point.map((value,i) => value+t*(b.point[i]-value)),edge);
         }
         const at = ([x,y]) => pickScenePoint((2*x-width)/scale,(height-2*y)/scale,frame);
         for (const candidate of [...candidates.corner,...candidates.edge]) {
@@ -3051,6 +3053,55 @@ function startViewer() {
         }
         const hit = at(pointer);
         return hit ? { kind:"face",point:hit.point } : null;
+    }
+    function circularMeasurement(points,hit) {
+        if (points.length < 8) return null;
+        const first = points[0];
+        const u = subtract(points[Math.floor(points.length/3)],first);
+        const v = subtract(points[Math.floor(2*points.length/3)],first);
+        const cross = ([x,y,z],[a,b,c]) => [y*c-z*b,z*a-x*c,x*b-y*a];
+        const normal = cross(u,v), normalSquared = dot(normal,normal);
+        if (normalSquared <= 1e-20) return null;
+        const n = Math.sqrt(normalSquared), a = cross(v,normal), b = cross(normal,u);
+        const center = first.map((value,i) => value+(dot(u,u)*a[i]+dot(v,v)*b[i])/(2*normalSquared));
+        const radius = Math.hypot(...subtract(first,center)), tolerance = Math.max(1e-6,radius*1e-4);
+        if (!points.every(point => {
+            const offset = subtract(point,center);
+            return Math.abs(dot(offset,normal))/n <= tolerance && Math.abs(Math.hypot(...offset)-radius) <= tolerance;
+        })) return null;
+        const aim = subtract(hit,center), magnitude = Math.hypot(...aim);
+        const radial = magnitude > 0 ? aim : subtract(first,center);
+        const direction = radial.map(value => value*radius/Math.hypot(...radial));
+        return { start:center.map((value,i) => value-direction[i]),end:center.map((value,i) => value+direction[i]),
+            distance:2*radius, diameter:true };
+    }
+    function edgeMeasurement({ edge:{a,b},point }) {
+        const seen = new Set([a,b]);
+        function follow(previous,current) {
+            const trail = [];
+            while (current.neighbors.length === 2) {
+                const next = current.neighbors.find(vertex => vertex !== previous);
+                const incoming = subtract(current.point,previous.point), outgoing = subtract(next.point,current.point);
+                if (dot(incoming,outgoing) < .94*Math.hypot(...incoming)*Math.hypot(...outgoing)) break;
+                if (seen.has(next)) return { trail,closed:true };
+                trail.push(next);
+                seen.add(next);
+                [previous,current] = [current,next];
+            }
+            return { trail,closed:false };
+        }
+        const { trail,closed } = follow(a,b);
+        const backward = closed ? [] : follow(b,a).trail.reverse();
+        const points = [...backward,a,b,...trail].map(vertex => vertex.point);
+        if (closed) {
+            const circle = circularMeasurement(points,point);
+            if (circle) return circle;
+            points.push(points[0]);
+        }
+        const start = points[0], end = points.at(-1);
+        const distance = points.slice(1).reduce((sum,next,i) => sum+Math.hypot(...subtract(next,points[i])),0);
+        const straight = !closed && Math.abs(distance-Math.hypot(...subtract(end,start))) <= 1e-8*Math.max(1,distance);
+        return { start,end,distance,path:straight ? null : points,labelPoint:closed ? point : null };
     }
     const measurementResult = byId("measure-result"), measurementSnap = byId("measure-snap");
     function drawMeasurement(frame,width,height) {
@@ -3065,6 +3116,7 @@ function startViewer() {
             measurement.pointer.pick = pickMeasurementPoint(position,frame,width,height,touch) ?? { kind:"none" };
         }
         const hover = measurement?.pointer?.pick;
+        const edge = measurement.edge;
         const from = measurement?.start;
         const to = measurement?.end ?? hover?.point;
         measurementResult.toggleAttribute("hidden",!from);
@@ -3076,17 +3128,24 @@ function startViewer() {
             measurementSnap.setAttribute("d",d);
         }
         if (!from) return;
-        const [line,start,end,label] = measurementResult.children;
+        const [line,start,end,label,path] = measurementResult.children;
         const [x,y] = projectPoint(from);
         start.setAttribute("cx",x); start.setAttribute("cy",y);
         for (const item of [line,end,label]) item.toggleAttribute("hidden",!to);
+        path.toggleAttribute("hidden",!edge?.path);
         if (!to) return;
         const [u,v] = projectPoint(to);
         line.setAttribute("x1",x); line.setAttribute("y1",y);
         line.setAttribute("x2",u); line.setAttribute("y2",v);
         end.setAttribute("cx",u); end.setAttribute("cy",v);
-        label.setAttribute("x",(x+u)/2); label.setAttribute("y",(y+v)/2-10);
-        label.textContent = (Math.hypot(...subtract(to,from))/unitScale()).toFixed(2) + " " + units;
+        const [labelX,labelY] = edge?.labelPoint ? projectPoint(edge.labelPoint) : [(x+u)/2,(y+v)/2];
+        label.setAttribute("x",labelX); label.setAttribute("y",labelY-10);
+        label.textContent = (edge?.diameter ? "Ø " : "") +
+            ((edge?.distance ?? Math.hypot(...subtract(to,from)))/unitScale()).toFixed(2) + " " + units;
+        if (edge?.path) {
+            line.setAttribute("hidden","");
+            path.setAttribute("d","M"+edge.path.map(projectPoint).map(point => point.join(" ")).join("L"));
+        }
         measurementResult.classList.toggle("preview",!measurement.end);
     }
     const partMenu = byId("part-menu");
@@ -3114,10 +3173,21 @@ function startViewer() {
         if (!selectedParts.has(hit.index)) selectPart(hit.index);
         openPartMenu(event);
     };
+    const measurePoints = byId("measure-points");
+    const measureHint = "Click an edge for its size, or choose Two points.";
     byId("measure").onclick = event => {
         measurement = measurement ? null : {};
         event.currentTarget.setAttribute("aria-pressed",!!measurement);
-        status.textContent = measurement ? "Pick two points on the model." : "Measure closed.";
+        measurePoints.hidden = !measurement;
+        measurePoints.setAttribute("aria-pressed",false);
+        status.textContent = measurement ? measureHint : "Measure closed.";
+        redraw();
+    };
+    measurePoints.onclick = () => {
+        const active = measurePoints.getAttribute("aria-pressed") !== "true";
+        measurement = {};
+        measurePoints.setAttribute("aria-pressed",active);
+        status.textContent = active ? "Pick two points on the model." : measureHint;
         redraw();
     };
     for (const mode of ["window","lasso"]) byId(mode+"-select").onclick = () => {
@@ -3180,8 +3250,15 @@ function startViewer() {
                 const hit = pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,event.pointerType === "touch");
                 if (!hit) return;
                 if (!measurement.start || measurement.end) {
-                    measurement = { start:hit.point };
-                    status.textContent = "Pick the second point.";
+                    if (hit.edge && !event.shiftKey && measurePoints.getAttribute("aria-pressed") !== "true") {
+                        const edge = edgeMeasurement(hit);
+                        measurement = { start:edge.start,end:edge.end,edge };
+                        const size = (edge.distance/unitScale()).toFixed(2) + " " + units;
+                        status.textContent = edge.diameter ? "Diameter " + size : "Edge length " + size;
+                    } else {
+                        measurement = { start:hit.point };
+                        status.textContent = "Pick the second point.";
+                    }
                 }
                 else {
                     measurement.end = hit.point;
