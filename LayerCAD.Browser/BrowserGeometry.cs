@@ -40,8 +40,57 @@ public static partial class BrowserGeometry
     }
 
     [JSExport]
-    public static string Bevel(string json, double amount, bool rounded) =>
-        JsonSerializer.Serialize(BeveledPart(FeatureRequest(json), amount, rounded).Part, BrowserJson.Default.Part);
+    public static string Bevel(string json, double amount, bool rounded)
+    {
+        var request = FeatureRequest(json);
+        var result = FindBoreRim(request) is { } rim
+            ? BevelBoreRim(request.Part, rim, amount, rounded)
+            : BeveledPart(request, amount, rounded).Part;
+        return JsonSerializer.Serialize(result, BrowserJson.Default.Part);
+    }
+
+    private sealed record BoreRim(int Index, HolePrism Prism, bool FromEnd, Point3D Point, Vector3D Radial);
+
+    private static BoreRim? FindBoreRim(FeaturePickRequest request)
+    {
+        if (request.Kind != "Edge" || request.Point is not { } point || request.Frame is not { } frame ||
+            request.Part.Holes is not { Length: > 0 } holes) return null;
+        var offset = new Vector3D(request.Part.X, request.Part.Y, request.Part.Z);
+        for (int i = 0; i < holes.Length; i++)
+        {
+            var hole = holes[i];
+            if (HolePrism.Create(request.Part, hole.Axis) is not { } prism) continue;
+            var axial = Vector3D.DotProduct(frame.Normal, prism.Frame.Normal);
+            if (Math.Abs(axial) < 0.999999 || !hole.Through && (axial > 0) != hole.FromEnd) continue;
+            bool fromEnd = axial > 0;
+            var center = prism.Vertex(hole.Center, fromEnd ? prism.Thickness : 0, offset);
+            var radial = point - center;
+            var radius = (fromEnd == hole.FromEnd ? hole.OpeningDiameter : hole.Diameter) / 2;
+            if (Math.Abs(Vector3D.DotProduct(radial, prism.Frame.Normal)) > 1e-5 ||
+                Math.Abs(radial.Length - radius) > Math.Max(1e-5, radius * 0.001)) continue;
+            radial.Normalize();
+            return new BoreRim(i, prism, fromEnd, center + radial * radius, radial);
+        }
+        return null;
+    }
+
+    private static Part BevelBoreRim(Part part, BoreRim rim, double amount, bool rounded)
+    {
+        if (rounded) throw new ArgumentException("Choose Flat to bevel a hole rim.");
+        if (!Part.ValidDimension(amount)) throw new ArgumentException("Enter a positive bevel size.");
+        var holes = (HoleCut[])part.Holes!.Clone();
+        var hole = holes[rim.Index];
+        if (hole.Seat is not null && (rim.FromEnd != hole.FromEnd || hole.Seat.Kind != HoleSeatKind.Countersink))
+            throw new ArgumentException("This hole already has a different seat.");
+        holes[rim.Index] = hole with
+        {
+            FromEnd = rim.FromEnd,
+            Seat = new HoleSeat(HoleSeatKind.Countersink, hole.Diameter + 2 * amount, Angle: 90)
+        };
+        var result = part with { Holes = holes };
+        if (!result.IsValid()) throw new ArgumentException("The bevel is too large for the hole and surrounding material.");
+        return result;
+    }
 
     private static (Part Part, BoxBevelTarget[] Targets) BeveledPart(FeaturePickRequest request, double amount, bool rounded)
     {
@@ -106,6 +155,18 @@ public static partial class BrowserGeometry
     public static string BevelPreview(string json, double amount, bool rounded)
     {
         var request = FeatureRequest(json);
+        if (FindBoreRim(request) is { } rim)
+        {
+            var updated = BevelBoreRim(request.Part, rim, amount, rounded);
+            var hole = updated.Holes![rim.Index];
+            var offset = new Vector3D(updated.X, updated.Y, updated.Z);
+            var axis = rim.Prism.Frame.Normal;
+            var region = HoleGeometry.Bore(rim.Prism, hole, HolePrism.Circle(hole.Center, hole.Diameter / 2), offset)
+                .Where(triangle => Math.Abs(Vector3D.DotProduct(TriangleNormal(triangle), axis)) is > 1e-6 and < 0.999999)
+                .ToArray();
+            var outward = rim.Radial + axis * (rim.FromEnd ? -1 : 1);
+            return SerializePreview(region, rim.Point, outward / outward.Length, amount * Math.Sqrt(2));
+        }
         var (result, targets) = BeveledPart(request, amount, rounded);
         var handle = targets[0];
         var cut = result.BevelCuts!.First(item => item.Target == handle);

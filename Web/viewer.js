@@ -360,7 +360,7 @@ function startViewer() {
         status.textContent = "The solid boolean engine could not load.";
     });
     const modeling = byId("model-tool");
-    const engineReady = import("./engine/engine.js?v=features-4").then(engine => {
+    const engineReady = import("./engine/engine.js?v=features-5").then(engine => {
         geometryEngine = engine;
         modeling.disabled = !editor.hidden;
         refreshParts();
@@ -452,7 +452,10 @@ function startViewer() {
                 pick.setAttribute("aria-pressed", index === selected);
                 pick.onclick = () => selectPart(index);
                 const visibility = document.createElement("button");
-                visibility.textContent = part.Hidden ? "○" : "◉";
+                visibility.className = "part-visibility";
+                visibility.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/>
+                    <circle cx="12" cy="12" r="2.6"/>${part.Hidden ? '<path d="m3 3 18 18"/>' : ""}</svg>`;
                 visibility.setAttribute("aria-label", (part.Hidden ? "Show " : "Hide ") + part.Name);
                 visibility.onclick = () => changeParts(project.Parts.map((item, i) =>
                     i === index ? { ...item, Hidden: !item.Hidden } : item));
@@ -868,7 +871,15 @@ function startViewer() {
                 }
             }
         }
-        updateFeaturePreview();
+        const valid = updateFeaturePreview();
+        if (!valid && tool === "bevel") {
+            for (let amount = 1; amount >= 0.015625; amount /= 2) {
+                featureAmount.value = amount;
+                if (updateFeaturePreview()) return;
+            }
+            featureAmount.value = 2;
+            updateFeaturePreview();
+        }
     }
     function updateFeaturePreview() {
         if (!featureDialog.open || activeFeature?.tool === "thread") return true;
@@ -956,7 +967,7 @@ function startViewer() {
                 : tool === "bevel" ? geometryEngine.bevel(JSON.stringify(request), amount,
                     byId("feature-bevel-style").value === "Rounded") : geometryEngine.hole(JSON.stringify(request), amount);
             const updated = JSON.parse(output);
-            const version = tool === "thread" ? 13 : tool === "hole" ? 17 : 18;
+            const version = tool === "thread" ? 13 : updated.Holes?.some(hole => hole.Seat) ? 19 : tool === "hole" ? 17 : 18;
             if (!changeParts(project.Parts.map((item,i) => i === index ? updated : item), index, version)) {
                 errorText.textContent = status.textContent;
                 return;
