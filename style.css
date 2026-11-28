@@ -165,7 +165,10 @@ main { border: 0; }
 #feature-form button { min-height: 33px; padding: 5px 9px; }
 #feature-form fieldset { border: 1px solid #52647a; border-radius: 4px; padding: 8px; }
 #feature-form input[type="checkbox"] { width: auto; }
-#selection-tools { position: absolute; bottom: 8px; left: 8px; z-index: 3; display: flex; gap: 4px; }
+#viewport-selection { position: absolute; bottom: 8px; left: 8px; z-index: 3; display: grid; justify-items: start; gap: 5px; pointer-events: none; }
+#edge-length { padding: 4px 7px; border: 1px solid #29415a; border-radius: 5px; background: #101c2b; color: #e5f7ff; font-size: 12px; }
+#edge-length[hidden] { display: none; }
+#selection-tools { display: flex; gap: 4px; pointer-events: auto; }
 #selection-tools[hidden] { display: none; }
 #selection-tools button { display: grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0; }
 #selection-tools svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
