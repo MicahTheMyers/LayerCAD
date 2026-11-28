@@ -203,6 +203,8 @@ main { border: 0; }
 #sketch-relations { padding: 0; margin: 4px 0; list-style: none; }
 #sketch-relations li { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px; }
 #sketch-relations button { padding: 4px; }
+#sketch-constraint-status { display: block; margin-bottom: 6px; color: #c4d5e9; }
+#sketch-constraint-status[data-fully-constrained] { color: #89e2d0; }
 #inline-dimension { position: fixed; z-index: 10; width: 86px; padding: 4px; color: #eef6ff; background: #18273a; border: 1px solid #80bcfb; }
 #placement-dimensions { position: absolute; bottom: 16px; right: 16px; z-index: 4; display: flex; align-items: end; flex-wrap: wrap; gap: 8px; padding: 8px; color: var(--text); background: #152235; border: 1px solid #39506c; border-radius: 6px; }
 #placement-dimensions label { display: grid; gap: 3px; }
