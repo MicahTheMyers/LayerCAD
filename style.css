@@ -188,3 +188,22 @@ main { border: 0; }
 #viewport.pan-ready :is(#view, #sketch-plane) { cursor: grab; }
 #viewport.pan-ready :is(#view, #sketch-plane):active { cursor: grabbing; }
 #viewport.pan-ready :is(#hole-handle, #drawing-centers circle, #plane-targets polygon) { pointer-events: none; }
+#extrude-arrow-hit { fill: none; stroke: transparent; stroke-width: 22px; pointer-events: stroke; cursor: grab; touch-action: none; }
+#extrude-arrow-hit:active { cursor: grabbing; }
+#viewport.pan-ready #extrude-arrow-hit { pointer-events: none; }
+.ribbon-menu > summary { justify-content: center; gap: 4px; min-height: 20px; padding: 2px 7px; font-size: 10px; text-transform: uppercase; }
+.ribbon-menu .tool-popover { margin-top: 2px; }
+#parts-panel.collapsed h2 { justify-content: center; }
+#parts-panel.collapsed h2 > span { display: none; }
+#toggle-parts { display: grid; flex: 0 0 26px; width: 26px; height: 26px; min-height: 26px; padding: 0; place-items: center; }
+#toggle-parts svg { display: block; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+#toggle-parts[aria-expanded=false] svg { transform: rotate(180deg); }
+#feature-dialog.with-preview { z-index: 8; }
+.draggable-popup { cursor: grab; touch-action: none; }
+.draggable-popup :is(label, p) { cursor: auto; }
+.draggable-popup :is(input, textarea) { cursor: text; }
+.draggable-popup :is(select, button, a) { cursor: pointer; }
+.ribbon-menu .tool-popover { min-width: 165px; gap: 2px; padding: 4px; }
+.ribbon-menu .tool-popover button { display: flex; align-items: center; gap: 9px; text-align: left; min-height: 29px; }
+.ribbon-menu .tool-popover button svg { flex: 0 0 16px; width: 16px; height: 16px; fill: none; stroke: #a9d8f8; stroke-width: 1.15; stroke-linecap: round; stroke-linejoin: round; }
+#model-tool { display: grid; gap: 2px; border: none; min-width: 0; margin: 0; padding: 0; }
