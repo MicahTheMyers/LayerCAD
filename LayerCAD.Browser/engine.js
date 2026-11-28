@@ -10,4 +10,5 @@ export const bevel = exports.LayerCAD.BrowserGeometry.Bevel;
 export const hole = exports.LayerCAD.BrowserGeometry.Hole;
 export const bevelPreview = exports.LayerCAD.BrowserGeometry.BevelPreview;
 export const holePreview = exports.LayerCAD.BrowserGeometry.HolePreview;
+export const holeDefaultDiameter = exports.LayerCAD.BrowserGeometry.HoleDefaultDiameter;
 export const thread = exports.LayerCAD.BrowserGeometry.Thread;

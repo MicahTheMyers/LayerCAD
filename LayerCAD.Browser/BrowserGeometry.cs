@@ -174,23 +174,30 @@ public static partial class BrowserGeometry
         return SerializePreview(change.Region, change.ArrowStart!.Value, change.ArrowDirection, change.ArrowLength);
     }
 
+    [JSExport]
+    public static double HoleDefaultDiameter(string json)
+    {
+        var placement = GetHolePlacement(FeatureRequest(json));
+        return Math.Clamp(Math.Floor(placement.Clearance * 100) / 100, 0.01, 5);
+    }
+
     private static string SerializePreview(IReadOnlyList<Triangle> region, Point3D origin, Vector3D direction, double length) =>
         JsonSerializer.Serialize(new FeaturePreviewResult(region, origin, origin + direction * length),
             BrowserJson.Default.FeaturePreviewResult);
 
     private static BuildChange HoleChange(string json, double diameter)
     {
-        var request = FeatureRequest(json);
-        var part = request.Part;
-        var placement = request.Point is { } point && request.Frame is { } frame
-            ? HolePlacement.Find(part, point, frame.Normal) : null;
-        if (placement is null)
-            throw new ArgumentException("Click a flat face where you want the hole.");
+        var placement = GetHolePlacement(FeatureRequest(json));
         if (!Part.ValidDimension(diameter))
             throw new ArgumentException("Enter a positive hole diameter.");
         var change = placement.Preview(diameter, depth: 0, through: true);
         return change ?? throw new ArgumentException("The hole does not fit at that point. Use a smaller diameter or pick another point.");
     }
+
+    private static HolePlacement GetHolePlacement(FeaturePickRequest request) =>
+        request.Point is { } point && request.Frame is { } frame &&
+        HolePlacement.Find(request.Part, point, frame.Normal) is { } placement
+            ? placement : throw new ArgumentException("Select a clear point on a flat end or face.");
 
     [JSExport]
     public static string Thread(string json, int surfaceIndex, string metric, double length, double pitch, double depth)
@@ -200,12 +207,19 @@ public static partial class BrowserGeometry
         var surface = ThreadSurface.Get(part, surfaceIndex)
             ?? throw new ArgumentException("Choose a cylindrical outer surface, tube bore, or existing hole.");
         double DiameterError(MetricThreadSize item) => Math.Abs(ThreadGeometry.MajorDiameter(surface, item) - item.Diameter);
-        var size = metric == "custom" ? null : string.IsNullOrWhiteSpace(metric)
-            ? MetricThreadSize.Coarse.Where(item => ThreadGeometry.FitsStock(surface, item)).MinBy(DiameterError)
+        bool ValidSize(MetricThreadSize size) => ThreadGeometry.FitsStock(surface, size) &&
+            DiameterError(size) <= Math.Max(0.05, size.Pitch * 0.16);
+        bool automatic = string.IsNullOrWhiteSpace(metric);
+        var size = metric == "custom" ? null : automatic
+            ? MetricThreadSize.Coarse.Where(ValidSize).MinBy(DiameterError)
             : MetricThreadSize.Find(metric.Trim().ToUpperInvariant());
-        if (metric != "custom" && (size is null || !ThreadGeometry.FitsStock(surface, size) ||
-            DiameterError(size) > Math.Max(0.05, size.Pitch * 0.16)))
+        if (!automatic && metric != "custom" && (size is null || !ValidSize(size)))
             throw new ArgumentException("Use a shaft at the nominal diameter or a bore sized for tapping.");
+        if (automatic && size is null)
+        {
+            pitch = Math.Clamp(surface.Radius * 0.2, 0.02, 3.5);
+            depth = Math.Clamp(surface.Radius * 0.08, 0.01, 1.5);
+        }
         pitch = size?.Pitch ?? pitch;
         depth = size?.RadialDepth(surface.External) ?? depth;
         if (length == 0) length = Math.Min(surface.Length, pitch * 40);
