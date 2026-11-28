@@ -1,4 +1,4 @@
-const cacheName = "layercad-workspace-44";
+const cacheName = "layercad-workspace-45";
 const framework = "./engine/_framework/";
 const assets = [
     "./index.html","./style.css","./layercad.ico","./manifest.webmanifest","./offline-register.js",
