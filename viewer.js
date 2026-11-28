@@ -1723,13 +1723,15 @@ function startViewer() {
         }
     };
     const twoPointShape = () => ["Rectangle", "Circle", "Triangle", "Ellipse", "Hexagon"].includes(shape.value);
+    const threePointShape = () => ["Arc","Three-point circle","Three-point rectangle","Slot"].includes(shape.value);
+    const shapePointCount = () => threePointShape() ? 3 : twoPointShape() ? 2 : 0;
     const requiresBothAxes = () => ["Rectangle", "Triangle", "Ellipse"].includes(shape.value);
     const undoPoint = document.querySelector("#undo-point");
     const drawingChoice = byId("sketch-drawing-choice");
     function currentDrawing(closePolyline = false) {
         const tool = closePolyline ? "Polygon" : shape.value;
-        const open = tool === "Open path";
-        const outline = open ? points : shapeProfile(tool, points);
+        const open = tool === "Open path" || tool === "Arc";
+        const outline = tool === "Open path" ? points : shapeProfile(tool, points);
         if (open && (outline.length < 2 || outline.some((point,i) => i &&
             point.every((value, axis) => value === outline[i-1][axis]))))
             throw new Error("Place at least two distinct consecutive points for the open path.");
@@ -1763,7 +1765,8 @@ function startViewer() {
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
         if (drawing.rules.length) return next;
-        let joined = drawing.points, used = new Set([index]), open = drawing.open;
+        let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
+        let used = new Set([index]), open = drawing.open;
         if (open) {
             const path = stitchSketchPath(joined,next,index);
             ({ points:joined, used } = path);
@@ -2186,9 +2189,13 @@ function startViewer() {
         sketchOrigin.classList.remove("snapped");
         drawingSnap.setAttribute("hidden","");
         preview.removeAttribute("points");
-        const fixedShape = twoPointShape();
-        const profile = fixedShape && points.length === 2 ? shapeProfile(shape.value, points) : points;
-        const open = shape.value === "Open path";
+        const fixedShape = shapePointCount();
+        let profile = points;
+        if (fixedShape && points.length === fixedShape) {
+            try { profile = shapeProfile(shape.value,points); }
+            catch { profile = points; }
+        }
+        const open = shape.value === "Open path" || shape.value === "Arc" || fixedShape && points.length < fixedShape;
         drawSketchDimensions(profile,open);
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
@@ -2427,6 +2434,10 @@ function startViewer() {
             Circle: "Tap the center, then a point on the circle.",
             Ellipse: "Tap opposite corners of the ellipse bounds.",
             Hexagon: "Tap the center, then a hexagon vertex.",
+            Arc: "Tap the start, end, and a point on the arc.",
+            "Three-point circle": "Tap three points on the circle.",
+            "Three-point rectangle": "Tap two corners along one edge, then set the width.",
+            Slot: "Tap the two end centers, then set the radius.",
             "Open path": "Place points, then click the first point to close the profile or press Enter to end the path."
         }[shape.value];
     }
@@ -2458,8 +2469,11 @@ function startViewer() {
         drawings.forEach((drawing,index) => {
             if (index === activeDrawing) return;
             const outline = drawing.outline;
-            if (drawing.shape !== "Circle" && drawing.shape !== "Ellipse") {
+            const smooth = ["Circle","Ellipse","Three-point circle","Arc"].includes(drawing.shape);
+            if (!smooth) {
                 for (const { X,Y } of outline) offerPoint([X,Y],"vertex");
+            } else if (drawing.open) {
+                for (const { X,Y } of [outline[0],outline.at(-1)]) offerPoint([X,Y],"vertex");
             }
             for (let i = 0; i < outline.length-(drawing.open ? 1 : 0); i++) {
                 const a = outline[i], b = outline[(i+1)%outline.length];
@@ -2467,7 +2481,7 @@ function startViewer() {
                 const [x,y] = subtract(end,start), [u,v] = subtract(pointer,start);
                 const length = x*x+y*y;
                 if (!length) continue;
-                if (drawing.shape !== "Circle" && drawing.shape !== "Ellipse" && length >= (tolerance*2)**2)
+                if (!smooth && length >= (tolerance*2)**2)
                     offerPoint([(a.X+b.X)/2,(a.Y+b.Y)/2],"midpoint");
                 const fraction = Math.max(0,Math.min(1,(u*x+v*y)/length));
                 const candidate = [a.X+(b.X-a.X)*fraction,a.Y+(b.Y-a.Y)*fraction];
@@ -2519,20 +2533,21 @@ function startViewer() {
             }
             return;
         }
-        const next = sketchPoint(event,true), fixed = twoPointShape();
+        const next = sketchPoint(event,true), fixed = shapePointCount();
         if (!points.length) return;
-        if (fixed && points.length !== 1) return;
+        if (fixed && points.length >= fixed) return;
         let draft;
-        if (fixed) {
+        if (fixed && points.length+1 === fixed) {
             const matchedAxes = next.filter((value, i) => value === points[0][i]).length;
             if (matchedAxes >= (requiresBothAxes() ? 1 : 2)) {
                 preview.removeAttribute("points");
                 return;
             }
-            draft = shapeProfile(shape.value, [points[0], next]);
-            draft.push(draft[0]);
+            try { draft = shapeProfile(shape.value,[...points,next]); }
+            catch { draft = [...points,next]; }
+            if (shape.value !== "Arc") draft.push(draft[0]);
         } else {
-            draft = shape.value === "Open path" ? [...points, next] : [points.at(-1), next];
+            draft = shape.value === "Open path" || fixed ? [...points,next] : [points.at(-1),next];
         }
         preview.setAttribute("points", svgPoints(draft));
     });
@@ -2579,7 +2594,12 @@ function startViewer() {
         const last = points.at(-1);
         if (last && next.every((value, i) => value === last[i])) return;
         if (requiresBothAxes() && points.length === 1 && next.some((value, i) => value === last[i])) return;
-        if (twoPointShape() && points.length === 2 && !startDrawing()) return;
+        const limit = shapePointCount();
+        if (limit && points.length === limit && !startDrawing()) return;
+        if (threePointShape() && points.length === 2) {
+            try { shapeProfile(shape.value,[...points,next]); }
+            catch (error) { status.textContent = error.message; return; }
+        }
         if (drawings.length >= 64 && activeDrawing < 0) {
             status.textContent = "A sketch can contain up to 64 drawings.";
             return;
@@ -2589,7 +2609,7 @@ function startViewer() {
         drawingMove = null;
         points.push(next);
         if (activeDrawing < 0 && (shape.value === "Open path" && points.length >= 2 ||
-            twoPointShape() && points.length === 2) && switchDrawing(-1,shape.value,false,true)) return;
+            limit && points.length === limit) && switchDrawing(-1,shape.value,false,true)) return;
         drawSketch();
     }
     const vertexInput = () => ["vertex-x","vertex-y"].map(id => readLength(byId(id)));
