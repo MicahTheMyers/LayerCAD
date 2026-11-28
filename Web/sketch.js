@@ -72,6 +72,35 @@ function shapeProfile(shape, points) {
     });
 }
 
+function stitchSketchPath(points, drawings, start) {
+    const match = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]) <= 1e-7;
+    const used = new Set([start]);
+    let path = points;
+    while (!match(path[0],path.at(-1))) {
+        let joined = false;
+        for (const prepend of [false,true]) {
+            const end = prepend ? path[0] : path.at(-1);
+            const candidates = [];
+            drawings.forEach((drawing,index) => {
+                if (!drawing.open || used.has(index) || drawing.rules.length) return;
+                const next = drawing.points;
+                if (match(end,next[0])) candidates.push({ index, points:next });
+                if (match(end,next.at(-1))) candidates.push({ index, points:next.slice().reverse() });
+            });
+            if (candidates.length !== 1) continue;
+            const [candidate] = candidates;
+            const tail = candidate.points.slice(1);
+            path = prepend ? [...tail.reverse(),...path] : [...path,...tail];
+            used.add(candidate.index);
+            joined = true;
+            break;
+        }
+        if (!joined) break;
+    }
+    const closed = path.length >= 4 && match(path[0],path.at(-1));
+    return { points:closed ? path.slice(0,-1) : path, used, closed };
+}
+
 function trimSketchSegment(drawings, drawingIndex, edge, position) {
     const drawing = drawings[drawingIndex], loop = drawing.points;
     const count = loop.length - (drawing.open ? 1 : 0);
@@ -136,4 +165,4 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     return { removed,pieces,shared };
 }
 
-if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,trimSketchSegment};
+if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,stitchSketchPath,trimSketchSegment};
