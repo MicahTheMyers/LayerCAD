@@ -3,10 +3,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
-<link rel="stylesheet" href="style.css?v=workspace-31">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css?v=workspace-36">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
+  <button id="export-selected" type="button" disabled>Export selected STL</button>
+  <button id="drop-to-bed" type="button" disabled>Drop to Bed</button>
   <details class="settings"><summary aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 8.94,4.61 L 10.07,4.24 L 10.11,1.67 L 13.89,1.67 L 13.93,4.24 L 15.06,4.61 L 16.13,5.15 L 17.97,3.36 L 20.64,6.03 L 18.85,7.87 L 19.39,8.94 L 19.76,10.07 L 22.33,10.11 L 22.33,13.89 L 19.76,13.93 L 19.39,15.06 L 18.85,16.13 L 20.64,17.97 L 17.97,20.64 L 16.13,18.85 L 15.06,19.39 L 13.93,19.76 L 13.89,22.33 L 10.11,22.33 L 10.07,19.76 L 8.94,19.39 L 7.87,18.85 L 6.03,20.64 L 3.36,17.97 L 5.15,16.13 L 4.61,15.06 L 4.24,13.93 L 1.67,13.89 L 1.67,10.11 L 4.24,10.07 L 4.61,8.94 L 5.15,7.87 L 3.36,6.03 L 6.03,3.36 L 7.87,5.15 Z M 12,7.8 A 4.2,4.2 0 1 0 12,16.2 A 4.2,4.2 0 1 0 12,7.8 Z" fill="#DDE7F5" stroke="none" fill-rule="evenodd"/></svg></summary><div class="tool-popover">
     <button id="build-volume" type="button">Build volume…</button>
     <label class="scroll-setting">Viewport scroll
@@ -40,7 +43,11 @@
   </div></details></div><span>Modify</span></div><div class="ribbon-row"><button id="undo-point" class="ribbon-icon history-button" type="button" aria-label="Undo" title="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3"/></svg><span>Undo</span></button><button id="redo-point" class="ribbon-icon history-button" type="button" aria-label="Redo" title="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3" transform="translate(24 0) scale(-1 1)"/></svg><span>Redo</span></button></div><div class="sketch-actions">
     <button id="cancel-sketch" type="button">Cancel sketch</button>
     <button id="finish-sketch" type="button">Finish sketch</button>
-  </div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option></select></nav>
+  </div><div class="ribbon-group"><details><summary>Sketch tools ▾</summary><div class="tool-popover">
+    <button type="button" data-shape="Ellipse">Ellipse</button>
+    <button type="button" data-shape="Hexagon">Hexagon</button>
+    <button type="button" id="sketch-break" aria-pressed="false">Break</button>
+  </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Ellipse</option><option>Hexagon</option></select></nav>
 <main>
   <div id="workspace">
   <aside id="parts-panel"><h2><span>Parts</span><button id="toggle-parts" type="button" aria-label="Collapse Parts" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button></h2><div id="parts"></div></aside>
@@ -49,8 +56,18 @@
     <svg id="view-cube" class="view-cube" viewBox="0 0 88 88" role="group" aria-label="View orientation. Drag to orbit or click a face."></svg>
     <button id="fit" type="button">Reset view</button>
     <button id="pan-view" type="button" aria-pressed="false" title="Pan the view by dragging, or hold Space while dragging">Pan</button>
+    <button id="measure" type="button" aria-pressed="false" title="Measure between two points (I)">Measure</button>
+  </div>
+  <div id="selection-tools" aria-label="Area selection">
+    <button id="window-select" type="button" aria-pressed="true">Window</button>
+    <button id="lasso-select" type="button" aria-pressed="false">Lasso</button>
   </div>
   <output id="volume-label"></output>
+  <div id="part-menu" role="group" aria-label="Part actions" hidden>
+    <button type="button" data-part-command="move-part">Move…</button>
+    <button type="button" data-part-command="drop-to-bed">Drop to Bed</button>
+    <button type="button" data-part-command="remove-part">Delete</button>
+  </div>
   <form id="build-extrude" hidden aria-label="Extrude">
     <strong class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys">Extrude</strong>
     <p id="extrude-target" aria-live="polite"></p>
@@ -61,6 +78,7 @@
   </form>
   <canvas id="view" aria-label="3D model viewport"></canvas>
   <svg id="detail-overlay" aria-hidden="true"></svg>
+  <svg id="selection-overlay" aria-hidden="true"><polygon/></svg>
   <svg id="extrude-overlay" aria-hidden="true"><path id="extrude-arrow"/><path id="extrude-arrow-hit"><title>Drag to adjust the tool amount</title></path><circle id="hole-handle" r="11" hidden><title>Hold to move the hole</title></circle></svg>
   <div id="plane-selector" hidden>
     <svg id="plane-targets" aria-hidden="true"></svg>
@@ -115,9 +133,25 @@
     <strong id="feature-title" class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys"></strong>
     <label id="feature-amount-label"><span></span> <input id="feature-amount" type="number" min="0" step="any" required></label>
     <label id="feature-bevel-style-label" hidden>Style <select id="feature-bevel-style"><option>Flat</option><option>Rounded</option></select></label>
+    <fieldset id="bevel-options" hidden>
+      <label><input id="bevel-centered" type="checkbox" checked> Centered</label>
+      <label id="bevel-angle-label" hidden>Angle (°) <input id="bevel-angle" type="number" min="1" max="89" value="45" step="any"></label>
+      <label><input id="bevel-perimeter" type="checkbox"> Continue around face</label>
+    </fieldset>
     <label id="feature-surface-label" hidden>Surface <select id="feature-surface"></select></label>
     <label id="feature-metric-label" hidden>Metric size <input id="feature-metric" list="metric-sizes" placeholder="Auto match"></label>
     <label id="feature-chamfer-label" hidden>Start chamfer (mm) <input id="feature-chamfer" type="number" min="0" step="any" value="0"></label>
+    <fieldset id="thread-options" hidden>
+      <label><input id="thread-left" type="checkbox"> Left-handed</label>
+      <label><input id="thread-reverse" type="checkbox"> Start from opposite end</label>
+    </fieldset>
+    <fieldset id="hole-options" hidden>
+      <label>Type <select id="hole-type"><option>Straight</option><option>Counterbore</option><option>Countersink</option></select></label>
+      <label><input id="hole-through" type="checkbox" checked> Through all</label>
+      <label id="hole-depth-label" hidden>Depth (mm) <input id="hole-depth" type="number" min="0.01" step="any" value="5"></label>
+      <label id="hole-seat-label" hidden>Opening diameter (mm) <input id="hole-seat-diameter" type="number" min="0.01" step="any" value="8"></label>
+      <label id="hole-seat-size-label" hidden><span>Seat depth (mm)</span> <input id="hole-seat-size" type="number" min="0.01" step="any" value="2"></label>
+    </fieldset>
     <datalist id="metric-sizes"><option>M2</option><option>M2.5</option><option>M3</option><option>M4</option><option>M5</option><option>M6</option><option>M8</option><option>M10</option><option>M12</option><option>Custom</option></datalist>
     <label id="feature-pitch-label" hidden>Pitch (mm) <input id="feature-pitch" type="number" min="0.01" step="any" value="1.5"></label>
     <label id="feature-depth-label" hidden>Radial depth (mm) <input id="feature-depth" type="number" min="0.01" step="any" value="0.7"></label>
@@ -126,5 +160,6 @@
     <div><button id="cancel-feature" type="button">Cancel</button><button id="apply-feature" type="submit">Apply</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-8" defer></script><script src="viewer.js?v=workspace-35" defer></script>
+<script src="sketch.js?v=editor-9" defer></script><script src="viewer.js?v=workspace-36" defer></script>
+<script src="offline-register.js" defer></script>
 </html>

@@ -128,7 +128,7 @@ export function bevelEdges(triangles, selection, corner) {
     return { triangles,creases,ends };
 }
 
-export function bevelMesh({ triangles,creases,ends }, amount, rounded) {
+export function bevelMesh({ triangles,creases,ends }, amount, rounded, bevelAngle = 45) {
     if (!(amount >= 0.01 && amount <= 10000)) throw new Error("Enter a bevel size of at least 0.01 mm.");
     const tools = [], additions = [], removals = [];
     let source, cut, fill, trimmed, result, removed, added;
@@ -151,7 +151,8 @@ export function bevelMesh({ triangles,creases,ends }, amount, rounded) {
                     offsets.push(sub(center,scale(normal,sign*amount)));
                 }
             } else {
-                offsets.push(scale(tangent,sign*amount),scale(unit(sub(a,scale(b,cosine))),sign*amount));
+                const slope = Math.tan(bevelAngle*Math.PI/180);
+                offsets.push(scale(tangent,sign*amount),scale(unit(sub(a,scale(b,cosine))),sign*amount/slope));
             }
             if (!origin) {
                 origin = scale(add(start,finish),0.5);

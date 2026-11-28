@@ -65,11 +65,27 @@ function shapeProfile(shape, points) {
     const [[x,y],[u,v]] = points;
     if (shape === "Rectangle") return [[x,y],[u,y],[u,v],[x,v]];
     if (shape === "Triangle") return [[x,y],[u,y],[(x+u)/2,v]];
+    if (shape === "Ellipse") return Array.from({ length:96 },(_,i) => {
+        const angle = i*Math.PI/48;
+        return [(x+u)/2+Math.abs(u-x)/2*Math.cos(angle),(y+v)/2+Math.abs(v-y)/2*Math.sin(angle)];
+    });
     const radius = Math.hypot(u-x,v-y);
-    return Array.from({ length: 96 }, (_, i) => {
-        const angle = i * Math.PI / 48;
+    const count = shape === "Hexagon" ? 6 : 96;
+    const rotation = shape === "Hexagon" ? Math.atan2(v-y,u-x) : 0;
+    return Array.from({ length: count }, (_, i) => {
+        const angle = rotation + i * 2*Math.PI/count;
         return [x + radius * Math.cos(angle), y + radius * Math.sin(angle)];
     });
+}
+
+function breakSketchSegment(drawing,edge,t) {
+    const points = drawing.points, a = points[edge], b = points[(edge+1)%points.length];
+    const split = a.map((value,axis) => value+(b[axis]-value)*t);
+    const left = points.slice(0,edge+1), right = points.slice(edge+1);
+    if (t > 1e-8) left.push(split);
+    if (t < 1-1e-8) right.unshift(split);
+    if (drawing.open) return [left,right].filter(path => path.length > 1);
+    return [[...right,...left]];
 }
 
 function sketchProfileArcs(profile, start, end) {
@@ -132,7 +148,7 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     const difference = (a,b) => [a[0]-b[0],a[1]-b[1]];
     const cross = (a,b) => a[0]*b[1]-a[1]*b[0];
     const dot = (a,b) => a[0]*b[0]+a[1]*b[1];
-    const circular = drawing.shape === "Circle";
+    const circular = ["Circle","Ellipse"].includes(drawing.shape);
     const cuts = circular ? [] : [edge,edge+1];
     for (let i = circular ? 0 : edge; i < (circular ? count : edge+1); i++) {
         const a = loop[i], line = difference(loop[(i+1)%loop.length],a);

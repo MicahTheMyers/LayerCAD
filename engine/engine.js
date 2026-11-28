@@ -11,4 +11,5 @@ export const hole = exports.LayerCAD.BrowserGeometry.Hole;
 export const bevelPreview = exports.LayerCAD.BrowserGeometry.BevelPreview;
 export const holePreview = exports.LayerCAD.BrowserGeometry.HolePreview;
 export const holeDefaultDiameter = exports.LayerCAD.BrowserGeometry.HoleDefaultDiameter;
-export const thread = exports.LayerCAD.BrowserGeometry.Thread;
+export const thread = (json, surface, metric, length, pitch, depth, chamfer = 0, leftHanded = false, reverse = false) =>
+    exports.LayerCAD.BrowserGeometry.Thread(json, surface, metric, length, pitch, depth, chamfer, leftHanded, reverse);
