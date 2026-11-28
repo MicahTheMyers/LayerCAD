@@ -1428,6 +1428,7 @@ function startViewer() {
     let activeDrawing = -1;
     const drawingCenters = byId("drawing-centers");
     const sketchOrigin = byId("sketch-origin");
+    const drawingSnap = byId("drawing-snap");
     let drawingDrag = null, drawingMove = null;
     let rules = [];
     const rulePicker = byId("constraint-rule");
@@ -1693,6 +1694,7 @@ function startViewer() {
     });
     function drawSketch() {
         sketchOrigin.classList.remove("snapped");
+        drawingSnap.setAttribute("hidden","");
         preview.removeAttribute("points");
         const fixedShape = twoPointShape();
         const profile = fixedShape && points.length === 2 ? shapeProfile(shape.value, points) : points;
@@ -1846,13 +1848,64 @@ function startViewer() {
         const tolerance = pointerType === "touch" ? 16 : 10;
         return Math.hypot(matrix.a*x-matrix.c*y,matrix.b*x-matrix.d*y) <= tolerance;
     }
+    function findDrawingSnap(point, pointerType) {
+        const matrix = sketchSurface.getScreenCTM();
+        const screen = ([x,y]) => [matrix.a*x-matrix.c*y,matrix.b*x-matrix.d*y];
+        const pointer = screen(point);
+        const tolerance = pointerType === "touch" ? 16 : 10;
+        let nearestPoint = null, nearestEdge = null;
+        const last = points.at(-1);
+        function measure(candidate) {
+            const [x,y] = candidate;
+            if (last && (Math.hypot(x-last[0],y-last[1]) < 1e-8 ||
+                points.length === 1 && requiresBothAxes() &&
+                (Math.abs(x-last[0]) < 1e-8 || Math.abs(y-last[1]) < 1e-8))) return Infinity;
+            return Math.hypot(...subtract(screen(candidate),pointer));
+        }
+        function offerPoint(candidate, kind) {
+            const distance = measure(candidate);
+            if (distance <= tolerance && distance < (nearestPoint?.distance ?? Infinity))
+                nearestPoint = { candidate, kind, distance };
+        }
+        drawings.forEach((drawing,index) => {
+            if (index === activeDrawing) return;
+            const outline = drawing.outline;
+            if (drawing.shape !== "Circle") {
+                for (const { X,Y } of outline) offerPoint([X,Y],"vertex");
+            }
+            for (let i = 0; i < outline.length-(drawing.open ? 1 : 0); i++) {
+                const a = outline[i], b = outline[(i+1)%outline.length];
+                const start = screen([a.X,a.Y]), end = screen([b.X,b.Y]);
+                const [x,y] = subtract(end,start), [u,v] = subtract(pointer,start);
+                const length = x*x+y*y;
+                if (!length) continue;
+                if (drawing.shape !== "Circle" && length >= (tolerance*2)**2)
+                    offerPoint([(a.X+b.X)/2,(a.Y+b.Y)/2],"midpoint");
+                const fraction = Math.max(0,Math.min(1,(u*x+v*y)/length));
+                const candidate = [a.X+(b.X-a.X)*fraction,a.Y+(b.Y-a.Y)*fraction];
+                const distance = measure(candidate);
+                if (distance <= tolerance && distance < (nearestEdge?.distance ?? Infinity))
+                    nearestEdge = { candidate, kind:"edge", distance };
+            }
+        });
+        return nearestPoint ?? nearestEdge;
+    }
+    function showDrawingSnap(snap) {
+        drawingSnap.toggleAttribute("hidden",!snap);
+        if (!snap) return;
+        drawingSnap.setAttribute("cx",110+snap.candidate[0]);
+        drawingSnap.setAttribute("cy",110-snap.candidate[1]);
+        drawingSnap.dataset.kind = snap.kind;
+    }
     function sketchPoint(event, snap = false) {
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         const local = [point.x-110,110-point.y];
         if (snap) {
             if (shape.value === "Open path" && points.length >= 3 &&
                 withinSketchSnapRange(subtract(local,points[0]),event.pointerType)) {
-                sketchOrigin.classList.toggle("snapped",points[0].every(value => value === 0));
+                const atOrigin = points[0].every(value => value === 0);
+                sketchOrigin.classList.toggle("snapped",atOrigin);
+                showDrawingSnap(atOrigin ? null : { candidate:points[0], kind:"vertex" });
                 return points[0];
             }
             const last = points.at(-1);
@@ -1860,7 +1913,10 @@ function startViewer() {
                 !(points.length === 1 && requiresBothAxes() && last.includes(0));
             const snapped = originValid && withinSketchSnapRange(local,event.pointerType);
             sketchOrigin.classList.toggle("snapped",snapped);
+            const drawing = snapped ? null : findDrawingSnap(local,event.pointerType);
+            showDrawingSnap(drawing);
             if (snapped) return [0,0];
+            if (drawing) return drawing.candidate;
         }
         return local.map(Math.round);
     }
