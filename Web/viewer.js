@@ -356,7 +356,7 @@ function startViewer() {
     const byId = id => document.getElementById(id);
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=5").then(module => {
+    import("./boolean.mjs?v=6").then(module => {
         booleanEngine = module;
         refreshParts();
     }).catch(() => {
@@ -1492,15 +1492,39 @@ function startViewer() {
         if (result.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
         return result;
     }
+    function extendSketchProfile(path, drawings) {
+        if (!booleanEngine) return null;
+        for (const [index,drawing] of drawings.entries()) {
+            if (drawing.open || drawing.rules.length) continue;
+            const outline = drawing.outline.map(({X,Y}) => [X,Y]);
+            for (const arc of sketchProfileArcs(outline,path.at(-1),path[0])) {
+                const loop = [...path,...arc];
+                if (loop.length < 3 || loop.length > 256) continue;
+                try { extrudeProfile(loop,1); }
+                catch { continue; }
+                const merged = booleanEngine.joinSketchProfiles(outline,loop,true,true);
+                if (merged && merged.length <= 256) return { index, points:merged };
+            }
+        }
+        return null;
+    }
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
         if (drawing.rules.length) return next;
         let joined = drawing.points, used = new Set([index]), open = drawing.open;
         if (open) {
             const path = stitchSketchPath(joined,next,index);
-            if (path.used.size < 2 || onlyIfClosed && !path.closed) return next;
             ({ points:joined, used } = path);
             open = !path.closed;
+            if (open) {
+                const extension = extendSketchProfile(joined,next);
+                if (extension) {
+                    joined = extension.points;
+                    used.add(extension.index);
+                    open = false;
+                }
+            }
+            if (onlyIfClosed && open) return next;
         }
         if (!open) joined = drawing.open ? joined : drawing.outline.map(({X,Y}) => [X,Y]);
         if (!open && booleanEngine) {
