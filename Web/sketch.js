@@ -61,6 +61,39 @@ function binaryStl(triangles) {
 
 function shapeProfile(shape, points) {
     if (shape === "Polygon") return points;
+    if (["Arc","Three-point circle","Three-point rectangle","Slot"].includes(shape)) {
+        if (points.length !== 3) throw new Error("Place three points to define the shape.");
+        const [a,b,c] = points;
+        const [x,y] = b.map((value,i) => value-a[i]), [u,v] = c.map((value,i) => value-a[i]);
+        const length = Math.hypot(x,y), turn = x*v-y*u;
+        if (length < .01 || Math.abs(turn)/length < .01)
+            throw new Error("Choose three points that do not lie on a straight line.");
+        const heading = Math.atan2(y,x), height = turn/length;
+        const at = (center,radius,angle) => [center[0]+radius*Math.cos(angle),center[1]+radius*Math.sin(angle)];
+        if (shape === "Three-point rectangle") {
+            const offset = [-y*height/length,x*height/length];
+            return [a,b,b.map((value,i) => value+offset[i]),a.map((value,i) => value+offset[i])];
+        }
+        if (shape === "Slot") {
+            const half = (center,offset) => Array.from({length:49},(_,i) =>
+                at(center,Math.abs(height),heading+offset+i*Math.PI/48));
+            return [...half(b,-Math.PI/2),...half(a,Math.PI/2)];
+        }
+        const square = u*u+v*v;
+        const center = [a[0]+(length**2*v-square*y)/(2*turn),a[1]+(square*x-length**2*u)/(2*turn)];
+        const radius = Math.hypot(a[0]-center[0],a[1]-center[1]);
+        const angle = ([px,py]) => Math.atan2(py-center[1],px-center[0]);
+        const full = Math.PI*2, start = angle(a);
+        if (shape === "Three-point circle") return Array.from({length:96},(_,i) => at(center,radius,start+full*i/96));
+        const end = (angle(b)-start+full)%full, via = (angle(c)-start+full)%full;
+        const middle = via <= end ? via : via-full, sweep = via <= end ? end : end-full;
+        const sample = (first,last,from,to) => {
+            const steps = Math.max(1,Math.ceil(Math.abs(to-from)*96/full));
+            return [first,...Array.from({length:steps-1},(_,i) =>
+                at(center,radius,start+from+(to-from)*(i+1)/steps)),last];
+        };
+        return [...sample(a,c,0,middle).slice(0,-1),...sample(c,b,middle,sweep)];
+    }
     if (points.length !== 2) throw new Error("Place two points to define the shape.");
     const [[x,y],[u,v]] = points;
     if (shape === "Rectangle") return [[x,y],[u,y],[u,v],[x,v]];
@@ -123,7 +156,7 @@ function stitchSketchPath(points, drawings, start) {
             const candidates = [];
             drawings.forEach((drawing,index) => {
                 if (!drawing.open || used.has(index) || drawing.rules.length) return;
-                const next = drawing.points;
+                const next = drawing.outline.map(({X,Y}) => [X,Y]);
                 if (match(end,next[0])) candidates.push({ index, points:next });
                 if (match(end,next.at(-1))) candidates.push({ index, points:next.slice().reverse() });
             });
@@ -148,7 +181,7 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     const difference = (a,b) => [a[0]-b[0],a[1]-b[1]];
     const cross = (a,b) => a[0]*b[1]-a[1]*b[0];
     const dot = (a,b) => a[0]*b[0]+a[1]*b[1];
-    const circular = ["Circle","Ellipse"].includes(drawing.shape);
+    const circular = ["Circle","Ellipse","Three-point circle"].includes(drawing.shape);
     const cuts = circular ? [] : [edge,edge+1];
     for (let i = circular ? 0 : edge; i < (circular ? count : edge+1); i++) {
         const a = loop[i], line = difference(loop[(i+1)%loop.length],a);
