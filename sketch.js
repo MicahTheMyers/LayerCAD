@@ -72,4 +72,68 @@ function shapeProfile(shape, points) {
     });
 }
 
-if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile};
+function trimSketchSegment(drawings, drawingIndex, edge, position) {
+    const drawing = drawings[drawingIndex], loop = drawing.points;
+    const count = loop.length - (drawing.open ? 1 : 0);
+    const tolerance = 1e-8;
+    const difference = (a,b) => [a[0]-b[0],a[1]-b[1]];
+    const cross = (a,b) => a[0]*b[1]-a[1]*b[0];
+    const dot = (a,b) => a[0]*b[0]+a[1]*b[1];
+    const circular = drawing.shape === "Circle";
+    const cuts = circular ? [] : [edge,edge+1];
+    for (let i = circular ? 0 : edge; i < (circular ? count : edge+1); i++) {
+        const a = loop[i], line = difference(loop[(i+1)%loop.length],a);
+        drawings.forEach((other,index) => {
+            if (index === drawingIndex && circular) return;
+            const edges = other.points.length - (other.open ? 1 : 0);
+            for (let j = 0; j < edges; j++) {
+                if (index === drawingIndex && (Math.abs(i-j) <= 1 || !drawing.open && Math.abs(i-j) === count-1)) continue;
+                const b = other.points[j], span = difference(other.points[(j+1)%other.points.length],b);
+                const delta = difference(b,a), divisor = cross(line,span);
+                if (Math.abs(divisor) <= tolerance) continue;
+                const t = cross(delta,span)/divisor, u = cross(delta,line)/divisor;
+                if (t < -tolerance || t > 1+tolerance || u < -tolerance || u > 1+tolerance) continue;
+                const station = i+Math.max(0,Math.min(1,t));
+                const cut = circular && station >= count-tolerance ? 0 : station;
+                if (!cuts.some(value => Math.abs(value-cut)<tolerance)) cuts.push(cut);
+            }
+        });
+    }
+    cuts.sort((a,b)=>a-b);
+    const hit = edge+position;
+    const after = cuts.findIndex(cut => cut > hit+tolerance);
+    let start, end;
+    if (circular && !cuts.length) [start,end] = [0,count];
+    else if (circular && after === 0) [start,end] = [cuts.at(-1)-count,cuts[0]];
+    else if (after < 0) [start,end] = circular ? [cuts.at(-1),cuts[0]+count] : cuts.slice(-2);
+    else [start,end] = [cuts[after-1],cuts[after]];
+    const at = station => {
+        const i = Math.floor(station), a = loop[(i%loop.length+loop.length)%loop.length];
+        const b = loop[((i+1)%loop.length+loop.length)%loop.length];
+        const t = station-i;
+        return a.map((value,axis)=>value+(b[axis]-value)*t);
+    };
+    const path = (a,b) => {
+        if (b-a <= tolerance) return [];
+        const points = [at(a)];
+        for (let i = Math.floor(a)+1; i < b-tolerance; i++) points.push(at(i));
+        points.push(at(b));
+        return points;
+    };
+    const removed = path(start,end);
+    const pieces = (drawing.open ? [path(0,start),path(end,count)] : [path(end,start+count)])
+        .filter(points => points.length >= 2);
+    const shared = drawing.open || removed.length !== 2 ? -1 : drawings.findIndex((other,index) => {
+        if (index === drawingIndex || other.open) return false;
+        return other.points.some((a,i) => {
+            const b = other.points[(i+1)%other.points.length], span = difference(b,a), length = dot(span,span);
+            return length > tolerance && removed.every(point => {
+                const delta = difference(point,a), t = dot(delta,span)/length;
+                return t >= -tolerance && t <= 1+tolerance && Math.abs(cross(delta,span)) <= tolerance*Math.sqrt(length);
+            });
+        });
+    });
+    return { removed,pieces,shared };
+}
+
+if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,trimSketchSegment};

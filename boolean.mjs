@@ -2,7 +2,24 @@ import Module from "./vendor/manifold/manifold.js";
 
 const runtime = await Module();
 runtime.setup();
-const { Manifold, Mesh } = runtime;
+const { CrossSection, Manifold, Mesh } = runtime;
+
+export function joinSketchProfiles(first, second) {
+    let a, b, union;
+    try {
+        a = new CrossSection([first],"NonZero");
+        b = new CrossSection([second],"NonZero");
+        union = CrossSection.union([a,b]);
+        const outlines = union.toPolygons();
+        if (outlines.length !== 1)
+            throw new Error("Choose overlapping profiles or profiles that share an edge and form one closed outline.");
+        return outlines[0];
+    } finally {
+        union?.delete();
+        b?.delete();
+        a?.delete();
+    }
+}
 
 function toSolid(triangles) {
     const coordinates = [], indices = [], vertices = new Map();
