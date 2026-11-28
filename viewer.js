@@ -1410,6 +1410,7 @@ function startViewer() {
     const drawings = [];
     let activeDrawing = -1;
     const drawingCenters = byId("drawing-centers");
+    const sketchOrigin = byId("sketch-origin");
     let drawingDrag = null, drawingMove = null;
     let rules = [];
     const rulePicker = byId("constraint-rule");
@@ -1630,7 +1631,9 @@ function startViewer() {
             return;
         }
         drawingDrag = { id:event.pointerId, index, readyAt:performance.now()+250,
-            start:[event.clientX,event.clientY], position:sketchPoint(event), before:drawingPoints(index).slice(), moving:false };
+            start:[event.clientX,event.clientY], position:sketchPoint(event),
+            center:[Number(marker.getAttribute("cx"))-110,110-Number(marker.getAttribute("cy"))],
+            before:drawingPoints(index).slice(), moving:false };
         drawingCenters.setPointerCapture(event.pointerId);
     });
     drawingCenters.addEventListener("pointermove",event => {
@@ -1643,9 +1646,13 @@ function startViewer() {
             return;
         }
         drawingDrag.moving = true;
-        const [dx,dy] = subtract(sketchPoint(event),drawingDrag.position);
+        let [dx,dy] = subtract(sketchPoint(event),drawingDrag.position);
+        const [x,y] = drawingDrag.center;
+        const snapped = nearSketchOrigin([x+dx,y+dy],event.pointerType);
+        if (snapped) { dx = -x; dy = -y; }
         setDrawingPoints(drawingDrag.index,drawingDrag.before.map(([x,y]) => [x+dx,y+dy]));
         drawSketch();
+        sketchOrigin.classList.toggle("snapped",snapped);
     });
     drawingCenters.addEventListener("pointerup",event => {
         if (calibration) return;
@@ -1667,6 +1674,7 @@ function startViewer() {
         drawingDrag = null;
     });
     function drawSketch() {
+        sketchOrigin.classList.remove("snapped");
         preview.removeAttribute("points");
         const fixedShape = twoPointShape();
         const profile = fixedShape && points.length === 2 ? shapeProfile(shape.value, points) : points;
@@ -1815,13 +1823,25 @@ function startViewer() {
         }[shape.value];
     }
     const svgPoints = vertices => vertices.map(([x,y]) => `${x + 110},${110 - y}`).join(" ");
-    function sketchPoint(event) {
+    function nearSketchOrigin([x,y], pointerType) {
+        const matrix = sketchSurface.getScreenCTM();
+        const tolerance = pointerType === "touch" ? 16 : 10;
+        return Math.hypot(matrix.a*x-matrix.c*y,matrix.b*x-matrix.d*y) <= tolerance;
+    }
+    function sketchPoint(event, snap = false) {
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
-        return [Math.round(point.x) - 110, 110 - Math.round(point.y)];
+        const local = [point.x-110,110-point.y];
+        if (snap) {
+            const snapped = nearSketchOrigin(local,event.pointerType);
+            sketchOrigin.classList.toggle("snapped",snapped);
+            if (snapped) return [0,0];
+        }
+        return local.map(Math.round);
     }
     plane.addEventListener("pointermove", event => {
-        if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || !points.length || rules.length || calibration) return;
-        const next = sketchPoint(event), fixed = twoPointShape();
+        if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
+        const next = sketchPoint(event,true), fixed = twoPointShape();
+        if (!points.length) return;
         if (fixed && points.length !== 1) return;
         let draft;
         if (fixed) {
@@ -1865,7 +1885,7 @@ function startViewer() {
             return;
         }
         if (points.length >= 256 || rules.length) return;
-        addSketchPoint(sketchPoint(event));
+        addSketchPoint(sketchPoint(event,true));
     });
     function addSketchPoint(next) {
         if (next.some(value => Math.abs(value) > 110)) return;

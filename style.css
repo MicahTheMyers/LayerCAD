@@ -117,6 +117,8 @@ main { border: 0; }
   #sketch-plane { max-width: 88%; }
 }
 .ribbon-icon svg { width: 27px; height: 27px; }
+.ribbon-icon.history-button { display: inline-flex; align-items: center; gap: 4px; width: auto; white-space: nowrap; }
+.history-button svg { width: 18px; height: 18px; flex: none; }
 .settings summary svg { width: 23px; height: 23px; display: block; }
 .view-cube { display: block; width: 74px; height: 74px; overflow: visible; cursor: grab; touch-action: none; user-select: none; }
 .view-cube:active { cursor: grabbing; }
@@ -207,3 +209,4 @@ main { border: 0; }
 .ribbon-menu .tool-popover button { display: flex; align-items: center; gap: 9px; text-align: left; min-height: 29px; }
 .ribbon-menu .tool-popover button svg { flex: 0 0 16px; width: 16px; height: 16px; fill: none; stroke: #a9d8f8; stroke-width: 1.15; stroke-linecap: round; stroke-linejoin: round; }
 #model-tool { display: grid; gap: 2px; border: none; min-width: 0; margin: 0; padding: 0; }
+#sketch-origin.snapped { fill: #b3ffe5; stroke: #6af2c0; r: 2.5px; }
