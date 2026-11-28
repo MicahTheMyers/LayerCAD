@@ -2379,7 +2379,8 @@ function startViewer() {
         return { key:drawings[activeDrawing]?.key ?? crypto.randomUUID(),
             open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
             originalProfile: drawings[activeDrawing]?.originalProfile, dimensions:drawings[activeDrawing]?.dimensions,
-            axisAligned:drawings[activeDrawing]?.axisAligned, locks:drawingLocks };
+            axisAligned:drawings[activeDrawing]?.axisAligned, loopSource:drawings[activeDrawing]?.loopSource,
+            locks:drawingLocks };
     }
     function allDrawings(closePolyline = false) {
         const result = [...drawings];
@@ -2406,11 +2407,11 @@ function startViewer() {
     }
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
-        if (drawing.rules.length || drawing.locks || drawing.shape === "Arc" || related(drawing)) return next;
+        if (drawing.rules.length || drawing.locks || drawing.shape === "Arc" || drawing.loopSource || related(drawing)) return next;
         let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
         let used = new Set([index]), open = drawing.open;
         if (open) {
-            const path = stitchSketchPath(joined,next,index,related);
+            const path = stitchSketchPath(joined,next,index,other => other.loopSource || related(other));
             ({ points:joined, used } = path);
             open = !path.closed;
             if (open) {
@@ -2565,6 +2566,10 @@ function startViewer() {
                 return { ...drawing,shape:"Circle",points:[center,[center[0]+radius,center[1]]] };
         }
         return drawing;
+    }
+    function saveSketchControls(drawing) {
+        return { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
+            ...(isSketchCurve(drawing) && { Shape:drawing.shape, Points:drawing.points }) };
     }
     function readSketchRelations(saved,items) {
         if (!Array.isArray(saved)) return [];
@@ -3389,24 +3394,37 @@ function startViewer() {
         byId("plane-choice").value = part.Plane ?? "XY";
         writeLength(byId("plane-offset"),part.Plane === "XZ" ? -part.Y : part.Plane === "YZ" ? part.X : part.Z);
         byId("plane-choice").disabled = byId("plane-offset").disabled = true;
-        const closed = [part.Profile,...(part.AdditionalProfiles ?? [])].filter(Boolean);
+        const closed = sketchProfiles(part);
         const paths = part.OpenPaths ?? [];
         topologyUndo.length = topologyRedo.length = 0;
-        const existing = [...closed,...paths].map((outline,index) => restoreSketchDrawing({
-            open: index >= closed.length, outline, points: outline.map(({X,Y}) => [X,Y]),
-            shape: index < closed.length ? "Polygon" : "Open path", rules: part.Constraints?.[index] ?? [],
-            originalProfile: index < closed.length ? index : undefined,
-            dimensions:part.Dimensions?.[index],
-            locks:readDrawingLocks(part.LockedDimensions?.[index],outline.length)
-        },part.SketchControls?.[index]));
+        const storedLoops = new Map((part.LoopProfiles ?? []).map(loop => [loop.Profile,loop.Keys]));
+        function restore(outline,open,rules,dimensions,locks,controls,originalProfile) {
+            return restoreSketchDrawing({ open,outline,points:outline.map(({X,Y}) => [X,Y]),
+                shape:open ? "Open path" : "Polygon", rules:rules ?? [], dimensions,originalProfile,
+                locks:readDrawingLocks(locks,outline.length) },controls);
+        }
+        const entries = [...closed,...paths].flatMap((outline,index) => storedLoops.has(index) ? [] : [{
+            index, drawing:restore(outline,index >= closed.length,part.Constraints?.[index],part.Dimensions?.[index],
+                part.LockedDimensions?.[index],part.SketchControls?.[index],index < closed.length ? index : undefined)
+        }]);
+        for (const source of part.LoopSources ?? []) {
+            if (!Array.isArray(source.Outline) || source.Outline.length < 2) continue;
+            const drawing = restore(source.Outline,true,source.Constraints,undefined,source.Locks,source.Controls);
+            entries.push({ index:-1,drawing:{ ...drawing,loopSource:true } });
+        }
+        const existing = entries.map(entry => entry.drawing);
         relations = readSketchRelations(part.SketchRelations,existing);
         const joined = closeSketchPaths(existing);
         if (joined !== existing) topologyUndo.push(snapshot(existing));
         drawings.splice(0,drawings.length,...joined);
-        const drawingIndex = selectedDrawing >= 0 && selectedDrawing < existing.length ? selectedDrawing : 0;
+        const selectedIndex = Math.max(0,selectedDrawing);
+        const selectedLoop = storedLoops.get(selectedIndex);
+        const drawingIndex = Math.max(0,entries.findIndex(entry =>
+            selectedLoop ? selectedLoop.includes(entry.drawing.key) : entry.index === selectedIndex));
         activateDrawing(joined === existing ? drawingIndex : -1,"Open path");
         showSketch(true);
-        status.textContent = joined === existing ? "Click a dimension to edit it, then finish the sketch to rebuild." :
+        status.textContent = storedLoops.size ? "Edit the loop's source paths or constraints, then finish the sketch to rebuild." :
+            joined === existing ? "Click a dimension to edit it, then finish the sketch to rebuild." :
             "Closed the connected outline. Finish Sketch to save it.";
     };
     function sketchHint() {
@@ -3796,15 +3814,29 @@ function startViewer() {
                 joinSketchDrawing(next,next.length-1) : split;
             if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
             const closed = drawingsToSave.filter(drawing => !drawing.open);
-            const paths = drawingsToSave.filter(drawing => drawing.open);
+            const allPaths = drawingsToSave.filter(drawing => drawing.open).map(drawing =>
+                drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
+            const previous = project.Parts[editing];
+            const priorLoops = new Map((previous?.LoopProfiles ?? []).map(({Profile,Signature}) => [JSON.stringify(Signature),Profile]));
+            const loops = closedSketchLoops(allPaths);
+            const loopProfiles = loops.map(({ keys,signature },i) => ({ Profile:closed.length+i,Keys:keys,Signature:signature }));
+            const loopKeys = new Set(loopProfiles.flatMap(loop => loop.Keys));
+            const loopSources = allPaths.filter(drawing => loopKeys.has(drawing.key)).map(drawing => ({
+                Outline:drawing.outline, Controls:saveSketchControls(drawing), Locks:drawing.locks ?? undefined,
+                Constraints:drawing.rules.length ? drawing.rules : undefined
+            }));
+            const paths = allPaths.filter(drawing => !loopKeys.has(drawing.key));
+            for (const { points,signature } of loops) closed.push({
+                outline:points.map(([X,Y]) => ({X,Y})), rules:[], originalProfile:priorLoops.get(JSON.stringify(signature))
+            });
+            if (closed.length+paths.length > 64) throw new Error("A sketch can contain up to 64 profiles and open paths.");
             if (extrude && !closed.length) throw new Error("Extrude requires a closed profile.");
             const profiles = closed.map(drawing => drawing.outline);
             const constraints = [...closed,...paths].map(drawing => drawing.rules.length ? drawing.rules : null);
             const dimensions = closed.map(drawing => drawing.dimensions ?? null);
             const locks = [...closed,...paths].map(drawing => drawing.locks ?? null);
             const controls = [...closed,...paths].map(drawing => isSketchCurve(drawing) || related(drawing) || drawing.axisAligned ?
-                { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
-                    ...(isSketchCurve(drawing) && { Shape:drawing.shape, Points:drawing.points }) } : null);
+                saveSketchControls(drawing) : null);
             const plane = byId("plane-choice").value;
             const offset = readLength(byId("plane-offset"));
             if (editing < 0 && (!Number.isFinite(offset) || Math.abs(offset) > 10000))
@@ -3813,7 +3845,6 @@ function startViewer() {
             const position = { X, Y, Z, Plane: plane, Width: 0, Depth: 0 };
             if (faceSketch) Object.assign(position, faceSketch.Center, { FaceFrame: faceSketch.Frame });
             const list = [...project.Parts];
-            const previous = list[editing];
             const link = previous?.SketchId ?? crypto.randomUUID();
             const index = editing < 0 ? list.length : editing;
             list[index] = { ...position, Kind: "Sketch", Name: `Sketch ${index + 1}`, Height: 0,
@@ -3824,7 +3855,9 @@ function startViewer() {
                 Dimensions:dimensions.some(Boolean) ? dimensions : undefined,
                 LockedDimensions:locks.some(Boolean) ? locks : undefined,
                 SketchControls:controls.some(Boolean) ? controls : undefined,
-                SketchRelations:relations.length ? relations : undefined };
+                SketchRelations:relations.length ? relations : undefined,
+                LoopProfiles:loopProfiles.length ? loopProfiles : undefined,
+                LoopSources:loopSources.length ? loopSources : undefined };
             if (previous?.SketchId) {
                 for (let i = 0; i < list.length; i++) {
                     const item = list[i];
@@ -3849,7 +3882,8 @@ function startViewer() {
                 if (extrude) {
                     const step = { Id:crypto.randomUUID(),Type:"extrude",
                         Label:"Extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation],
-                        Args:{ Sources:[{ Sketch:id,Profile:-1,Link:link }],Distance:height,Operation:operation,
+                        Args:{ Sources:[{ Sketch:id,Profile:loops.length && profiles.length === 1 ? 0 : -1,Link:link }],
+                            Distance:height,Operation:operation,
                             Body:bodyIndex >= 0 ? list[bodyIndex].WebFeatureId : undefined } };
                     parts = applyHistoryFeature(parts,step);
                     history.Steps.push(step);
@@ -3858,7 +3892,9 @@ function startViewer() {
                     extrude && operation !== "cut" ? parts.length-1 : index;
                 if (!changeParts(parts,nextSelection,version,project.Bed,history)) return;
                 showSketch(false);
-                status.textContent = extrude ? "Extrusion added to feature history." : "Sketch saved.";
+                status.textContent = extrude ? "Extrusion added to feature history." : loops.length ?
+                    `Sketch saved. Joined paths formed ${loops.length} closed ${loops.length === 1 ? "profile" : "profiles"}.` :
+                    "Sketch saved.";
                 return;
             }
             const recorded = history?.Steps.findIndex(step => step.Type === "sketch" &&
@@ -3873,9 +3909,18 @@ function startViewer() {
                     }
                     if (i <= recorded || !["extrude","batch-extrude"].includes(step.Type)) return step;
                     return { ...step,Args:{ ...step.Args,Sources:step.Args.Sources.map(source => {
-                        if (source.Sketch !== previous.WebFeatureId || source.Profile < 0) return source;
+                        if (source.Sketch !== previous.WebFeatureId) return source;
+                        if (source.Profile < 0) {
+                            if ([...priorLoops.values()].some(index => !closed.some(drawing => drawing.originalProfile === index)))
+                                throw new Error(`A loop used by ${step.Label} no longer closes.`);
+                            return source;
+                        }
                         const profile = closed.findIndex(drawing => drawing.originalProfile === source.Profile);
-                        if (profile < 0) throw new Error(`The profile used by ${step.Label} was removed.`);
+                        if (profile < 0) {
+                            if (previous.LoopProfiles?.some(loop => loop.Profile === source.Profile))
+                                throw new Error(`The loop used by ${step.Label} no longer closes.`);
+                            throw new Error(`The profile used by ${step.Label} was removed.`);
+                        }
                         return { ...source,Profile:profile };
                     }) } };
                 });
