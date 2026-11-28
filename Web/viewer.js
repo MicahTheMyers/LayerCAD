@@ -2332,7 +2332,7 @@ function startViewer() {
         }
         editor.hidden = !active;
         inlineDimension.hidden = true;
-        byId("selection-tools").hidden = byId("measure").hidden = active;
+        byId("selection-tools").hidden = active;
         measurement = null;
         byId("measure").setAttribute("aria-pressed",false);
         if (!active) setSketchModify(null);

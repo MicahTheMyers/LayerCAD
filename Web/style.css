@@ -158,6 +158,11 @@ main { border: 0; }
 #feature-form input[type="checkbox"] { width: auto; }
 #selection-tools { position: absolute; bottom: 8px; left: 8px; z-index: 3; display: flex; gap: 4px; }
 #selection-tools[hidden] { display: none; }
+#selection-tools button { display: grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0; }
+#selection-tools svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+@media (pointer: coarse) {
+  #selection-tools button { width: 34px; height: 34px; }
+}
 #selection-tools button[aria-pressed="true"], #measure[aria-pressed="true"] { background: #1c5685; }
 #selection-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #selection-overlay polygon { stroke: #8fcfff; fill: #3989cb33; }
