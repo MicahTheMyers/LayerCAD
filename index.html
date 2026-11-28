@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-48">
+<link rel="stylesheet" href="style.css?v=workspace-50">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -85,6 +85,9 @@
     <button id="lasso-select" type="button" aria-label="Lasso selection" title="Lasso selection" aria-pressed="false">
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 13c-3-1-4-3-3-5 1-3 5-5 9-4 4 .6 6 3 5 5.5-1 3-5 4.5-9 4.5-1.5 0-2-1.5-.8-2.2C9 11 10 14 8.5 15.5c-1 1-2.5 1.2-4 1"/></svg>
     </button>
+    <button id="multi-select" type="button" aria-label="Multi-select" title="Multi-select faces, edges and profiles" aria-pressed="false">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 12H2V2h10v2m-5 3h11v11H7zm5.5 2.5v6m-3-3h6"/></svg>
+    </button>
   </div>
   <output id="volume-label"></output>
   <div id="part-menu" role="group" aria-label="Part actions" hidden>
@@ -96,6 +99,7 @@
   <form id="build-extrude" hidden aria-label="Extrude">
     <strong class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys">Extrude</strong>
     <p id="extrude-target" aria-live="polite"></p>
+    <p>Use Ctrl/Cmd-click or Multi-select to choose faces or profiles.</p>
     <label>Distance (mm) <input id="build-extrude-distance" type="number" step="any" value="10" required></label>
     <label>Operation <select id="build-extrude-operation"><option>Add</option><option>Cut</option><option>Merge</option></select></label>
     <p id="extrude-error" role="alert"></p>
@@ -201,6 +205,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-10" defer></script><script src="viewer.js?v=workspace-49" defer></script>
+<script src="sketch.js?v=editor-10" defer></script><script src="viewer.js?v=workspace-50" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

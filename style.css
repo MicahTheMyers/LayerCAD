@@ -179,7 +179,7 @@ main { border: 0; }
 #feature-form fieldset { border: 1px solid #52647a; border-radius: 4px; padding: 8px; }
 #feature-form input[type="checkbox"] { width: auto; }
 #selection-readout, #selection-tools { position: absolute; bottom: 8px; z-index: 3; }
-#selection-readout { right: 8px; max-width: calc(100% - 96px); padding: 4px 7px; border: 1px solid #29415a; border-radius: 5px; background: #101c2b; color: #e5f7ff; font-size: 12px; pointer-events: none; }
+#selection-readout { right: 8px; max-width: calc(100% - 130px); padding: 4px 7px; border: 1px solid #29415a; border-radius: 5px; background: #101c2b; color: #e5f7ff; font-size: 12px; pointer-events: none; }
 #selection-readout[hidden] { display: none; }
 #selection-tools { left: 8px; display: flex; gap: 4px; }
 #selection-tools[hidden] { display: none; }
