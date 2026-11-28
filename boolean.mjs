@@ -79,6 +79,121 @@ export function combine(stock, tool, operation) {
     }
 }
 
+const add = (a,b) => a.map((value,i) => value+b[i]);
+const sub = (a,b) => a.map((value,i) => value-b[i]);
+const scale = (a,k) => a.map(value => value*k);
+const dot = (a,b) => a.reduce((sum,value,i) => sum+value*b[i],0);
+const cross = ([x,y,z],[a,b,c]) => [y*c-z*b,z*a-x*c,x*b-y*a];
+const unit = a => scale(a,1/Math.hypot(...a));
+const pointKey = p => p.map(value => Math.round(value*1e6)).join(",");
+const edgeKey = (a,b) => [pointKey(a),pointKey(b)].sort().join("|");
+
+export function bevelEdges(triangles, selection, corner) {
+    const edges = new Map();
+    const reference = triangles[0][0];
+    let volume = 0;
+    for (const [a,b,c] of triangles) {
+        volume += dot(sub(a,reference),cross(sub(b,reference),sub(c,reference)));
+        const normal = unit(cross(sub(b,a),sub(c,a)));
+        for (const [start,end,opposite] of [[a,b,c],[b,c,a],[c,a,b]]) {
+            const key = edgeKey(start,end);
+            if (!edges.has(key)) edges.set(key,{ start,end,faces:[] });
+            edges.get(key).faces.push({ normal,opposite });
+        }
+    }
+    const targets = corner ? [...edges.values()].filter(edge =>
+        [edge.start,edge.end].some(point => Math.hypot(...sub(point,corner)) <= 2e-6)) :
+        [...new Set(selection.map(([a,b]) => {
+            const exact = edges.get(edgeKey(a,b));
+            if (exact) return exact;
+            return [...edges.values()].find(edge => [[edge.start,edge.end],[edge.end,edge.start]].some(([u,v]) =>
+                Math.hypot(...sub(a,u)) <= 2e-6 && Math.hypot(...sub(b,v)) <= 2e-6));
+        }))];
+    const creases = targets.filter(edge => edge?.faces.length === 2).flatMap(({ start,end,faces:[a,b] }) => {
+        const normals = [a.normal,b.normal].map(normal => scale(normal,Math.sign(volume)));
+        const cosine = dot(...normals);
+        if (!Number.isFinite(cosine) || Math.abs(cosine) >= 1-1e-8) return [];
+        const convex = dot(normals[0],sub(b.opposite,start)) < 0;
+        return [{ start,end,normals,cosine,convex,direction:unit(sub(end,start)) }];
+    });
+    if (!creases.length) throw new Error("Select an edge between two distinct faces on a closed solid.");
+    const ends = new Map();
+    for (const edge of creases) {
+        for (const [point,direction] of [[edge.start,edge.direction],[edge.end,scale(edge.direction,-1)]]) {
+            const key = pointKey(point);
+            if (!ends.has(key)) ends.set(key,[]);
+            ends.get(key).push(direction);
+        }
+    }
+    return { triangles,creases,ends };
+}
+
+export function bevelMesh({ triangles,creases,ends }, amount, rounded) {
+    if (!(amount >= 0.01 && amount <= 10000)) throw new Error("Enter a bevel size of at least 0.01 mm.");
+    const tools = [], additions = [], removals = [];
+    let source, cut, fill, trimmed, result, removed, added;
+    let origin, end;
+    try {
+        source = toSolid(triangles);
+        if (source.status() !== "NoError" || source.isEmpty())
+            throw new Error("The selected body must be a closed, watertight solid.");
+        for (const edge of creases) {
+            const { start,end:finish,normals:[a,b],cosine,convex,direction } = edge;
+            const sign = convex ? -1 : 1;
+            const tangent = unit(sub(b,scale(a,cosine)));
+            const center = scale(add(a,b),sign*amount/(1+cosine));
+            const angle = Math.acos(Math.max(-1,Math.min(1,cosine)));
+            const offsets = [[0,0,0]];
+            if (rounded) {
+                for (let step = 0; step <= 24; step++) {
+                    const turn = angle*step/24;
+                    const normal = add(scale(a,Math.cos(turn)),scale(tangent,Math.sin(turn)));
+                    offsets.push(sub(center,scale(normal,sign*amount)));
+                }
+            } else {
+                offsets.push(scale(tangent,sign*amount),scale(unit(sub(a,scale(b,cosine))),sign*amount));
+            }
+            if (!origin) {
+                origin = scale(add(start,finish),0.5);
+                end = add(origin,rounded ? offsets[13] : scale(add(offsets[1],offsets[2]),0.5));
+            }
+            const ring = (point,inward) => {
+                const adjacent = ends.get(pointKey(point));
+                const other = adjacent.length === 2 && adjacent.find(axis => dot(axis,inward) < -0.94);
+                const plane = other ? unit(sub(inward,other)) : inward;
+                return offsets.map(offset => add(point,sub(offset,scale(inward,dot(offset,plane)/dot(inward,plane)))));
+            };
+            const low = ring(start,direction), high = ring(finish,scale(direction,-1));
+            const wedge = [];
+            for (let i = 1; i+1 < low.length; i++) {
+                wedge.push([low[0],low[i+1],low[i]],[high[0],high[i],high[i+1]]);
+            }
+            for (let i = 0; i < low.length; i++) {
+                const next = (i+1)%low.length;
+                wedge.push([low[i],low[next],high[next]],[low[i],high[next],high[i]]);
+            }
+            const tool = toSolid(wedge);
+            tools.push(tool);
+            (convex ? removals : additions).push(tool);
+        }
+        if (removals.length) cut = Manifold.union(removals);
+        if (additions.length) fill = Manifold.union(additions);
+        trimmed = cut ? source.subtract(cut) : source;
+        result = fill ? trimmed.add(fill) : trimmed;
+        if (result.status() !== "NoError" || result.isEmpty())
+            throw new Error("This bevel would remove or invalidate the solid. Try a smaller size.");
+        if (cut) removed = source.subtract(result);
+        if (fill) added = result.subtract(source);
+        const region = [...(removed ? read(removed) : []),...(added ? read(added) : [])];
+        if (!region.length) throw new Error("The bevel does not change this edge. Try another size.");
+        return { triangles:read(result), region, origin, end };
+    } finally {
+        added?.delete();
+        removed?.delete();
+        for (const solid of new Set([result,trimmed,source,cut,fill,...tools])) solid?.delete();
+    }
+}
+
 export function split(stock, axis, offset) {
     let source, pieces;
     try {

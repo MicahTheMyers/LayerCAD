@@ -356,7 +356,7 @@ function startViewer() {
     const byId = id => document.getElementById(id);
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=6").then(module => {
+    import("./boolean.mjs?v=7").then(module => {
         booleanEngine = module;
         refreshParts();
     }).catch(() => {
@@ -488,7 +488,7 @@ function startViewer() {
         byId("pattern").disabled = !editor.hidden || !part || part.Kind === "Sketch";
         byId("hole").disabled = !editor.hidden || !geometryEngine ||
             !["Box", "Cylinder", "Tube", "Extrusion"].includes(part?.Kind);
-        byId("bevel").disabled = !editor.hidden || !geometryEngine || !["Box","Cylinder","Extrusion"].includes(part?.Kind);
+        byId("bevel").disabled = !editor.hidden || !geometryEngine || !part || part.Hidden || part.Kind === "Sketch";
         byId("thread").disabled = !editor.hidden || !geometryEngine ||
             !(part?.Kind === "Cylinder" || part?.Kind === "Tube" || part?.Holes?.length ||
                 part?.Kind === "Extrusion" && part.Profile?.length >= 96);
@@ -852,7 +852,7 @@ function startViewer() {
         const point = tool === "hole" ? detail.face.Center : detail?.point ??
             (detail?.kind === "Edge" ? detail.edges[0][0].map((value,i) => (value+detail.edges[0][1][i])/2) : null);
         const asPoint = ([X,Y,Z]) => ({ X,Y,Z });
-        activeFeature = { tool, part, index: selected, request: {
+        activeFeature = { tool, part, detail, index: selected, request: {
             Part: part, Kind: detail?.kind, Frame: detail?.face.Frame,
             Point: Array.isArray(point) ? asPoint(point) : point
         }};
@@ -886,6 +886,22 @@ function startViewer() {
             updateFeaturePreview();
         }
     }
+    function bevelPreview(feature, amount, rounded) {
+        const { request, detail, part } = feature;
+        try {
+            return JSON.parse(geometryEngine.bevelPreview(JSON.stringify(request),amount,rounded));
+        } catch (error) {
+            if (!detail) throw new Error("Select an edge, face, or corner to bevel.");
+            if (!booleanEngine) throw error;
+            feature.meshEdges ??= booleanEngine.bevelEdges(
+                meshVectors(JSON.parse(geometryEngine.buildPart(JSON.stringify(part)))),
+                detail.edges ?? [], detail.kind === "Corner" ? detail.point : null);
+            const data = booleanEngine.bevelMesh(feature.meshEdges,amount,rounded);
+            const xyz = ([X,Y,Z]) => ({ X,Y,Z });
+            feature.beveledMesh = data.triangles;
+            return { Region:data.region, Origin:xyz(data.origin), End:xyz(data.end) };
+        }
+    }
     function updateFeaturePreview() {
         if (!featureDialog.open || activeFeature?.tool === "thread") return true;
         const errorText = byId("feature-error");
@@ -893,12 +909,12 @@ function startViewer() {
         extrusionPreview = null;
         try {
             const { tool, request } = activeFeature;
+            activeFeature.beveledMesh = null;
             const amount = featureAmount.valueAsNumber;
             if (Number.isFinite(amount) && amount > 0) {
-                const json = JSON.stringify(request);
-                const data = JSON.parse(tool === "bevel" ?
-                    geometryEngine.bevelPreview(json, amount, byId("feature-bevel-style").value === "Rounded") :
-                    geometryEngine.holePreview(json, amount));
+                const data = tool === "bevel" ?
+                    bevelPreview(activeFeature, amount, byId("feature-bevel-style").value === "Rounded") :
+                    JSON.parse(geometryEngine.holePreview(JSON.stringify(request),amount));
                 setToolPreview(meshVectors(data.Region), worldPoint(data.Origin), worldPoint(data.End), true, tool === "bevel");
             }
         } catch (error) {
@@ -960,19 +976,20 @@ function startViewer() {
     byId("cancel-feature").onclick = () => featureDialog.close();
     byId("feature-form").onsubmit = event => {
         event.preventDefault();
+        if (byId("apply-feature").disabled) return;
         const { tool, part, index, request } = activeFeature;
         const amount = featureAmount.valueAsNumber;
         const errorText = byId("feature-error");
         try {
             if (project.Parts[index] !== part) throw new Error("The selected body changed. Reopen the tool.");
-            const output = tool === "thread"
+            const output = tool === "bevel" && activeFeature.beveledMesh ? null : tool === "thread"
                 ? geometryEngine.thread(JSON.stringify(part), Number(featureSurface.value),
                     customThread() ? "custom" : featureMetric.value, amount,
                     byId("feature-pitch").valueAsNumber, byId("feature-depth").valueAsNumber,
                     byId("feature-chamfer").valueAsNumber)
                 : tool === "bevel" ? geometryEngine.bevel(JSON.stringify(request), amount,
                     byId("feature-bevel-style").value === "Rounded") : geometryEngine.hole(JSON.stringify(request), amount);
-            const updated = JSON.parse(output);
+            const updated = output === null ? meshBody(part.Name,activeFeature.beveledMesh) : JSON.parse(output);
             const version = updated.Threads?.some(thread => thread.StartChamfer > 0) ? 23 :
                 updated.Holes?.some(hole => hole.Seat) ? 19 : tool === "thread" ? 13 : tool === "hole" ? 17 : 18;
             if (!changeParts(project.Parts.map((item,i) => i === index ? updated : item), index, version)) {
