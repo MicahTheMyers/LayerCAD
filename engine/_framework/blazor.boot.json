@@ -1,7 +1,7 @@
 {
   "mainAssemblyName": "LayerCAD.Browser.dll",
   "resources": {
-    "hash": "sha256-8+V7hnECBVm6nR11B2IMMIl9Ix71NlpELtXM2wEEtzQ=",
+    "hash": "sha256-uYmYRylUR5k5OZRl6nPmYLpoAHtJcd9Eod1JkzJs6+E=",
     "jsModuleNative": {
       "dotnet.native.js": "sha256-1DK+nm58uZjvv7U2c/UlUp1zFjeBZnqXHFHBX/W1igo="
     },
@@ -20,8 +20,8 @@
       "icudt_no_CJK.dat": "sha256-L7sV7NEYP37/Qr2FPCePo5cJqRgTXRwGHuwF5Q+0Nfs="
     },
     "assembly": {
-      "LayerCAD.Browser.wasm": "sha256-MeiLKXa4ZWc3wIicyzZGv2dVyEgLXxUQtXUdUr3MAV0=",
-      "LayerCAD.Portable.wasm": "sha256-TzEIKwehXILGyCeJgzHL5LcjkjN1YG8P6X0SbcI4Q/I=",
+      "LayerCAD.Browser.wasm": "sha256-tmKR1kjzy6oOd7YSN4ErzKzPose1IJUnWDUyEscbDwI=",
+      "LayerCAD.Portable.wasm": "sha256-8ad79s32QurK/SdkHkk+GUqWYxYF39hcSHJzdRcZZpQ=",
       "LibTessDotNet.Double.wasm": "sha256-K8nUXOjSvzxb50XG1DcoXv6JP22pP7NaYiUXxwtDohQ=",
       "System.Collections.Concurrent.wasm": "sha256-HcdYOX2HX8RggT6jxpSY2gN5A8uxZv7CaiRSY9/+v9U=",
       "System.Collections.wasm": "sha256-BpWhOe13cd5Yzz5hrFffp5gIFhDbE5vZ51vVI1iunWk=",
