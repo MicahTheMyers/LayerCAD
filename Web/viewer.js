@@ -283,6 +283,7 @@ function startViewer() {
         gl.uniform1f(opacity, 1);
         if (!editor.hidden) positionSketch(frame, canvas.clientWidth, canvas.clientHeight);
         drawDetails(frame, canvas.clientWidth, canvas.clientHeight);
+        drawMeasurement(frame,canvas.clientWidth,canvas.clientHeight);
         bindGeometry(plateBuffer);
         gl.uniform3f(tint, 0.16, 0.24, 0.34);
         gl.enable(gl.POLYGON_OFFSET_FILL);
@@ -362,6 +363,7 @@ function startViewer() {
     let project = emptyProject(), selected = -1, editing = -1;
     const selectedParts = new Set();
     let measurement = null, areaSelection = null, selectionMode = "window", partBounds = [];
+    let measurementGeometry;
     let copiedParts = [];
     const undo = [], redo = [];
     const collapsedGroups = new Set();
@@ -437,6 +439,8 @@ function startViewer() {
     if (gl.getError() !== gl.NO_ERROR) throw new Error("The model exceeds available graphics memory.");
     vertexCount = data.length / 6;
         sceneTriangles = triangles;
+        measurementGeometry = null;
+        if (measurement) measurement = {};
         partRanges = ranges;
         drawingRanges = drawings;
         selectedDrawing = -1;
@@ -2966,6 +2970,125 @@ function startViewer() {
         }
         return hit;
     }
+    function buildMeasurementGeometry() {
+        const vertices = new Map(), edges = new Map();
+        function vertex(point) {
+            const key = point.map(value => Math.round(value*1e7)).join(",");
+            if (!vertices.has(key)) vertices.set(key,{ id:vertices.size, point, neighbors:[] });
+            return vertices.get(key);
+        }
+        function addEdge(a,b,normal = null) {
+            if (a === b) return;
+            const key = a.id < b.id ? a.id + ":" + b.id : b.id + ":" + a.id;
+            if (!edges.has(key)) edges.set(key,{ a,b,normals:[] });
+            edges.get(key).normals.push(normal);
+        }
+        for (let i = 0; i < solidVertexCount/3; i++) {
+            const [a,b,c] = sceneTriangles[i].map(vertex);
+            const [x,y,z] = subtract(b.point,a.point), [u,v,w] = subtract(c.point,a.point);
+            const normal = [y*w-z*v,z*u-x*w,x*v-y*u];
+            const length = Math.hypot(...normal);
+            if (!length) continue;
+            const unit = normal.map(value => value/length);
+            addEdge(a,b,unit); addEdge(b,c,unit); addEdge(c,a,unit);
+        }
+        for (const part of project.Parts) {
+            if (part.Hidden || part.Kind !== "Sketch") continue;
+            const closed = sketchProfiles(part);
+            for (const [index,path] of [...closed,...(part.OpenPaths ?? [])].entries()) {
+                const points = path.map(({X,Y}) => vertex(modelPoint(part,[X,Y,.008])));
+                const count = index < closed.length ? points.length : points.length-1;
+                for (let i = 0; i < count; i++) addEdge(points[i],points[(i+1)%points.length]);
+            }
+        }
+        const creases = [...edges.values()].filter(({ normals }) => normals.length === 1 ||
+            normals.some(normal => !normal || dot(normal,normals[0]) < .995));
+        for (const { a,b } of creases) {
+            a.neighbors.push(b); b.neighbors.push(a);
+        }
+        const corners = [...vertices.values()].filter(({ point,neighbors }) => {
+            if (!neighbors.length) return false;
+            if (neighbors.length !== 2) return true;
+            const a = subtract(neighbors[0].point,point), b = subtract(neighbors[1].point,point);
+            return dot(a,b) > -.94*Math.hypot(...a)*Math.hypot(...b);
+        });
+        return { creases,corners };
+    }
+    function pickMeasurementPoint(pointer,frame,width,height,touch) {
+        measurementGeometry ??= buildMeasurementGeometry();
+        const { creases,corners } = measurementGeometry;
+        const tolerance = touch ? 16 : 10;
+        const scale = viewportScale(width,height);
+        const projectPoint = screenProjector(frame,width,height);
+        const projected = new Map();
+        const projectVertex = vertex => {
+            if (!projected.has(vertex)) projected.set(vertex,projectPoint(vertex.point));
+            return projected.get(vertex);
+        };
+        const candidates = { corner:[], edge:[] };
+        function offer(kind,screen,point) {
+            const distance = Math.hypot(screen[0]-pointer[0],screen[1]-pointer[1]);
+            const nearest = candidates[kind];
+            if (distance > tolerance || nearest.length === 4 && distance > nearest[3].distance) return;
+            const depth = dot(frame.rows[2],subtract(point,frame.target))/modelRadius;
+            nearest.push({ kind,screen,point,distance,depth });
+            nearest.sort((a,b) => a.distance-b.distance || a.depth-b.depth);
+            if (nearest.length > 4) nearest.pop();
+        }
+        for (const corner of corners) offer("corner",projectVertex(corner),corner.point);
+        for (const { a,b } of creases) {
+            const [x,y] = projectVertex(a), [u,v] = projectVertex(b);
+            const dx = u-x, dy = v-y, length = dx*dx+dy*dy;
+            if (!length || pointer[0] < Math.min(x,u)-tolerance || pointer[0] > Math.max(x,u)+tolerance ||
+                pointer[1] < Math.min(y,v)-tolerance || pointer[1] > Math.max(y,v)+tolerance) continue;
+            const t = Math.max(0,Math.min(1,((pointer[0]-x)*dx+(pointer[1]-y)*dy)/length));
+            offer("edge",[x+t*dx,y+t*dy],a.point.map((value,i) => value+t*(b.point[i]-value)));
+        }
+        const at = ([x,y]) => pickScenePoint((2*x-width)/scale,(height-2*y)/scale,frame);
+        for (const candidate of [...candidates.corner,...candidates.edge]) {
+            const hit = at(candidate.screen);
+            if (!hit || candidate.depth <= hit.depth + 1e-6) return candidate;
+        }
+        const hit = at(pointer);
+        return hit ? { kind:"face",point:hit.point } : null;
+    }
+    const measurementResult = byId("measure-result"), measurementSnap = byId("measure-snap");
+    function drawMeasurement(frame,width,height) {
+        if (!measurement) {
+            measurementResult.setAttribute("hidden","");
+            measurementSnap.setAttribute("hidden","");
+            return;
+        }
+        const projectPoint = screenProjector(frame,width,height);
+        if (measurement?.pointer && !measurement.pointer.pick) {
+            const { position,touch } = measurement.pointer;
+            measurement.pointer.pick = pickMeasurementPoint(position,frame,width,height,touch) ?? { kind:"none" };
+        }
+        const hover = measurement?.pointer?.pick;
+        const from = measurement?.start;
+        const to = measurement?.end ?? hover?.point;
+        measurementResult.toggleAttribute("hidden",!from);
+        measurementSnap.toggleAttribute("hidden",!hover || !["corner","edge"].includes(hover.kind));
+        if (hover?.kind === "corner" || hover?.kind === "edge") {
+            const [x,y] = projectPoint(hover.point);
+            const d = hover.kind === "corner" ? `M${x-5} ${y-5}h10v10h-10Z` :
+                `M${x} ${y-5}l5 5 -5 5 -5 -5Z`;
+            measurementSnap.setAttribute("d",d);
+        }
+        if (!from) return;
+        const [line,start,end,label] = measurementResult.children;
+        const [x,y] = projectPoint(from);
+        start.setAttribute("cx",x); start.setAttribute("cy",y);
+        for (const item of [line,end,label]) item.toggleAttribute("hidden",!to);
+        if (!to) return;
+        const [u,v] = projectPoint(to);
+        line.setAttribute("x1",x); line.setAttribute("y1",y);
+        line.setAttribute("x2",u); line.setAttribute("y2",v);
+        end.setAttribute("cx",u); end.setAttribute("cy",v);
+        label.setAttribute("x",(x+u)/2); label.setAttribute("y",(y+v)/2-10);
+        label.textContent = (Math.hypot(...subtract(to,from))/unitScale()).toFixed(2) + " " + units;
+        measurementResult.classList.toggle("preview",!measurement.end);
+    }
     const partMenu = byId("part-menu");
     function openPartMenu(event) {
         event.preventDefault();
@@ -2992,9 +3115,10 @@ function startViewer() {
         openPartMenu(event);
     };
     byId("measure").onclick = event => {
-        measurement = measurement ? null : [];
+        measurement = measurement ? null : {};
         event.currentTarget.setAttribute("aria-pressed",!!measurement);
         status.textContent = measurement ? "Pick two points on the model." : "Measure closed.";
+        redraw();
     };
     for (const mode of ["window","lasso"]) byId(mode+"-select").onclick = () => {
         selectionMode = mode;
@@ -3052,15 +3176,19 @@ function startViewer() {
             const frame = cameraFrame();
             const [right,up,direction] = frame.rows;
             if (measurement) {
-                const hit = pickScenePoint(x,y,frame);
+                const pointer = [event.clientX-bounds.left,event.clientY-bounds.top];
+                const hit = pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,event.pointerType === "touch");
                 if (!hit) return;
-                measurement.push(hit.point);
-                if (measurement.length === 1) status.textContent = "Pick the second point.";
-                else {
-                    const offsets = subtract(measurement[1],measurement[0]);
-                    status.textContent = `${(Math.hypot(...offsets)/unitScale()).toFixed(2)} ${units} · ΔX ${shownLength(offsets[0],2)} · ΔY ${shownLength(offsets[1],2)} · ΔZ ${shownLength(offsets[2],2)}`;
-                    measurement.length = 0;
+                if (!measurement.start || measurement.end) {
+                    measurement = { start:hit.point };
+                    status.textContent = "Pick the second point.";
                 }
+                else {
+                    measurement.end = hit.point;
+                    const offsets = subtract(measurement.end,measurement.start);
+                    status.textContent = `${(Math.hypot(...offsets)/unitScale()).toFixed(2)} ${units} · ΔX ${shownLength(offsets[0],2)} · ΔY ${shownLength(offsets[1],2)} · ΔZ ${shownLength(offsets[2],2)}`;
+                }
+                redraw();
                 return;
             }
             if (!pickingFace) {
@@ -3119,6 +3247,22 @@ function startViewer() {
         } catch (error) {
             (extrudePanel.hidden ? status : byId("extrude-error")).textContent = error.message;
         }
+    });
+    canvas.addEventListener("pointermove",event => {
+        if (!measurement || !event.isPrimary || event.buttons) return;
+        const bounds = canvas.getBoundingClientRect();
+        measurement.pointer = { position:[event.clientX-bounds.left,event.clientY-bounds.top], touch:event.pointerType === "touch" };
+        redraw();
+    });
+    canvas.addEventListener("pointerleave",() => {
+        if (!measurement?.pointer) return;
+        measurement.pointer = null;
+        redraw();
+    });
+    canvas.addEventListener("pointerdown",() => {
+        if (!measurement?.pointer) return;
+        measurement.pointer = null;
+        redraw();
     });
     function orbit(dx, dy) {
         yaw += dx * 0.012;
