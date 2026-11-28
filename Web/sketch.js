@@ -220,7 +220,7 @@ function stitchSketchPath(points, drawings, start) {
             const end = prepend ? path[0] : path.at(-1);
             const candidates = [];
             drawings.forEach((drawing,index) => {
-                if (!drawing.open || used.has(index) || drawing.rules.length) return;
+                if (!drawing.open || used.has(index) || drawing.rules.length || drawing.locks) return;
                 const next = drawing.outline.map(({X,Y}) => [X,Y]);
                 if (match(end,next[0])) candidates.push({ index, points:next });
                 if (match(end,next.at(-1))) candidates.push({ index, points:next.slice().reverse() });
