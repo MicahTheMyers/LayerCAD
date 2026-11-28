@@ -387,7 +387,7 @@ function startViewer() {
     }
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=10").then(module => {
+    import("./boolean.mjs?v=11").then(module => {
         booleanEngine = module;
         if (selectionReadout?.objectIndex !== undefined) setSelectionReadout();
         refreshParts();
@@ -550,7 +550,7 @@ function startViewer() {
         byId("bevel").disabled = !editor.hidden || !geometryEngine || !part || part.Hidden || part.Kind === "Sketch";
         byId("thread").disabled = !editor.hidden || !geometryEngine ||
             !(part?.Kind === "Cylinder" || part?.Kind === "Tube" || part?.Holes?.length ||
-                part?.Kind === "Extrusion" && part.Profile?.length >= 96);
+                part?.Kind === "Extrusion" && part.Profile?.length >= 96 || part?.Kind === "Mesh" && booleanEngine);
         byId("combine").disabled = !editor.hidden || !booleanEngine || !part || part.Hidden ||
             part.Kind === "Sketch" || !project.Parts.some(item => item !== part && !item.Hidden && item.Kind !== "Sketch");
         byId("shell").disabled = !editor.hidden || !booleanEngine || !canShell(part);
@@ -753,6 +753,10 @@ function startViewer() {
                 vertex.map((value,i) => pivot[i]+(value-pivot[i])*factors[i])));
         } else if (type === "hole-pattern") {
             updated = patternHoles(part,args);
+        } else if (type === "shell" && part.Kind === "Mesh") {
+            if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
+            const face = args.Anchor ? replayPlanarFace(part,args.Anchor.Point,args.Anchor.Frame) : null;
+            updated = meshBody(part.Name,booleanEngine.shellMesh(solidMesh(part),args.Thickness,face ? shellFace(face) : null));
         } else if (type === "combine" || type === "shell") {
             if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
             let tool;
@@ -922,8 +926,8 @@ function startViewer() {
     byId("undo").onclick = () => stepHistory(undo, redo);
     byId("redo").onclick = () => stepHistory(redo, undo);
     function canShell(part) {
-        return part && !part.Hidden && ["Box","Cylinder"].includes(part.Kind) &&
-            !part.Bevel && !part.BevelCuts && !part.Holes && !part.Threads;
+        return part && !part.Hidden && (part.Kind === "Mesh" || ["Box","Cylinder"].includes(part.Kind) &&
+            !part.Bevel && !part.BevelCuts && !part.Holes && !part.Threads);
     }
     function solidMesh(part) {
         const mesh = parseProject({ Parts: [part] }).triangles;
@@ -1152,19 +1156,44 @@ function startViewer() {
     };
     byId("shell").onclick = () => {
         const stock = project.Parts[selected];
-        const answer = promptLengths("Wall thickness (mm)", "2");
+        const face = stock.Kind === "Mesh" && selectedDetail?.kind === "Face" ? selectedDetail.face : null;
+        const answer = promptLengths(stock.Kind !== "Mesh" ? "Wall thickness (mm)" :
+            face ? "Wall thickness (mm) for a shell with the selected face open" :
+                "Wall thickness (mm) for a closed shell. Select a flat face first to leave it open.", "2");
         if (answer === null) return;
         const thickness = Number(answer);
-        if (!(thickness >= 0.01 && thickness < stock.Height && 2*thickness < stock.Width &&
-            (stock.Kind !== "Box" || 2*thickness < stock.Depth))) {
+        if (!(thickness >= .01 && thickness <= 10000) || stock.Kind !== "Mesh" &&
+            !(thickness < stock.Height && 2*thickness < stock.Width && (stock.Kind !== "Box" || 2*thickness < stock.Depth))) {
             status.textContent = "Reduce the wall thickness so the cavity fits.";
             return;
         }
         try {
-            if (commitFeature("shell","Shell · " + stock.Name,{ Target:stock.WebFeatureId,Thickness:thickness },selected))
+            const anchor = face ? { Point:face.Point,Frame:face.Frame } : null;
+            if (commitFeature("shell","Shell · " + stock.Name,{ Target:stock.WebFeatureId,Thickness:thickness,Anchor:anchor },selected))
                 status.textContent = "Shell applied.";
         } catch (error) { status.textContent = error.message; }
     };
+    function shellFace(face) {
+        const key = ({ X,Y }) => X + "," + Y;
+        const edges = new Map(face.Guide.map(([a,b]) => [key(a),[a,b]]));
+        if (!edges.size || edges.size !== face.Guide.length) throw new Error("Choose a face with closed boundaries.");
+        const loops = [];
+        while (edges.size) {
+            const first = edges.keys().next().value, loop = [];
+            let next = first;
+            while (edges.has(next)) {
+                const [a,b] = edges.get(next);
+                loop.push([a.X,a.Y]);
+                edges.delete(next);
+                next = key(b);
+            }
+            if (next !== first || loop.length < 3) throw new Error("Choose a face with closed boundaries.");
+            loops.push(loop);
+        }
+        const u = worldPoint(face.Frame.Horizontal), v = worldPoint(face.Frame.Vertical);
+        return { loops,u,v,origin:worldPoint(face.Center),
+            normal:[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]] };
+    }
     const featureDialog = byId("feature-dialog");
     function makePopupDraggable(panel, container = null) {
         const title = panel.querySelector(".popup-title");
@@ -1228,6 +1257,15 @@ function startViewer() {
         const part = project.Parts[selected];
         if (!part) return;
         const detail = selectedDetail;
+        let cylinders;
+        if (tool === "thread" && part.Kind === "Mesh") {
+            try { cylinders = meshThreadSurfaces(solidMesh(part)); }
+            catch (error) { status.textContent = error.message; return; }
+            if (!cylinders.length) {
+                status.textContent = "Thread needs a circular rim with a cylindrical wall on this mesh.";
+                return;
+            }
+        }
         if (tool === "hole" && !detail?.face) {
             status.textContent = "Select a flat face, then choose Hole.";
             return;
@@ -1263,7 +1301,10 @@ function startViewer() {
         featureMetric.value = "";
         customThread();
         if (thread) {
-            const surfaces = (part.Holes ?? []).map((_, i) => new Option("Hole " + (i+1), i));
+            const surfaces = cylinders ? cylinders.map((surface,i) => {
+                const location = surface.center.map(value => shownLength(value,2)).join(", ");
+                return new Option(`${surface.external ? "Outer wall" : "Bore"} · Ø ${shownLength(2*surface.radius,2)} ${units} · (${location})`,i);
+            }) : (part.Holes ?? []).map((_, i) => new Option("Hole " + (i+1), i));
             if (part.Kind === "Cylinder" || part.Kind === "Tube" || part.Kind === "Extrusion" && part.Profile?.length >= 96)
                 surfaces.push(new Option("Outer cylindrical surface", -1));
             if (part.Kind === "Tube") surfaces.push(new Option("Tube bore", -2));
@@ -1271,8 +1312,16 @@ function startViewer() {
         }
         const point = tool === "hole" ? detail.face.Center : detail?.point ??
             (detail?.kind === "Edge" ? detail.edges[0][0].map((value,i) => (value+detail.edges[0][1][i])/2) : null);
+        if (cylinders && detail?.face) {
+            const anchor = Array.isArray(point) ? point : worldPoint(point ?? detail.face.Point);
+            const score = surface => {
+                const delta = subtract(anchor,surface.center), along = dot(delta,surface.axis);
+                return Math.hypot(along,Math.hypot(...delta.map((value,i) => value-along*surface.axis[i]))-surface.radius);
+            };
+            featureSurface.selectedIndex = cylinders.reduce((best,surface,i) => score(surface) < score(cylinders[best]) ? i : best,0);
+        }
         const asPoint = ([X,Y,Z]) => ({ X,Y,Z });
-        activeFeature = { tool, part, detail, index: selected, request: {
+        activeFeature = { tool, part, detail, cylinders, index: selected, request: {
             Part: part, Kind: detail?.kind, Frame: detail?.face.Frame,
             Point: Array.isArray(point) ? asPoint(point) : point
         }};
@@ -1407,8 +1456,28 @@ function startViewer() {
     }
     function applyRecordedTool(type,part,args) {
         if (!geometryEngine) throw new Error("The geometry engine is still loading.");
-        if (type === "thread") return JSON.parse(geometryEngine.thread(JSON.stringify(part),args.Surface,args.Metric,
-            args.Amount,args.Pitch,args.Depth,args.Chamfer,args.Left,args.Reverse));
+        if (type === "thread") {
+            const thread = (target,surface,reverse) => JSON.parse(geometryEngine.thread(JSON.stringify(target),surface,args.Metric,
+                args.Amount,args.Pitch,args.Depth,args.Chamfer,args.Left,reverse));
+            if (!args.MeshSurface) return thread(part,args.Surface,args.Reverse);
+            if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
+            const mesh = solidMesh(part), anchor = args.MeshSurface;
+            const position = anchor.center.map((value,i) => value+[part.X,part.Y,part.Z][i]);
+            const candidates = meshThreadSurfaces(mesh).filter(surface => {
+                const d = subtract(surface.center,position), axial = dot(d,anchor.axis);
+                return surface.external === anchor.external && dot(surface.axis,anchor.axis) > .9999 &&
+                    Math.hypot(...d.map((value,i) => value-axial*anchor.axis[i])) < Math.max(.01,surface.radius*.005);
+            });
+            const score = surface => Math.hypot(...subtract(surface.center,position))+Math.abs(surface.radius-anchor.radius);
+            const surface = candidates.sort((a,b) => score(a)-score(b))[0];
+            if (!surface) throw new Error("The recorded cylindrical wall could not be found.");
+            const diameter = 2*surface.radius;
+            const stock = { Kind:surface.external ? "Cylinder" : "Tube",Name:"Thread dimensions",X:0,Y:0,Z:0,
+                Width:surface.external ? diameter : Math.min(10000,diameter+Math.max(10,2*args.Chamfer+2*args.Depth)),
+                Depth:diameter,Height:surface.length };
+            const spec = thread(stock,surface.external ? -1 : -2,false).Threads[0];
+            return meshBody(part.Name,booleanEngine.threadMesh(mesh,surface,{ ...spec,Reverse:args.Reverse }));
+        }
         const request = { ...args.Request,Part:part };
         if (type === "hole") {
             const face = replayPlanarFace(part,request.Point,request.Frame);
@@ -1550,6 +1619,11 @@ function startViewer() {
                     if (detail) args.Detail = { Edges:perimeter ? worldFaceEdges(detail.face) : detail.edges ?? [],
                         Corner:!perimeter && detail.kind === "Corner" ? detail.point : null };
                 }
+            }
+            if (tool === "thread" && activeFeature.cylinders) {
+                const surface = activeFeature.cylinders[args.Surface];
+                if (!surface) throw new Error("Select a cylindrical surface.");
+                args.MeshSurface = { ...surface,center:subtract(surface.center,[part.X,part.Y,part.Z]) };
             }
             const version = tool === "thread" ? args.Chamfer > 0 ? 23 : 13 :
                 tool === "hole" ? args.Request.HoleType === "Straight" ? 17 : 19 : 18;
@@ -3388,7 +3462,7 @@ function startViewer() {
         }
         return hit;
     }
-    function buildMeasurementGeometry() {
+    function buildMeasurementGeometry(mesh = null) {
         const vertices = new Map(), edges = new Map();
         function vertex(point) {
             const key = point.map(value => Math.round(value*1e7)).join(",");
@@ -3401,8 +3475,10 @@ function startViewer() {
             if (!edges.has(key)) edges.set(key,{ a,b,normals:[] });
             edges.get(key).normals.push(normal);
         }
-        for (let i = 0; i < solidVertexCount/3; i++) {
-            const [a,b,c] = sceneTriangles[i].map(vertex);
+        const source = mesh ?? sceneTriangles;
+        const count = mesh ? mesh.length : solidVertexCount/3;
+        for (let i = 0; i < count; i++) {
+            const [a,b,c] = source[i].map(vertex);
             const [x,y,z] = subtract(b.point,a.point), [u,v,w] = subtract(c.point,a.point);
             const normal = [y*w-z*v,z*u-x*w,x*v-y*u];
             const length = Math.hypot(...normal);
@@ -3410,7 +3486,7 @@ function startViewer() {
             const unit = normal.map(value => value/length);
             addEdge(a,b,unit); addEdge(b,c,unit); addEdge(c,a,unit);
         }
-        for (const part of project.Parts) {
+        for (const part of mesh ? [] : project.Parts) {
             if (part.Hidden || part.Kind !== "Sketch") continue;
             const closed = sketchProfiles(part);
             for (const [index,path] of [...closed,...(part.OpenPaths ?? [])].entries()) {
@@ -3419,8 +3495,9 @@ function startViewer() {
                 for (let i = 0; i < count; i++) addEdge(points[i],points[(i+1)%points.length]);
             }
         }
+        const cosine = mesh ? .85 : .995;
         const creases = [...edges.values()].filter(({ normals }) => normals.length === 1 ||
-            normals.some(normal => !normal || dot(normal,normals[0]) < .995));
+            normals.some(normal => !normal || dot(normal,normals[0]) < cosine));
         for (const { a,b } of creases) {
             a.neighbors.push(b); b.neighbors.push(a);
         }
@@ -3433,13 +3510,58 @@ function startViewer() {
         const centers = [], visited = new Set();
         for (const { a,b } of creases) {
             if (a.neighbors.length !== 2 || b.neighbors.length !== 2 || visited.has(a) || visited.has(b)) continue;
-            const { vertices,closed } = traceMeasurementEdge(a,b);
+            const { vertices,closed } = traceMeasurementEdge(a,b,mesh ? .85 : .94);
             for (const vertex of vertices) visited.add(vertex);
             if (!closed) continue;
             const circle = fitMeasurementCircle(vertices.map(vertex => vertex.point));
-            if (circle) centers.push(circle);
+            if (circle) centers.push(mesh ? { ...circle,vertices:vertices.map(vertex => vertex.point) } : circle);
         }
         return { creases,corners,centers };
+    }
+    function meshThreadSurfaces(mesh) {
+        const { centers } = buildMeasurementGeometry(mesh);
+        const cross = ([x,y,z],[a,b,c]) => [y*c-z*b,z*a-x*c,x*b-y*a];
+        const reference = mesh[0][0];
+        let volume = 0;
+        const faces = mesh.map(points => {
+            const [a,b,c] = points;
+            volume += dot(subtract(a,reference),cross(subtract(b,reference),subtract(c,reference)));
+            const normal = cross(subtract(b,a),subtract(c,a)), length = Math.hypot(...normal);
+            return { points,normal:normal.map(value => value/length) };
+        });
+        const surfaces = [];
+        for (const { center,radius,normal:axis,vertices } of centers) {
+            const tolerance = Math.max(.00001,radius*.002), intervals = [];
+            for (const {points,normal} of faces) {
+                if (Math.abs(dot(normal,axis)) > .08) continue;
+                const offsets = points.map(point => subtract(point,center));
+                const levels = offsets.map(offset => dot(offset,axis));
+                const radial = offsets.map((offset,i) => offset.map((value,j) => value-levels[i]*axis[j]));
+                if (radial.some(point => Math.abs(Math.hypot(...point)-radius) > tolerance)) continue;
+                const facing = dot(normal,radial[0])*Math.sign(volume);
+                if (!(Math.abs(facing) > radius*.8)) continue;
+                intervals.push({ low:Math.min(...levels),high:Math.max(...levels),external:facing>0 });
+            }
+            const chord = Math.max(...vertices.map((point,i) =>
+                Math.hypot(...subtract(point,vertices[(i+1)%vertices.length]))));
+            const sagitta = radius-Math.sqrt(Math.max(0,radius*radius-chord*chord/4));
+            for (const external of [true,false]) {
+                const ranges = intervals.filter(interval => interval.external === external).sort((a,b) => a.low-b.low);
+                const merged = [];
+                for (const interval of ranges) {
+                    const tail = merged.at(-1);
+                    if (tail && interval.low <= tail.high+tolerance) tail.high = Math.max(tail.high,interval.high);
+                    else merged.push({ ...interval });
+                }
+                for (const { low,high } of merged) {
+                    const fromLow = Math.abs(low) <= tolerance, fromHigh = Math.abs(high) <= tolerance;
+                    if (!(high-low >= .01) || fromLow === fromHigh) continue;
+                    surfaces.push({ center,radius,length:high-low,external,sagitta,
+                        axis:fromLow ? axis : axis.map(value => -value) });
+                }
+            }
+        }
+        return booleanEngine.meshThreadOpenings(mesh,surfaces);
     }
     function pickMeasurementPoint(pointer,frame,width,height,touch,edgeOnly = false) {
         measurementGeometry ??= buildMeasurementGeometry();
@@ -3510,14 +3632,14 @@ function startViewer() {
         })) return null;
         return { center,radius,normal:normal.map(value => value/n) };
     }
-    function traceMeasurementEdge(a,b) {
+    function traceMeasurementEdge(a,b,cosine = .94) {
         const seen = new Set([a,b]);
         function follow(previous,current) {
             const trail = [];
             while (current.neighbors.length === 2) {
                 const next = current.neighbors.find(vertex => vertex !== previous);
                 const incoming = subtract(current.point,previous.point), outgoing = subtract(next.point,current.point);
-                if (dot(incoming,outgoing) < .94*Math.hypot(...incoming)*Math.hypot(...outgoing)) break;
+                if (dot(incoming,outgoing) < cosine*Math.hypot(...incoming)*Math.hypot(...outgoing)) break;
                 if (seen.has(next)) return { trail,closed:true };
                 trail.push(next);
                 seen.add(next);

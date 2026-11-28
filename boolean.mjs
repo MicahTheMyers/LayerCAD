@@ -114,6 +114,235 @@ const unit = a => scale(a,1/Math.hypot(...a));
 const pointKey = p => p.map(value => Math.round(value*1e6)).join(",");
 const edgeKey = (a,b) => [pointKey(a),pointKey(b)].sort().join("|");
 
+function meshBounds(points) {
+    const min = [Infinity,Infinity,Infinity], max = [-Infinity,-Infinity,-Infinity];
+    for (const point of points) for (let axis = 0; axis < 3; axis++) {
+        min[axis] = Math.min(min[axis],point[axis]);
+        max[axis] = Math.max(max[axis],point[axis]);
+    }
+    return { min,max };
+}
+
+function requireSolid(solid) {
+    if (solid.status() !== "NoError" || solid.isEmpty())
+        throw new Error("Select a closed, watertight mesh.");
+}
+
+function insideSolid(solid,point,length) {
+    const ray = [1,.37139,.82471];
+    const hit = solid.rayCast(point,add(point,scale(ray,length))).find(item => item.distance > 1e-9);
+    return !!hit && dot(hit.normal,ray) > 0;
+}
+
+function triangleDistanceSquared(point,{ a,b,c,ab,ac,normal }) {
+    const pointOffset = sub(point,a);
+    const height = dot(pointOffset,normal);
+    const projection = sub(point,scale(normal,height));
+    const sides = [[a,b,ab],[b,c,sub(c,b)],[c,a,scale(ac,-1)]];
+    if (sides.every(([start,,edge]) => dot(cross(edge,sub(projection,start)),normal) >= 0)) return height*height;
+    let nearest = Infinity;
+    for (const [start,,edge] of sides) {
+        const offset = sub(point,start);
+        const t = Math.max(0,Math.min(1,dot(offset,edge)/dot(edge,edge)));
+        const delta = sub(offset,scale(edge,t));
+        nearest = Math.min(nearest,dot(delta,delta));
+    }
+    return nearest;
+}
+
+function triangleTree(faces) {
+    const min = [Infinity,Infinity,Infinity], max = [-Infinity,-Infinity,-Infinity];
+    for (const face of faces) for (let axis = 0; axis < 3; axis++) {
+        min[axis] = Math.min(min[axis],face.bounds.min[axis]);
+        max[axis] = Math.max(max[axis],face.bounds.max[axis]);
+    }
+    if (faces.length <= 8) return { min,max,faces };
+    const extent = sub(max,min), axis = extent.indexOf(Math.max(...extent));
+    faces.sort((a,b) => a.bounds.min[axis]+a.bounds.max[axis]-b.bounds.min[axis]-b.bounds.max[axis]);
+    const split = Math.floor(faces.length/2);
+    return { min,max,children:[triangleTree(faces.slice(0,split)),triangleTree(faces.slice(split))] };
+}
+
+function nearestTriangleSquared(point,node,best) {
+    const boxDistance = box => point.reduce((sum,value,i) =>
+        sum+Math.max(0,box.min[i]-value,value-box.max[i])**2,0);
+    if (boxDistance(node) >= best) return best;
+    if (node.faces) {
+        for (const face of node.faces) best = Math.min(best,triangleDistanceSquared(point,face));
+        return best;
+    }
+    const [a,b] = node.children;
+    const [first,second] = boxDistance(a) <= boxDistance(b) ? [a,b] : [b,a];
+    return nearestTriangleSquared(point,second,nearestTriangleSquared(point,first,best));
+}
+
+function shellOpening(opening,thickness,depth) {
+    const section = new CrossSection(opening.loops,"NonZero");
+    let inset, cutter;
+    try {
+        inset = section.offset(-thickness,"Round");
+        if (inset.area() <= 0) throw new Error("The opening is too small for this wall thickness.");
+        cutter = inset.extrude(depth+.02);
+        return toSolid(read(cutter).map(({ A,B,C }) => [A,B,C].map(({ X,Y,Z }) =>
+            add(opening.origin,add(add(scale(opening.u,X),scale(opening.v,Y)),scale(opening.normal,Z-depth))))));
+    } finally {
+        cutter?.delete();
+        inset?.delete();
+        section.delete();
+    }
+}
+
+export function shellMesh(triangles,thickness,opening = null) {
+    if (!(thickness >= .01 && thickness <= 10000)) throw new Error("Enter a positive wall thickness.");
+    let stock, cavity, cut, aperture, overlap, result;
+    try {
+        stock = toSolid(triangles);
+        requireSolid(stock);
+        const bounds = stock.boundingBox(), span = sub(bounds.max,bounds.min);
+        if (span.some(value => value <= thickness)) throw new Error("The mesh is too thin for this wall thickness.");
+        const faces = read(stock).map(({ A,B,C }) => {
+            const [a,b,c] = [A,B,C].map(({ X,Y,Z }) => [X,Y,Z]);
+            const ab = sub(b,a), ac = sub(c,a);
+            return { a,b,c,ab,ac,normal:unit(cross(ab,ac)),bounds:meshBounds([a,b,c]) };
+        });
+        const diagonal = Math.hypot(...span);
+        const planes = new Map(), epsilon = Math.max(1e-6,diagonal*1e-7);
+        for (const { a,normal } of faces) {
+            const distance = dot(normal,a);
+            const key = [...normal,distance].map(value => Math.round(value/epsilon)).join(",");
+            if (!planes.has(key)) planes.set(key,{ normal,distance });
+        }
+        const convex = planes.size <= 256 && [...planes.values()].every(({ normal,distance }) =>
+            faces.every(face => [face.a,face.b,face.c].every(point => dot(normal,point) <= distance+epsilon)));
+        if (convex) {
+            const box = Manifold.cube(span.map(value => value+2));
+            try { cavity = box.translate(bounds.min.map(value => value-1)); }
+            finally { box.delete(); }
+            for (const { normal,distance } of planes.values()) {
+                const openPlane = opening && dot(normal,opening.normal) > .999999 &&
+                    Math.abs(dot(normal,opening.origin)-distance) < epsilon*4;
+                const next = cavity.trimByPlane(scale(normal,-1),-distance+(openPlane ? -.02 : thickness));
+                cavity.delete();
+                cavity = next;
+            }
+            cut = cavity;
+        } else {
+            const resolution = Math.max(thickness/2,Math.cbrt(span.reduce((volume,value) => volume*value,1)/250000));
+            const fieldBounds = { min:bounds.min.map(value => value-resolution), max:bounds.max.map(value => value+resolution) };
+            const tree = triangleTree(faces);
+            cavity = Manifold.levelSet(point => {
+                const distance = Math.sqrt(nearestTriangleSquared(point,tree,Infinity));
+                if (distance <= thickness) return distance-thickness;
+                return insideSolid(stock,point,diagonal*3) ? distance-thickness : -distance-thickness;
+            },fieldBounds,resolution);
+            cut = cavity;
+            if (opening && !cavity.isEmpty()) {
+                aperture = shellOpening(opening,thickness,thickness+resolution*2);
+                overlap = cavity.intersect(aperture);
+                if (overlap.isEmpty()) throw new Error("The selected opening does not meet the cavity.");
+                cut = cavity.add(aperture);
+            }
+        }
+        if (cut.isEmpty() || cut.status() !== "NoError")
+            throw new Error("The wall thickness leaves no usable cavity.");
+        result = stock.subtract(cut);
+        if (result.status() !== "NoError" || result.isEmpty() || result.volume() >= stock.volume()-1e-8)
+            throw new Error("This mesh could not be shelled at the requested thickness.");
+        return read(result);
+    } finally {
+        for (const solid of new Set([result,cut,overlap,aperture,cavity,stock])) solid?.delete();
+    }
+}
+
+export function threadMesh(triangles,surface,spec) {
+    let stock, cutter, result;
+    try {
+        stock = toSolid(triangles);
+        requireSolid(stock);
+        const { radius,length,external } = surface;
+        const bounds = stock.boundingBox();
+        const diagonal = Math.hypot(...sub(bounds.max,bounds.min));
+        const axis = spec.Reverse ? scale(surface.axis,-1) : surface.axis;
+        const center = spec.Reverse ? add(surface.center,scale(surface.axis,length)) : surface.center;
+        if (!external && insideSolid(stock,sub(center,scale(axis,.01)),diagonal*3))
+            throw new Error("Select the opening to thread a blind hole.");
+        const seed = Math.abs(axis[2]) < .8 ? [0,0,1] : [1,0,0];
+        const u = unit(cross(seed,axis)), v = cross(axis,u);
+        const { Pitch:pitch,Depth:depth,Length:travel,StartChamfer:chamfer = 0 } = spec;
+        const directions = Array.from({ length:96 },(_,i) => {
+            const angle = i*Math.PI/48;
+            return add(scale(u,Math.cos(angle)),scale(v,Math.sin(angle)));
+        });
+        const lead = Math.min(pitch*.55,travel*.24);
+        const clearance = radius*(1/Math.cos(Math.PI/96)-1)+.0001;
+        const boreLimit = radius-(surface.sagitta ?? 0)-clearance;
+        if (!external && boreLimit <= 0) throw new Error("The bore is too small to thread.");
+        const segments = Math.max(4,Math.ceil(travel/pitch*14));
+        const levels = Array.from({ length:segments+1 },(_,i) => travel*i/segments);
+        if (chamfer > 0 && !levels.some(value => Math.abs(value-chamfer)<1e-9)) levels.push(chamfer);
+        if (chamfer > 0) levels.push(-.01);
+        levels.sort((a,b) => a-b);
+        function groove(fraction) {
+            if (!spec.MetricSize) return depth*Math.max(0,Math.min(1,(.43-Math.abs(fraction-.5))/.31));
+            const axial = Math.min(fraction,1-fraction);
+            if (!external) return Math.max(0,Math.min(depth,(axial-.125)*pitch*Math.sqrt(3)));
+            if (axial <= .375) return Math.max(0,(axial-.0625)*pitch*Math.sqrt(3));
+            const fundamental = Math.sqrt(3)*pitch/2, root = fundamental/6, offset = (.5-axial)*pitch;
+            return 7*fundamental/8-2*root+Math.sqrt(Math.max(0,root*root-offset*offset));
+        }
+        const rings = levels.map(z => {
+            const taper = Math.max(0,Math.min(1,Math.min(z,travel-z)/lead));
+            const shoulder = Math.max(0,chamfer-Math.max(0,z));
+            const origin = add(center,scale(axis,z));
+            const wall = directions.map((direction,i) => {
+                const phase = z/pitch+(spec.LeftHanded ? i : -i)/directions.length;
+                const reduction = Math.max(shoulder,taper*groove(phase-Math.floor(phase)));
+                const crest = external ? radius+clearance : boreLimit;
+                const r = external ? crest-reduction : crest+reduction;
+                return add(origin,scale(direction,r));
+            });
+            const envelopeRadius = external ? radius+clearance*4 : boreLimit-Math.max(clearance*4,radius*.015);
+            const envelope = directions.map(direction => add(origin,scale(direction,envelopeRadius)));
+            return external ? [wall,envelope] : [envelope,wall];
+        });
+        const tool = [];
+        const quad = (a,b,c,d) => tool.push([a,b,c],[a,c,d]);
+        for (let j = 0; j < directions.length; j++) {
+            const k = (j+1)%directions.length;
+            const [lo,hi] = rings[0], [endLo,endHi] = rings.at(-1);
+            quad(lo[j],lo[k],hi[k],hi[j]);
+            quad(endLo[k],endLo[j],endHi[j],endHi[k]);
+            for (let i = 1; i < rings.length; i++) {
+                const [a,b] = rings[i-1], [c,d] = rings[i];
+                quad(a[k],a[j],c[j],c[k]);
+                quad(b[j],b[k],d[k],d[j]);
+            }
+        }
+        cutter = toSolid(tool);
+        requireSolid(cutter);
+        result = stock.subtract(cutter);
+        if (result.status() !== "NoError" || result.isEmpty() || result.volume() >= stock.volume()-1e-8)
+            throw new Error("The thread did not cut a usable groove. Check the rim or thread dimensions.");
+        return read(result);
+    } finally {
+        result?.delete();
+        cutter?.delete();
+        stock?.delete();
+    }
+}
+
+export function meshThreadOpenings(triangles,surfaces) {
+    const stock = toSolid(triangles);
+    try {
+        requireSolid(stock);
+        const bounds = stock.boundingBox(), length = Math.hypot(...sub(bounds.max,bounds.min))*3;
+        return surfaces.filter(surface => surface.external ||
+            !insideSolid(stock,sub(surface.center,scale(surface.axis,.01)),length));
+    } finally {
+        stock.delete();
+    }
+}
+
 export function bevelEdges(triangles, selection, corner) {
     const edges = new Map();
     const reference = triangles[0][0];
