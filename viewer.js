@@ -363,7 +363,7 @@ function startViewer() {
     let project = emptyProject(), selected = -1, editing = -1;
     const selectedParts = new Set();
     let measurement = null, areaSelection = null, selectionMode = "window", partBounds = [];
-    let clickedEdge = null;
+    let selectionReadout = null;
     let measurementGeometry;
     let copiedParts = [];
     const undo = [], redo = [];
@@ -442,7 +442,7 @@ function startViewer() {
         sceneTriangles = triangles;
         measurementGeometry = null;
         if (measurement) measurement = {};
-        setEdgeReadout(null);
+        setSelectionReadout(null);
         partRanges = ranges;
         drawingRanges = drawings;
         selectedDrawing = -1;
@@ -622,7 +622,7 @@ function startViewer() {
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
     const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
     function selectPart(index,drawing = -1, toggle = false) {
-        setEdgeReadout(null);
+        setSelectionReadout(null);
         extrudeFace = selectedDetail = null;
         if (toggle) {
             if (!selectedParts.size && selected >= 0) selectedParts.add(selected);
@@ -2340,7 +2340,7 @@ function startViewer() {
         editor.hidden = !active;
         inlineDimension.hidden = true;
         byId("selection-tools").hidden = active;
-        setEdgeReadout(null);
+        setSelectionReadout(null);
         measurement = null;
         byId("measure").setAttribute("aria-pressed",false);
         byId("measure-points").hidden = true;
@@ -2679,7 +2679,7 @@ function startViewer() {
                 (forward ? "redo-point" : "undo-point")).click();
         } else if (editor.hidden) {
             if (command && key === "a") action = () => {
-                setEdgeReadout(null);
+                setSelectionReadout(null);
                 selectedParts.clear();
                 project.Parts.forEach((part,index) => { if (!part.Hidden) selectedParts.add(index); });
                 selected = [...selectedParts].at(-1) ?? -1;
@@ -2709,7 +2709,7 @@ function startViewer() {
             if (command && key === "b") action = () => byId("bevel").click();
             if (!command && key === "i") action = () => byId("measure").click();
             if (key === "escape" && measurement) action = () => byId("measure").click();
-            if (key === "escape" && !action && clickedEdge) action = () => setEdgeReadout(null);
+            if (key === "escape" && !action && selectionReadout) action = () => setSelectionReadout(null);
             if (key === "backspace" || key === "delete") action = () => byId("remove-part").click();
         } else if (key === "t" && !command) {
             action = () => byId("sketch-trim").click();
@@ -3080,7 +3080,7 @@ function startViewer() {
         const snap = visibleCandidate([...candidates.corner,...candidates.edge]);
         if (snap || edgeOnly) return snap;
         const hit = at(pointer);
-        return hit ? { kind:"face",point:hit.point } : null;
+        return hit ? { kind:"face",point:hit.point,index:hit.index } : null;
     }
     function fitMeasurementCircle(points) {
         if (points.length < 8) return null;
@@ -3137,14 +3137,22 @@ function startViewer() {
         const straight = !closed && Math.abs(distance-Math.hypot(...subtract(end,start))) <= 1e-8*Math.max(1,distance);
         return { start,end,distance,path:straight ? null : points,labelPoint:closed ? point : null };
     }
-    function setEdgeReadout(edge = clickedEdge) {
-        clickedEdge = edge;
-        const output = byId("edge-length");
-        output.hidden = !edge;
-        if (!edge) return;
+    function planarFaceArea(face) {
+        // The face boundary is oriented: inner rims subtract from the outer loop.
+        return Math.abs(face.Guide.reduce((sum,[a,b]) => sum+a.X*b.Y-a.Y*b.X,0))/2;
+    }
+    function setSelectionReadout(value = selectionReadout) {
+        selectionReadout = value;
+        const output = byId("selection-readout");
+        output.hidden = !value;
+        if (!value) return;
+        if (value.area !== undefined) {
+            output.textContent = `Face area ${(value.area/unitScale()**2).toFixed(2)} ${units}²`;
+            return;
+        }
         const length = distance => (distance/unitScale()).toFixed(2) + " " + units;
-        output.textContent = edge.diameter ? `Circumference ${length(Math.PI*edge.distance)} · Ø ${length(edge.distance)}` :
-            "Edge length " + length(edge.distance);
+        output.textContent = value.diameter ? `Circumference ${length(Math.PI*value.distance)} · Ø ${length(value.distance)}` :
+            "Edge length " + length(value.distance);
     }
     const measurementResult = byId("measure-result"), measurementSnap = byId("measure-snap");
     function drawMeasurement(frame,width,height) {
@@ -3223,7 +3231,7 @@ function startViewer() {
     const measureHint = "Click an edge for its size, or pick points such as hole centers.";
     byId("measure").onclick = event => {
         measurement = measurement ? null : {};
-        setEdgeReadout(null);
+        setSelectionReadout(null);
         event.currentTarget.setAttribute("aria-pressed",!!measurement);
         measurePoints.hidden = !measurement;
         measurePoints.setAttribute("aria-pressed",false);
@@ -3233,7 +3241,7 @@ function startViewer() {
     measurePoints.onclick = () => {
         const active = measurePoints.getAttribute("aria-pressed") !== "true";
         measurement = {};
-        setEdgeReadout(null);
+        setSelectionReadout(null);
         measurePoints.setAttribute("aria-pressed",active);
         status.textContent = active ? "Pick two points on the model." : measureHint;
         redraw();
@@ -3247,7 +3255,7 @@ function startViewer() {
         return [start,[end[0],start[1]],end,[start[0],end[1]]];
     }
     function completeAreaSelection(drag) {
-        setEdgeReadout(null);
+        setSelectionReadout(null);
         const view = canvas.getBoundingClientRect();
         const projectPoint = screenProjector(cameraFrame(),view.width,view.height);
         const path = drag.path;
@@ -3296,10 +3304,20 @@ function startViewer() {
             const touch = event.pointerType === "touch";
             const frame = cameraFrame();
             const [right,up,direction] = frame.rows;
+            const origin = frame.target.map((value,i) => value+modelRadius *
+                (right[i]*x+up[i]*y-(frame.depth+1)*direction[i]));
+            const vector = ([X,Y,Z]) => ({ X,Y,Z });
+            function pickFace(part) {
+                if (!geometryEngine || !part || part.Hidden || part.Kind === "Sketch") return null;
+                return JSON.parse(geometryEngine.pickFace(JSON.stringify({
+                    Part:part, Origin:vector(origin), Direction:vector(direction)
+                })));
+            }
             if (measurement) {
                 const hit = pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,touch);
                 const edge = hit?.edge ? edgeMeasurement(hit) : null;
-                setEdgeReadout(edge);
+                const face = hit?.kind === "face" ? pickFace(project.Parts[hit.index]) : null;
+                setSelectionReadout(edge ?? (face ? { area:planarFaceArea(face) } : null));
                 if (!hit) return;
                 if (!measurement.start || measurement.end) {
                     if (edge && !event.shiftKey && measurePoints.getAttribute("aria-pressed") !== "true") {
@@ -3321,7 +3339,7 @@ function startViewer() {
             }
             const hitEdge = !pickingFace && extrudePanel.hidden && !featureDialog.open ?
                 pickMeasurementPoint(pointer,frame,bounds.width,bounds.height,touch,true) : null;
-            setEdgeReadout(hitEdge ? edgeMeasurement(hitEdge) : null);
+            setSelectionReadout(hitEdge ? edgeMeasurement(hitEdge) : null);
             if (!pickingFace) {
                 const previous = selected;
                 extrudeFace = selectedDetail = null;
@@ -3343,9 +3361,6 @@ function startViewer() {
                 refreshParts();
                 if (selected < 0 || project.Parts[selected].Kind === "Sketch") return;
             }
-            const origin = frame.target.map((value, i) => value + modelRadius *
-                (right[i]*x + up[i]*y - (frame.depth+1)*direction[i]));
-            const vector = ([X,Y,Z]) => ({ X,Y,Z });
             if (!geometryEngine) {
                 if (!extrudePanel.hidden || pickingFace) throw new Error("Face picking requires the advanced geometry engine.");
                 return;
@@ -3353,16 +3368,14 @@ function startViewer() {
             let face = null;
             const targets = pickingFace ? project.Parts : [project.Parts[selected]];
             for (const part of targets) {
-                if (part.Hidden || part.Kind === "Sketch") continue;
-                const hit = JSON.parse(geometryEngine.pickFace(JSON.stringify({
-                    Part: part, Origin: vector(origin), Direction: vector(direction)
-                })));
+                const hit = pickFace(part);
                 if (hit && (!face || hit.Distance < face.Distance)) face = { ...hit, Owner: part };
             }
             if (!pickingFace) {
                 if (extrudePanel.hidden) {
                     if (face) {
                         selectedDetail = pickDetail(face,event.clientX-bounds.left,event.clientY-bounds.top,bounds);
+                        if (!hitEdge && selectedDetail.kind === "Face") setSelectionReadout({ area:planarFaceArea(face) });
                         status.textContent = `${selectedDetail.kind} selected · ${project.Parts[selected].Name}`;
                         redraw();
                     }
@@ -3580,7 +3593,7 @@ function startViewer() {
         const featureLabel = byId("feature-amount-label").firstElementChild;
         featureLabel.textContent = featureLabel.textContent.replace(previous,units);
         inlineDimension.setAttribute("aria-label","Sketch dimension in " + (units === "in" ? "inches" : "millimeters"));
-        setEdgeReadout();
+        setSelectionReadout();
         uploadPlate();
         if (!editor.hidden) drawSketch();
         if (featureDialog.open) updateFeaturePreview();
