@@ -216,3 +216,4 @@ main { border: 0; }
 #drawing-snap { fill: #1a3c35; stroke: #7dffd1; stroke-width: 2px; vector-effect: non-scaling-stroke; pointer-events: none; }
 #drawing-snap[data-kind="edge"] { r: 1.7px; }
 #drawing-snap[data-kind="midpoint"] { fill: #7dffd1; }
+#sketch-modify-preview { fill: none; stroke: #ff8b8d; stroke-width: 3px; vector-effect: non-scaling-stroke; pointer-events: none; }

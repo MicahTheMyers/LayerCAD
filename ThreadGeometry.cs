@@ -4,11 +4,12 @@ using System.Windows.Media.Media3D;
 namespace LayerCAD;
 
 public sealed record ThreadSpec(int Surface, double Pitch, double Depth, double Length, bool LeftHanded, bool FromEnd,
-                               [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MetricSize = null)
+                               [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MetricSize = null,
+                               [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] double StartChamfer = 0)
 {
     internal MetricThreadSize? Metric => MetricThreadSize.Find(MetricSize);
-    internal double InnerRadius(double stock) => stock - Depth;
-    internal double OuterRadius(double stock) => ThreadGeometry.BoreCrestRadius(stock, Metric) + Depth;
+    internal double InnerRadius(double stock) => stock - Math.Max(Depth, StartChamfer);
+    internal double OuterRadius(double stock) => Math.Max(stock + StartChamfer, ThreadGeometry.BoreCrestRadius(stock, Metric) + Depth);
 }
 
 internal sealed record ThreadSurface(HolePrism Prism, SketchPoint Center, SketchPoint[] Ring, double Radius,
@@ -148,6 +149,9 @@ internal static class ThreadGeometry
                 !Part.ValidDimension(thread.Length) || thread.Length > surface.Length ||
                 thread.Length / thread.Pitch > MaxTurns)
                 return false;
+            if (thread.StartChamfer != 0 && (thread.Surface >= 0 || !Part.ValidDimension(thread.StartChamfer) ||
+                thread.StartChamfer >= thread.Length || surface.External && surface.Radius - thread.StartChamfer < 0.005))
+                return false;
             if (thread.MetricSize is not null)
             {
                 if (thread.Metric is not { } size || thread.Pitch != size.Pitch ||
@@ -216,15 +220,17 @@ internal static class ThreadGeometry
         var prism = HolePrism.Create(part, HoleAxis.Profile)!;
         var offset = positioned ? new Vector3D(part.X, part.Y, part.Z) : ExportOffset(part);
         var triangles = new List<Triangle>();
-        var contours = new List<SketchPoint[]> { prism.Outer };
+        var bottom = new List<SketchPoint[]> { EndContour(part, ThreadSurface.Outer, prism.Outer, false) };
+        var top = new List<SketchPoint[]> { EndContour(part, ThreadSurface.Outer, prism.Outer, true) };
         Wall(ThreadSurface.Outer, prism.Outer, true);
         if (prism.Inner is { } inner)
         {
-            contours.Add(inner);
+            bottom.Add(EndContour(part, ThreadSurface.TubeBore, inner, false));
+            top.Add(EndContour(part, ThreadSurface.TubeBore, inner, true));
             Wall(ThreadSurface.TubeBore, inner, false);
         }
-        HoleGeometry.AddCap(triangles, prism, contours, 0, false, offset);
-        HoleGeometry.AddCap(triangles, prism, contours, prism.Thickness, true, offset);
+        HoleGeometry.AddCap(triangles, prism, bottom, 0, false, offset);
+        HoleGeometry.AddCap(triangles, prism, top, prism.Thickness, true, offset);
         return triangles;
 
         void Wall(int index, SketchPoint[] ring, bool outward)
@@ -235,6 +241,19 @@ internal static class ThreadGeometry
                 HoleGeometry.AddWalls(triangles, prism, ring, 0, prism.Thickness, outward, offset);
         }
     }
+
+    internal static SketchPoint[] EndContour(Part part, int index, SketchPoint[] ring, bool fromEnd)
+    {
+        var thread = part.Threads?.FirstOrDefault(item => item.Surface == index && item.FromEnd == fromEnd && item.StartChamfer > 0);
+        if (thread is null || ThreadSurface.Get(part, index) is not { } surface) return ring;
+        double scale = ChamferFactor(surface, thread.StartChamfer);
+        var center = surface.Center;
+        return ring.Select(point => new SketchPoint(center.X + (point.X - center.X) * scale,
+            center.Y + (point.Y - center.Y) * scale)).ToArray();
+    }
+
+    private static double ChamferFactor(ThreadSurface surface, double inset) =>
+        1 + inset / surface.Radius * (surface.External ? -1 : 1);
 
     private static Vector3D ExportOffset(Part part)
     {
@@ -260,6 +279,15 @@ internal static class ThreadGeometry
         levels.Add(end);
         if (end < surface.High)
             levels.Add(surface.High);
+        if (thread.StartChamfer > 0)
+        {
+            double shoulder = thread.FromEnd ? surface.High - thread.StartChamfer : surface.Low + thread.StartChamfer;
+            if (!levels.Any(level => Math.Abs(level - shoulder) < tolerance))
+            {
+                levels.Add(shoulder);
+                levels.Sort();
+            }
+        }
 
         var ring = surface.Ring;
         var radial = ring.Select(point => new SketchPoint(point.X - surface.Center.X, point.Y - surface.Center.Y)).ToArray();
@@ -291,9 +319,11 @@ internal static class ThreadGeometry
             double lead = Math.Min(thread.Pitch * 0.55, (end - start) * 0.24);
             double taper = isThreaded ? Math.Min(1, Math.Min(level - start, end - level) / lead) : 0;
             double travel = (level - start) / thread.Pitch;
+            double fromMouth = thread.FromEnd ? surface.High - level : level - surface.Low;
+            double shoulder = thread.StartChamfer - fromMouth;
             for (int i = 0; i < ring.Length; i++)
             {
-                if (!isThreaded)
+                if (!isThreaded && shoulder <= 0)
                 {
                     points[i] = surface.Prism.Vertex(ring[i], level, offset);
                     continue;
@@ -305,6 +335,11 @@ internal static class ThreadGeometry
                     thread.Depth * Math.Clamp((0.43 - Math.Abs(fraction - 0.5)) / 0.31, 0, 1);
                 double radius = baseRadius + groove * (surface.External ? -1 : 1);
                 double factor = 1 + taper * (radius - surface.Radius) / surface.Radius;
+                if (shoulder > 0)
+                {
+                    double chamfer = ChamferFactor(surface, shoulder);
+                    factor = surface.External ? Math.Min(factor, chamfer) : Math.Max(factor, chamfer);
+                }
                 var point = new SketchPoint(surface.Center.X + radial[i].X * factor,
                     surface.Center.Y + radial[i].Y * factor);
                 points[i] = surface.Prism.Vertex(point, level, offset);

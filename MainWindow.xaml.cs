@@ -1931,7 +1931,8 @@ public partial class MainWindow : Window
         }
         try
         {
-            int version = parts.Any(part => part.ReferenceImage is not null) ? 22 : parts.Any(part => part.Constraints is not null) ? 21 : parts.Any(part => part.Dimensions is not null) ? 20 :
+            int version = parts.Any(part => part.Threads?.Any(thread => thread.StartChamfer > 0) == true) ? 23 :
+                parts.Any(part => part.ReferenceImage is not null) ? 22 : parts.Any(part => part.Constraints is not null) ? 21 : parts.Any(part => part.Dimensions is not null) ? 20 :
                 parts.Any(part => part.Holes?.Any(hole => hole.Seat is not null) == true) ? 19 :
                 parts.Any(part => part.BevelCuts?.Any(cut => cut.Target.ProfileKind != ProfileBevelKind.None) == true) ? 18 :
                 parts.Any(part => part.OpenPaths is not null ||

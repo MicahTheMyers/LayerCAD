@@ -341,16 +341,16 @@ internal static class HoleGeometry
 
         var triangles = new List<Triangle>();
         var rings = holes.Select(hole => HolePrism.Circle(hole.Center, hole.Diameter / 2)).ToArray();
-        var bottom = new List<SketchPoint[]> { prism.Outer };
-        var top = new List<SketchPoint[]> { prism.Top ?? prism.Outer };
+        var bottom = new List<SketchPoint[]> { ThreadGeometry.EndContour(part, ThreadSurface.Outer, prism.Outer, false) };
+        var top = new List<SketchPoint[]> { ThreadGeometry.EndContour(part, ThreadSurface.Outer, prism.Top ?? prism.Outer, true) };
         if (prism.StockSides is { } sides)
             triangles.AddRange(sides.Select(triangle => triangle.Translate(offset)));
         else
             StockWall(ThreadSurface.Outer, prism.Outer, outward: true);
         if (prism.Inner is { } inner)
         {
-            bottom.Add(inner);
-            top.Add(inner);
+            bottom.Add(ThreadGeometry.EndContour(part, ThreadSurface.TubeBore, inner, false));
+            top.Add(ThreadGeometry.EndContour(part, ThreadSurface.TubeBore, inner, true));
             StockWall(ThreadSurface.TubeBore, inner, outward: false);
         }
 

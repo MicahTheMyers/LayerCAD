@@ -274,7 +274,7 @@ public sealed record Bed(double X, double Y, double Z)
 
 public sealed record Project(int Version, Bed Bed, Part[] Parts)
 {
-    public bool IsValid() => Version is >= 1 and <= 22 && Bed is not null && Bed.IsValid() &&
+    public bool IsValid() => Version is >= 1 and <= 23 && Bed is not null && Bed.IsValid() &&
         Parts is not null && Parts.All(part => part is not null && part.IsValid() &&
             (Version >= 2 || part.Kind != PartKind.Extrusion) &&
             (Version >= 3 || part.Plane == SketchPlane.XY) &&
@@ -298,7 +298,8 @@ public sealed record Project(int Version, Bed Bed, Part[] Parts)
             (Version >= 19 || part.Holes?.Any(hole => hole.Seat is not null) != true) &&
             (Version >= 20 || part.Dimensions is null) &&
             (Version >= 21 || part.Constraints is null) &&
-            (part.ReferenceImage is null || Version >= 22 && part.Kind == PartKind.Sketch && part.ReferenceImage.IsValid())) && ValidSketchLinks();
+            (part.ReferenceImage is null || Version >= 22 && part.Kind == PartKind.Sketch && part.ReferenceImage.IsValid()) &&
+            (Version >= 23 || part.Threads?.Any(thread => thread.StartChamfer > 0) != true)) && ValidSketchLinks();
 
     private bool ValidSketchLinks()
     {

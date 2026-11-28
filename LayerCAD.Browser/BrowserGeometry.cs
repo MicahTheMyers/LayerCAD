@@ -261,12 +261,26 @@ public static partial class BrowserGeometry
             ? placement : throw new ArgumentException("Select a clear point on a flat end or face.");
 
     [JSExport]
-    public static string Thread(string json, int surfaceIndex, string metric, double length, double pitch, double depth)
+    public static string Thread(string json, int surfaceIndex, string metric, double length, double pitch, double depth, double chamfer)
     {
         var part = JsonSerializer.Deserialize(json, BrowserJson.Default.Part)
             ?? throw new ArgumentException("Select a body.");
         var surface = ThreadSurface.Get(part, surfaceIndex)
             ?? throw new ArgumentException("Choose a cylindrical outer surface, tube bore, or existing hole.");
+        if (chamfer != 0 && !Part.ValidDimension(chamfer))
+            throw new ArgumentException("Enter a chamfer of 0 mm or at least 0.01 mm.");
+        if (chamfer > 0 && surfaceIndex >= 0)
+        {
+            var holes = (HoleCut[])part.Holes!.Clone();
+            var hole = holes[surfaceIndex];
+            if (hole.Seat is not null && (hole.Seat.Kind != HoleSeatKind.Countersink || hole.Seat.Angle != 90))
+                throw new ArgumentException("The hole already has a different seat.");
+            holes[surfaceIndex] = hole with { Seat = new HoleSeat(HoleSeatKind.Countersink, hole.Diameter + 2 * chamfer, Angle: 90) };
+            part = part with { Holes = holes };
+            if (!HoleGeometry.IsValid(part) || ThreadSurface.Get(part, surfaceIndex) is not { } shortened)
+                throw new ArgumentException("Reduce the chamfer to fit the hole opening.");
+            surface = shortened;
+        }
         double DiameterError(MetricThreadSize item) => Math.Abs(ThreadGeometry.MajorDiameter(surface, item) - item.Diameter);
         bool ValidSize(MetricThreadSize size) => ThreadGeometry.FitsStock(surface, size) &&
             DiameterError(size) <= Math.Max(0.05, size.Pitch * 0.16);
@@ -284,8 +298,10 @@ public static partial class BrowserGeometry
         pitch = size?.Pitch ?? pitch;
         depth = size?.RadialDepth(surface.External) ?? depth;
         if (length == 0) length = Math.Min(surface.Length, pitch * 40);
-        var fromEnd = surfaceIndex < 0 || part.Holes![surfaceIndex].Through || part.Holes[surfaceIndex].FromEnd;
-        var thread = new ThreadSpec(surfaceIndex, pitch, depth, length, false, fromEnd, size?.Name);
+        var fromEnd = surfaceIndex < 0 || part.Holes![surfaceIndex].FromEnd ||
+            part.Holes[surfaceIndex].Through && part.Holes[surfaceIndex].Seat is null;
+        var thread = new ThreadSpec(surfaceIndex, pitch, depth, length, false, fromEnd, size?.Name,
+            StartChamfer: surfaceIndex < 0 ? chamfer : 0);
         return FeatureResult(part with { Threads = [.. (part.Threads ?? []).Where(item => item.Surface != surfaceIndex), thread] },
             "The thread does not fit this surface. Try a shorter length or allow more clearance.");
     }

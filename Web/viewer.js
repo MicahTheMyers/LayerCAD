@@ -356,14 +356,14 @@ function startViewer() {
     const byId = id => document.getElementById(id);
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=3").then(module => {
+    import("./boolean.mjs?v=4").then(module => {
         booleanEngine = module;
         refreshParts();
     }).catch(() => {
         status.textContent = "The solid boolean engine could not load.";
     });
     const modeling = byId("model-tool");
-    const engineReady = import("./engine/engine.js?v=features-5").then(engine => {
+    const engineReady = import("./engine/engine.js?v=features-6").then(engine => {
         geometryEngine = engine;
         modeling.disabled = !editor.hidden;
         refreshParts();
@@ -836,6 +836,8 @@ function startViewer() {
         byId("apply-feature").disabled = false;
         byId("hole-hint").hidden = tool !== "hole";
         byId("feature-surface-label").hidden = byId("feature-metric-label").hidden = !thread;
+        byId("feature-chamfer-label").hidden = !thread;
+        byId("feature-chamfer").value = "0";
         byId("feature-bevel-style-label").hidden = tool !== "bevel";
         byId("feature-bevel-style").value = "Flat";
         featureMetric.value = "";
@@ -966,11 +968,13 @@ function startViewer() {
             const output = tool === "thread"
                 ? geometryEngine.thread(JSON.stringify(part), Number(featureSurface.value),
                     customThread() ? "custom" : featureMetric.value, amount,
-                    byId("feature-pitch").valueAsNumber, byId("feature-depth").valueAsNumber)
+                    byId("feature-pitch").valueAsNumber, byId("feature-depth").valueAsNumber,
+                    byId("feature-chamfer").valueAsNumber)
                 : tool === "bevel" ? geometryEngine.bevel(JSON.stringify(request), amount,
                     byId("feature-bevel-style").value === "Rounded") : geometryEngine.hole(JSON.stringify(request), amount);
             const updated = JSON.parse(output);
-            const version = tool === "thread" ? 13 : updated.Holes?.some(hole => hole.Seat) ? 19 : tool === "hole" ? 17 : 18;
+            const version = updated.Threads?.some(thread => thread.StartChamfer > 0) ? 23 :
+                updated.Holes?.some(hole => hole.Seat) ? 19 : tool === "thread" ? 13 : tool === "hole" ? 17 : 18;
             if (!changeParts(project.Parts.map((item,i) => i === index ? updated : item), index, version)) {
                 errorText.textContent = status.textContent;
                 return;
@@ -1432,6 +1436,9 @@ function startViewer() {
     const sketchPointRadius = 1.4;
     const sketchOrigin = byId("sketch-origin");
     const drawingSnap = byId("drawing-snap");
+    const modifyPreview = byId("sketch-modify-preview");
+    const topologyUndo = [], topologyRedo = [];
+    let sketchModify = null, firstCombineProfile = -1;
     let drawingDrag = null, drawingMove = null;
     let rules = [];
     const rulePicker = byId("constraint-rule");
@@ -1459,7 +1466,9 @@ function startViewer() {
     const shape = document.querySelector("#shape");
     const shapeTools = [...document.querySelectorAll("[data-shape]")];
     for (const button of shapeTools) button.onclick = () => {
-        if (shape.value !== button.dataset.shape) startDrawing(button.dataset.shape);
+        if (sketchModify || shape.value !== button.dataset.shape) {
+            if (startDrawing(button.dataset.shape)) setSketchModify(null);
+        }
     };
     const twoPointShape = () => ["Rectangle", "Circle", "Triangle"].includes(shape.value);
     const requiresBothAxes = () => ["Rectangle", "Triangle"].includes(shape.value);
@@ -1473,7 +1482,8 @@ function startViewer() {
             point.every((value, axis) => value === outline[i-1][axis]))))
             throw new Error("Place at least two distinct consecutive points for the open path.");
         if (!open) extrudeProfile(outline,1);
-        return { open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules };
+        return { open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
+            originalProfile: drawings[activeDrawing]?.originalProfile };
     }
     function allDrawings(closePolyline = false) {
         const result = [...drawings];
@@ -1507,6 +1517,120 @@ function startViewer() {
     }
     function startDrawing(tool = shape.value) {
         return switchDrawing(-1,tool);
+    }
+    function setSketchModify(mode) {
+        sketchModify = mode;
+        firstCombineProfile = -1;
+        modifyPreview.removeAttribute("points");
+        byId("sketch-trim").setAttribute("aria-pressed",mode === "trim");
+        byId("sketch-combine").setAttribute("aria-pressed",mode === "combine");
+        if (mode === "trim") status.textContent = "Hover or tap a segment to trim it.";
+        if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
+    }
+    for (const mode of ["trim","combine"]) {
+        byId("sketch-"+mode).onclick = () => {
+            if (sketchModify === mode) { setSketchModify(null); sketchHint(); return; }
+            if (startDrawing()) setSketchModify(mode);
+        };
+    }
+    function replaceSketchDrawings(next, message) {
+        if (next.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
+        topologyUndo.push(drawings.slice());
+        topologyRedo.length = 0;
+        drawings.splice(0,drawings.length,...next);
+        setSketchModify(sketchModify);
+        drawSketch();
+        status.textContent = message;
+    }
+    function combinedSketchDrawings(first,second) {
+        if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
+        const [a,b] = [first,second].sort((x,y)=>x-y);
+        const points = booleanEngine.joinSketchProfiles(...[a,b].map(i => drawings[i].outline.map(({X,Y})=>[X,Y])));
+        if (points.length > 256) throw new Error("The combined outline exceeds 256 vertices.");
+        extrudeProfile(points,1);
+        const next = drawings.slice();
+        const originalProfile = drawings[a].originalProfile ?? drawings[b].originalProfile;
+        next[a] = { open:false, points, outline: points.map(([X,Y])=>({X,Y})), shape:"Polygon", rules:[], originalProfile };
+        next.splice(b,1);
+        return next;
+    }
+    function sketchSegmentAt(event) {
+        const matrix = sketchSurface.getScreenCTM();
+        const pointer = [event.clientX,event.clientY];
+        let nearest = null;
+        for (const [index,drawing] of drawings.entries()) {
+            const outline = drawing.outline;
+            const projected = outline.map(({X,Y}) => {
+                const point = new DOMPoint(X+110,110-Y).matrixTransform(matrix);
+                return [point.x,point.y];
+            });
+            for (let edge = 0; edge < outline.length-(drawing.open ? 1 : 0); edge++) {
+                const a = projected[edge], b = projected[(edge+1)%outline.length];
+                const [dx,dy] = subtract(b,a), [x,y] = subtract(pointer,a);
+                const length = dx*dx+dy*dy;
+                if (!length) continue;
+                const t = Math.max(0,Math.min(1,(x*dx+y*dy)/length));
+                const distance = Math.hypot(x-t*dx,y-t*dy);
+                if (distance <= (event.pointerType === "touch" ? 16 : 10) && distance < (nearest?.distance ?? Infinity))
+                    nearest = { index, edge, t, distance };
+            }
+        }
+        if (!nearest) return null;
+        return { index:nearest.index, ...trimSketchSegment(drawings.map(drawing => ({
+            ...drawing, points:drawing.outline.map(({X,Y})=>[X,Y])
+        })),nearest.index,nearest.edge,nearest.t) };
+    }
+    function sketchProfileAt(event) {
+        const local = new DOMPoint(event.clientX,event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
+        const x = local.x-110, y = 110-local.y;
+        for (let i = drawings.length-1; i >= 0; i--) {
+            const drawing = drawings[i];
+            if (drawing.open || i === firstCombineProfile) continue;
+            let inside = false;
+            drawing.outline.forEach((a,j) => {
+                const b = drawing.outline[(j+1)%drawing.outline.length];
+                if ((a.Y > y) !== (b.Y > y) && x < a.X+(b.X-a.X)*(y-a.Y)/(b.Y-a.Y)) inside = !inside;
+            });
+            if (inside) return i;
+        }
+        return -1;
+    }
+    function applySketchModify(event) {
+        try {
+            if (sketchModify === "combine") {
+                const selected = sketchProfileAt(event);
+                if (selected < 0) return;
+                if (firstCombineProfile < 0) {
+                    firstCombineProfile = selected;
+                    const outline = drawings[selected].outline.map(({X,Y})=>[X,Y]);
+                    modifyPreview.setAttribute("points",svgPoints([...outline,outline[0]]));
+                    status.textContent = "Select the second closed profile.";
+                } else {
+                    replaceSketchDrawings(combinedSketchDrawings(firstCombineProfile,selected),"Combined into one closed profile.");
+                }
+                return;
+            }
+            const hit = sketchSegmentAt(event);
+            if (!hit?.removed.length) return;
+            if (hit.shared >= 0) {
+                replaceSketchDrawings(combinedSketchDrawings(hit.index,hit.shared),"Trimmed the shared edge and joined the profiles.");
+                return;
+            }
+            if (hit.pieces.some(points => points.length > 256)) throw new Error("The trimmed path exceeds 256 vertices.");
+            const next = drawings.slice();
+            next.splice(hit.index,1,...hit.pieces.map(points => ({
+                open:true, points, outline:points.map(([X,Y])=>({X,Y})), shape:"Open path", rules:[]
+            })));
+            replaceSketchDrawings(next,"Trimmed sketch segment.");
+        } catch (error) { status.textContent = error.message; }
+    }
+    function stepSketchTopology(from,to) {
+        if (!from.length) return false;
+        to.push(drawings.slice());
+        drawings.splice(0,drawings.length,...from.pop());
+        setSketchModify(sketchModify);
+        activateDrawing(-1);
+        return true;
     }
     function cancelSketchDrawing() {
         if (drawingDrag) {
@@ -1642,7 +1766,7 @@ function startViewer() {
     }
     drawingCenters.addEventListener("pointerdown",event => {
         const marker = event.target.closest("[data-drawing]");
-        if (!marker || !event.isPrimary || event.button !== 0 || calibration ||
+        if (!marker || !event.isPrimary || event.button !== 0 || calibration || sketchModify ||
             panEnabled || spaceHeld || event.pointerId === dropdownDismissalPointer) return;
         event.stopPropagation();
         event.preventDefault();
@@ -1727,8 +1851,8 @@ function startViewer() {
             dot.setAttribute("r", sketchPointRadius);
             vertices.append(dot);
         }
-        undoPoint.disabled = !(drawingMove && !drawingMove.undone) && (!points.length || !!rules.length);
-        byId("redo-point").disabled = !drawingMove?.undone && (!redoPoints.length || !!rules.length);
+        undoPoint.disabled = !topologyUndo.length && !(drawingMove && !drawingMove.undone) && (!points.length || !!rules.length);
+        byId("redo-point").disabled = !topologyRedo.length && !drawingMove?.undone && (!redoPoints.length || !!rules.length);
         shape.disabled = !!rules.length;
         for (const button of shapeTools) {
             button.setAttribute("aria-pressed", button.dataset.shape === shape.value);
@@ -1754,6 +1878,7 @@ function startViewer() {
                 `M ${110+a.X} ${110-a.Y} L ${110+b.X} ${110-b.Y}`).join(" "));
         }
         editor.hidden = !active;
+        if (!active) setSketchModify(null);
         if (active) fit();
         else if (buildView) {
             [yaw,pitch,roll,zoom,cameraPan,viewRadius] = buildView;
@@ -1790,6 +1915,7 @@ function startViewer() {
         byId("plane-choice").value = sketchPlane;
         byId("plane-offset").value = 0;
         drawings.length = 0;
+        topologyUndo.length = topologyRedo.length = 0;
         drawingMove = null;
         activeDrawing = -1;
         points.length = redoPoints.length = 0;
@@ -1828,9 +1954,11 @@ function startViewer() {
         byId("plane-choice").disabled = byId("plane-offset").disabled = true;
         const closed = [part.Profile,...(part.AdditionalProfiles ?? [])].filter(Boolean);
         const paths = part.OpenPaths ?? [];
+        topologyUndo.length = topologyRedo.length = 0;
         drawings.splice(0,drawings.length,...[...closed,...paths].map((outline,index) => ({
             open: index >= closed.length, outline, points: outline.map(({X,Y}) => [X,Y]),
-            shape: index < closed.length ? "Polygon" : "Open path", rules: part.Constraints?.[index] ?? []
+            shape: index < closed.length ? "Polygon" : "Open path", rules: part.Constraints?.[index] ?? [],
+            originalProfile: index < closed.length ? index : undefined
         })));
         activateDrawing(0);
         showSketch(true);
@@ -1925,6 +2053,14 @@ function startViewer() {
     }
     plane.addEventListener("pointermove", event => {
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
+        if (sketchModify) {
+            if (sketchModify === "trim") {
+                const hit = sketchSegmentAt(event);
+                if (hit?.removed.length) modifyPreview.setAttribute("points",svgPoints(hit.removed));
+                else modifyPreview.removeAttribute("points");
+            }
+            return;
+        }
         const next = sketchPoint(event,true), fixed = twoPointShape();
         if (!points.length) return;
         if (fixed && points.length !== 1) return;
@@ -1942,10 +2078,14 @@ function startViewer() {
         }
         preview.setAttribute("points", svgPoints(draft));
     });
-    plane.addEventListener("pointerleave", drawSketch);
+    plane.addEventListener("pointerleave", () => {
+        if (sketchModify === "trim") modifyPreview.removeAttribute("points");
+        drawSketch();
+    });
     plane.addEventListener("pointerup", event => {
         if (!event.isPrimary || event.button !== 0 || pointers.get(event.pointerId)?.moved ||
             event.pointerId === dropdownDismissalPointer) return;
+        if (sketchModify) { applySketchModify(event); return; }
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         if (calibration) {
             const x = point.x - 110, y = 110 - point.y;
@@ -1987,6 +2127,7 @@ function startViewer() {
             return;
         }
         redoPoints.length = 0;
+        topologyRedo.length = 0;
         drawingMove = null;
         points.push(next);
         drawSketch();
@@ -2022,6 +2163,7 @@ function startViewer() {
             setDrawingPoints(drawingMove.index,drawingMove.after);
             drawingMove.undone = false;
         } else if (redoPoints.length && !rules.length) points.push(redoPoints.pop());
+        else if (stepSketchTopology(topologyRedo,topologyUndo)) return;
         drawSketch();
     };
     undoPoint.addEventListener("click", () => {
@@ -2031,7 +2173,7 @@ function startViewer() {
             drawSketch();
             return;
         }
-        if (!points.length || rules.length) return;
+        if (!points.length || rules.length) { stepSketchTopology(topologyUndo,topologyRedo); return; }
         drawingMove = null;
         redoPoints.push(points.pop());
         drawSketch();
@@ -2053,11 +2195,13 @@ function startViewer() {
             if (command && key === "e") action = () => byId("extrude-part").click();
             if (command && key === "b") action = () => byId("bevel").click();
             if (key === "backspace" || key === "delete") action = () => byId("remove-part").click();
+        } else if (key === "t" && !command) {
+            action = () => byId("sketch-trim").click();
         } else if (key === "enter" && !event.target.closest?.("button")) {
             action = shape.value === "Open path" && points.length ? () => startDrawing() :
                 () => byId("finish-sketch").click();
         } else if (key === "escape") {
-            action = cancelSketchDrawing;
+            action = sketchModify ? () => { setSketchModify(null); sketchHint(); } : cancelSketchDrawing;
         }
         if (!action) return;
         event.preventDefault();
@@ -2099,7 +2243,9 @@ function startViewer() {
                 for (let i = 0; i < list.length; i++) {
                     const item = list[i];
                     if (item.Kind !== "Extrusion" || item.SketchId !== link) continue;
-                    list[i] = { ...item, Profile: profiles[item.SketchProfileIndex ?? 0] };
+                    const profile = closed.findIndex(drawing => drawing.originalProfile === (item.SketchProfileIndex ?? 0));
+                    list[i] = profile < 0 ? { ...item, SketchId:undefined, SketchProfileIndex:undefined } :
+                        { ...item, Profile:profiles[profile], SketchProfileIndex:profile };
                 }
             }
             const operation = byId("sketch-extrude-operation").value.toLowerCase();
