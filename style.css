@@ -197,6 +197,12 @@ main { border: 0; }
 #sketch-dimensions path { stroke: #b7d4ee; stroke-width: .45; fill: none; pointer-events: none; }
 #sketch-dimensions text { fill: #e3efff; stroke: #101a28; stroke-width: .75; paint-order: stroke fill; cursor: text; }
 #sketch-dimensions text[data-locked] { fill: #89e2d0; }
+#sketch-relation-markers { pointer-events: none; }
+#sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
+#sketch-relation-markers .selected { stroke: #ffc282; stroke-width: 3; }
+#sketch-relations { padding: 0; margin: 4px 0; list-style: none; }
+#sketch-relations li { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px; }
+#sketch-relations button { padding: 4px; }
 #inline-dimension { position: fixed; z-index: 10; width: 86px; padding: 4px; color: #eef6ff; background: #18273a; border: 1px solid #80bcfb; }
 #placement-dimensions { position: absolute; bottom: 16px; right: 16px; z-index: 4; display: flex; align-items: end; flex-wrap: wrap; gap: 8px; padding: 8px; color: var(--text); background: #152235; border: 1px solid #39506c; border-radius: 6px; }
 #placement-dimensions label { display: grid; gap: 3px; }
