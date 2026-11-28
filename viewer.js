@@ -216,6 +216,7 @@ function startViewer() {
     let extrusionPreview = null;
     const pointers = new Map();
     let panEnabled = false, spaceHeld = false;
+    let dropdownDismissalPointer = null;
     let tapStart = null;
     let vertexCount = 0, yaw = -0.6, pitch = 0.5, zoom = 1, pending = false, loadSequence = 0;
     let buildView = null, roll = 0;
@@ -1618,7 +1619,8 @@ function startViewer() {
     }
     drawingCenters.addEventListener("pointerdown",event => {
         const marker = event.target.closest("[data-drawing]");
-        if (!marker || !event.isPrimary || event.button !== 0 || calibration || panEnabled || spaceHeld) return;
+        if (!marker || !event.isPrimary || event.button !== 0 || calibration ||
+            panEnabled || spaceHeld || event.pointerId === dropdownDismissalPointer) return;
         event.stopPropagation();
         event.preventDefault();
         const index = Number(marker.dataset.drawing);
@@ -1837,7 +1839,8 @@ function startViewer() {
     });
     plane.addEventListener("pointerleave", drawSketch);
     plane.addEventListener("pointerup", event => {
-        if (!event.isPrimary || event.button !== 0 || pointers.get(event.pointerId)?.moved) return;
+        if (!event.isPrimary || event.button !== 0 || pointers.get(event.pointerId)?.moved ||
+            event.pointerId === dropdownDismissalPointer) return;
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         if (calibration) {
             const x = point.x - 110, y = 110 - point.y;
@@ -2353,6 +2356,16 @@ function startViewer() {
     viewport.addEventListener("wheel", event => {
         if (event.target.closest("#view, #sketch-plane, #plane-targets")) handleViewportScroll(event);
     }, { passive: false });
+    document.addEventListener("pointerdown", event => {
+        if (event.isPrimary) dropdownDismissalPointer = null;
+        for (const popover of document.querySelectorAll("details[open] > .tool-popover")) {
+            const dropdown = popover.parentElement;
+            if (dropdown.contains(event.target)) continue;
+            dropdown.open = false;
+            if (event.isPrimary && event.button === 0 && plane.contains(event.target))
+                dropdownDismissalPointer = event.pointerId;
+        }
+    }, { capture: true });
     document.addEventListener("contextmenu", event => {
         if (event.target.closest("#drawing-centers, #hole-handle, .popup-title") ||
             event.pointerType === "touch" && event.target.closest("#view, #sketch-plane"))
