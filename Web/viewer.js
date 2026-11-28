@@ -753,6 +753,7 @@ function startViewer() {
     const featureDialog = byId("feature-dialog");
     function makePopupDraggable(panel, container = null) {
         const title = panel.querySelector(".popup-title");
+        panel.classList.add("draggable-popup");
         let x = 0, y = 0, drag = null;
         function move(nextX, nextY) {
             if (!panel.getClientRects().length) return;
@@ -764,16 +765,17 @@ function startViewer() {
             y = clamp(nextY, y + bounds.top - rect.top, y + bounds.bottom - rect.bottom);
             panel.style.translate = `${x}px ${y}px`;
         }
-        title.addEventListener("pointerdown", event => {
-            if (!event.isPrimary || event.button !== 0) return;
+        panel.addEventListener("pointerdown", event => {
+            if (!event.isPrimary || event.button !== 0 ||
+                event.target.closest("input, textarea, select, option, button, label, a, p, [contenteditable]")) return;
             drag = { id: event.pointerId, startX: event.clientX - x, startY: event.clientY - y };
-            title.setPointerCapture(event.pointerId);
+            panel.setPointerCapture(event.pointerId);
             event.preventDefault();
         });
-        title.addEventListener("pointermove", event => {
+        panel.addEventListener("pointermove", event => {
             if (drag?.id === event.pointerId) move(event.clientX - drag.startX, event.clientY - drag.startY);
         });
-        title.addEventListener("lostpointercapture", () => { drag = null; });
+        panel.addEventListener("lostpointercapture", () => { drag = null; });
         title.addEventListener("keydown", event => {
             const direction = { ArrowLeft: [-1,0], ArrowRight: [1,0], ArrowUp: [0,-1], ArrowDown: [0,1] }[event.key];
             if (!direction) return;
@@ -803,6 +805,9 @@ function startViewer() {
     const worldPoint = ({ X,Y,Z }) => [X,Y,Z];
     function holeOpen() {
         return featureDialog.open && activeFeature?.tool === "hole";
+    }
+    function bevelOpen() {
+        return featureDialog.open && activeFeature?.tool === "bevel";
     }
     function openFeature(tool) {
         const part = project.Parts[selected];
@@ -844,7 +849,7 @@ function startViewer() {
         }};
         featureDialog.classList.toggle("with-preview", !thread);
         featureDialog.classList.toggle("hole-placement",tool === "hole");
-        if (tool === "hole") {
+        if (!thread) {
             featureDialog.show();
             byId("feature-title").focus({ preventScroll: true });
         } else {
@@ -954,10 +959,10 @@ function startViewer() {
             status.textContent = byId("feature-title").textContent + " applied to " + part.Name + ".";
         } catch (error) { errorText.textContent = error.message; }
     };
-    modeling.onchange = () => {
-        const tool = modeling.value;
-        modeling.value = "";
+    modeling.onclick = event => {
+        const tool = event.target.closest("[data-model-tool]")?.dataset.modelTool;
         if (!tool || !geometryEngine) return;
+        modeling.closest("details").open = false;
         try {
             let sources = [], values = [];
             if (tool === "Loft") {
@@ -1078,7 +1083,7 @@ function startViewer() {
         return canExtrude(part) && profileIndex >= 0 && profileIndex < count ? { part, profileIndex } : null;
     }
     function updateExtrudePreview() {
-        if (holeOpen()) return;
+        if (holeOpen() || bevelOpen()) return;
         extrusionPreview = null;
         const distance = byId("build-extrude-distance").valueAsNumber;
         const target = !extrudePanel.hidden && buildExtrudeSource();
@@ -1104,6 +1109,7 @@ function startViewer() {
     }
     function drawExtrudeArrow(frame,width,height) {
         const arrow = byId("extrude-arrow");
+        const hit = byId("extrude-arrow-hit");
         const project = screenProjector(frame,width,height);
         holeHandle.toggleAttribute("hidden",!holeOpen());
         if (holeOpen()) {
@@ -1113,6 +1119,7 @@ function startViewer() {
         }
         if (!extrusionPreview) {
             arrow.removeAttribute("d");
+            hit.removeAttribute("d");
             return;
         }
         const a = project(extrusionPreview.origin), b = project(extrusionPreview.end);
@@ -1120,12 +1127,58 @@ function startViewer() {
         arrow.classList.toggle("cut",extrusionPreview.cut);
         if (length < 2) {
             arrow.setAttribute("d",`M${b[0]-4},${b[1]} a4,4 0 1 0 8,0 a4,4 0 1 0 -8,0`);
+            if (!holeOpen()) hit.setAttribute("d",arrow.getAttribute("d"));
+            else hit.removeAttribute("d");
             return;
         }
         const u = x/length, v = y/length;
         const tip = [a[0]+Math.max(25,length+10)*u,a[1]+Math.max(25,length+10)*v];
         arrow.setAttribute("d",`M${a} L${tip} M${tip[0]-12*u-5*v},${tip[1]-12*v+5*u} L${tip} L${tip[0]-12*u+5*v},${tip[1]-12*v-5*u}`);
+        if (!holeOpen()) hit.setAttribute("d",arrow.getAttribute("d"));
+        else hit.removeAttribute("d");
     }
+    const arrowHandle = byId("extrude-arrow-hit");
+    let arrowDrag = null;
+    arrowHandle.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || event.button !== 0 || !extrusionPreview || holeOpen() || panEnabled || spaceHeld) return;
+        const bevel = bevelOpen();
+        const input = bevel ? featureAmount : byId("build-extrude-distance");
+        if (!bevel && extrudePanel.hidden) return;
+        const amount = input.valueAsNumber;
+        if (!Number.isFinite(amount) || !amount) return;
+        const { width, height } = canvas.getBoundingClientRect();
+        const project = screenProjector(cameraFrame(),width,height);
+        const origin = project(extrusionPreview.origin), end = project(extrusionPreview.end);
+        let direction = subtract(end,origin).map(value => value/amount);
+        const scale = viewportScale(width,height)/(2*modelRadius);
+        if (Math.hypot(...direction) < scale*0.15) direction = [0,-scale];
+        const sensitivity = direction[0]**2 + direction[1]**2;
+        if (!sensitivity) return;
+        arrowDrag = { id:event.pointerId, x:event.clientX, y:event.clientY, input, bevel, amount,
+            direction, sensitivity, last:amount };
+        arrowHandle.setPointerCapture(event.pointerId);
+        event.preventDefault();
+    });
+    arrowHandle.addEventListener("pointermove", event => {
+        const drag = arrowDrag;
+        if (event.pointerId !== drag?.id || !(event.buttons & 1) ||
+            (drag.bevel ? !bevelOpen() : extrudePanel.hidden)) return;
+        const [x,y] = drag.direction;
+        const change = ((event.clientX-drag.x)*x + (event.clientY-drag.y)*y)/drag.sensitivity;
+        const step = drag.bevel ? 0.1 : 1;
+        const amount = Number((drag.amount+Math.round(change/step)*step).toFixed(2));
+        const next = drag.bevel ? Math.max(0.01,amount) : Math.max(-10000,Math.min(10000,amount));
+        if (next === drag.last || Math.abs(next) < 0.01) return;
+        drag.input.value = next;
+        if (drag.bevel && !updateFeaturePreview()) {
+            drag.input.value = drag.last;
+            updateFeaturePreview();
+            return;
+        }
+        if (!drag.bevel) updateExtrudePreview();
+        drag.last = next;
+    });
+    arrowHandle.addEventListener("lostpointercapture", () => { arrowDrag = null; });
     byId("build-extrude-distance").oninput = updateExtrudePreview;
     byId("build-extrude-operation").onchange = updateExtrudePreview;
     function updateExtrudeTarget() {
@@ -1281,7 +1334,7 @@ function startViewer() {
         overlay.append(path);
     }
     byId("extrude-part").onclick = () => {
-        if (holeOpen()) featureDialog.close();
+        if (holeOpen() || bevelOpen()) featureDialog.close();
         if (!extrudePanel.hidden) { closeExtrude(); return; }
         pickingFace = false;
         extrudePanel.hidden = false;
@@ -1291,7 +1344,6 @@ function startViewer() {
             catch (error) { byId("extrude-error").textContent = error.message; }
         }
         refreshParts();
-        if (canExtrude(project.Parts[selected])) byId("build-extrude-distance").select();
     };
     byId("cancel-extrude").onclick = closeExtrude;
     extrudePanel.onsubmit = event => {
@@ -1637,7 +1689,7 @@ function startViewer() {
         byId("add-vertex").disabled = !!rules.length;
     }
     function showSketch(active) {
-        if (holeOpen()) featureDialog.close();
+        if (holeOpen() || bevelOpen()) featureDialog.close();
         chooseSketchPlane(false);
         ++referenceSequence;
         calibration = null;
@@ -1862,7 +1914,7 @@ function startViewer() {
             action = () => byId(editor.hidden ? (forward ? "redo" : "undo") :
                 (forward ? "redo-point" : "undo-point")).click();
         } else if (editor.hidden) {
-            if (key === "escape" && holeOpen()) action = () => featureDialog.close();
+            if (key === "escape" && (holeOpen() || bevelOpen())) action = () => featureDialog.close();
             if (key === "escape" && choosingSketchPlane) action = () => byId("cancel-plane").click();
             if (key === "escape" && !extrudePanel.hidden) action = closeExtrude;
             if (command && key === "e") action = () => byId("extrude-part").click();
@@ -2017,7 +2069,6 @@ function startViewer() {
     cube.addEventListener("lostpointercapture", () => { cubeDrag = null; });
     byId("toggle-parts").onclick = event => {
         const collapsed = byId("parts-panel").classList.toggle("collapsed");
-        event.currentTarget.textContent = collapsed ? "›" : "‹";
         event.currentTarget.setAttribute("aria-expanded", !collapsed);
         event.currentTarget.setAttribute("aria-label", collapsed ? "Expand Parts" : "Collapse Parts");
     };
