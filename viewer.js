@@ -215,6 +215,7 @@ function startViewer() {
     let drawingRanges = [], selectedDrawing = -1;
     let extrusionPreview = null;
     const pointers = new Map();
+    let panEnabled = false, spaceHeld = false;
     let tapStart = null;
     let vertexCount = 0, yaw = -0.6, pitch = 0.5, zoom = 1, pending = false, loadSequence = 0;
     let buildView = null, roll = 0;
@@ -888,7 +889,7 @@ function startViewer() {
         updateExtrudePreview();
     };
     holeHandle.addEventListener("pointerdown", event => {
-        if (!holeOpen() || !event.isPrimary || event.button !== 0) return;
+        if (!holeOpen() || !event.isPrimary || event.button !== 0 || panEnabled || spaceHeld) return;
         if (featureDialog.contains(document.activeElement))
             byId("feature-title").focus({ preventScroll: true });
         const bounds = canvas.getBoundingClientRect();
@@ -1546,7 +1547,7 @@ function startViewer() {
     }
     drawingCenters.addEventListener("pointerdown",event => {
         const marker = event.target.closest("[data-drawing]");
-        if (!marker || !event.isPrimary || event.button !== 0 || calibration) return;
+        if (!marker || !event.isPrimary || event.button !== 0 || calibration || panEnabled || spaceHeld) return;
         event.stopPropagation();
         event.preventDefault();
         const index = Number(marker.dataset.drawing);
@@ -2205,16 +2206,40 @@ function startViewer() {
             scaleBy(Math.exp(-y * 0.001));
         }
     }
+    const viewport = byId("viewport");
+    const panButton = byId("pan-view");
+    function updatePanControls() {
+        viewport.classList.toggle("pan-ready", panEnabled || spaceHeld);
+        panButton.setAttribute("aria-pressed", panEnabled);
+    }
+    panButton.onclick = () => { panEnabled = !panEnabled; updatePanControls(); };
+    document.addEventListener("keydown", event => {
+        if (event.code !== "Space" || event.defaultPrevented ||
+            event.target.closest("input, textarea, select, [contenteditable], dialog")) return;
+        if (event.target.closest("button, summary, [role=button]") && !viewport.matches(":hover")) return;
+        event.preventDefault();
+        if (spaceHeld) return;
+        spaceHeld = true;
+        updatePanControls();
+    });
+    function releaseSpace() {
+        if (!spaceHeld) return;
+        spaceHeld = false;
+        updatePanControls();
+    }
+    document.addEventListener("keyup", event => { if (event.code === "Space") releaseSpace(); });
+    window.addEventListener("blur", releaseSpace);
     for (const surface of [canvas, plane]) {
         surface.addEventListener("pointerdown", event => {
             if (![0,1].includes(event.button)) return;
             surface.setPointerCapture(event.pointerId);
-            const orbit = event.button === 1 || event.pointerType === "touch";
-            if (event.button === 1) event.preventDefault();
+            const primaryPan = event.button === 0 && (panEnabled || spaceHeld);
+            const navigate = primaryPan || event.button === 1 || event.pointerType === "touch";
+            if (primaryPan || event.button === 1) event.preventDefault();
             const start = [event.clientX,event.clientY];
-            pointers.set(event.pointerId, { start, last: start, orbit, moved: false,
+            pointers.set(event.pointerId, { start, last: start, orbit: navigate, moved: primaryPan, primaryPan,
                 touch: event.pointerType === "touch", middle: event.button === 1 });
-            tapStart = pointers.size === 1 && event.button === 0 ? start : null;
+            tapStart = pointers.size === 1 && event.button === 0 && !primaryPan ? start : null;
             if (pointers.size > 1) for (const pointer of pointers.values()) pointer.moved = pointer.multi = true;
             const pair = touchPair();
             touchGesture = pair ? { ...pair, roll, zoom, pan: cameraPan } : null;
@@ -2230,7 +2255,7 @@ function startViewer() {
                 tapStart = null;
             }
             if (pointers.size === 1 && pointer.orbit && !pointer.multi && (pointer.moved || !pointer.touch)) {
-                if (pointer.middle && event.ctrlKey) pan(...delta);
+                if (pointer.primaryPan || pointer.middle && event.ctrlKey) pan(...delta);
                 else orbit(...delta);
             } else if (pointer.touch && touchGesture) {
                 const pair = touchPair();
@@ -2253,7 +2278,7 @@ function startViewer() {
                 if (pointers.delete(event.pointerId)) touchGesture = null;
             });
     }
-    byId("viewport").addEventListener("wheel", event => {
+    viewport.addEventListener("wheel", event => {
         if (event.target.closest("#view, #sketch-plane, #plane-targets")) handleViewportScroll(event);
     }, { passive: false });
     document.addEventListener("contextmenu", event => {
