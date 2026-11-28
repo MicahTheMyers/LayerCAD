@@ -1484,6 +1484,25 @@ function startViewer() {
     function startDrawing(tool = shape.value) {
         return switchDrawing(-1,tool);
     }
+    function cancelSketchDrawing() {
+        if (drawingDrag) {
+            const { id, index, before, moving } = drawingDrag;
+            drawingDrag = null;
+            if (moving) setDrawingPoints(index,before);
+            if (drawingCenters.hasPointerCapture(id)) drawingCenters.releasePointerCapture(id);
+            drawSketch();
+            status.textContent = "Drawing move canceled.";
+            return;
+        }
+        if (calibration) {
+            calibration = null;
+            drawSketch();
+            status.textContent = "Reference image calibration canceled.";
+            return;
+        }
+        activateDrawing(activeDrawing);
+        status.textContent = "Drawing canceled. Pick a tool or place a new point.";
+    }
     byId("add-sketch-drawing").onclick = () => startDrawing();
     drawingChoice.onchange = () => switchDrawing(Number(drawingChoice.value));
     const referenceOverlay = byId("reference-overlay");
@@ -1906,8 +1925,10 @@ function startViewer() {
         drawSketch();
     });
     document.addEventListener("keydown", event => {
-        if (event.defaultPrevented || event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+        if (event.defaultPrevented || event.isComposing) return;
         const key = event.key.toLowerCase(), command = event.ctrlKey || event.metaKey;
+        const editable = event.target.closest?.("input, textarea, select, [contenteditable]");
+        if (editable && (key !== "escape" || editor.hidden || editable.matches("select"))) return;
         let action;
         if (command && (key === "z" || key === "y")) {
             const forward = key === "y" || event.shiftKey;
@@ -1924,7 +1945,7 @@ function startViewer() {
             action = shape.value === "Open path" && points.length ? () => startDrawing() :
                 () => byId("finish-sketch").click();
         } else if (key === "escape") {
-            action = () => byId("cancel-sketch").click();
+            action = cancelSketchDrawing;
         }
         if (!action) return;
         event.preventDefault();
