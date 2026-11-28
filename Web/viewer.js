@@ -317,7 +317,7 @@ function startViewer() {
             gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
             gl.depthMask(false);
             if (extrusionPreview.cut) gl.disable(gl.DEPTH_TEST);
-            gl.uniform1f(opacity,0.32);
+            gl.uniform1f(opacity,extrusionPreview.bevel ? 0.65 : 0.32);
             gl.uniform3fv(tint,extrusionPreview.color);
             gl.drawArrays(gl.TRIANGLES,0,extrusionPreview.count);
             if (extrusionPreview.cut) gl.enable(gl.DEPTH_TEST);
@@ -894,7 +894,7 @@ function startViewer() {
                 const data = JSON.parse(tool === "bevel" ?
                     geometryEngine.bevelPreview(json, amount, byId("feature-bevel-style").value === "Rounded") :
                     geometryEngine.holePreview(json, amount));
-                setToolPreview(meshVectors(data.Region), worldPoint(data.Origin), worldPoint(data.End), true);
+                setToolPreview(meshVectors(data.Region), worldPoint(data.Origin), worldPoint(data.End), true, tool === "bevel");
             }
         } catch (error) {
             errorText.textContent = error.message;
@@ -1115,13 +1115,13 @@ function startViewer() {
         }
         redraw();
     }
-    function setToolPreview(triangles, origin, end, cut) {
+    function setToolPreview(triangles, origin, end, cut, bevel = false) {
         let radius = 0;
         for (const triangle of triangles) for (const point of triangle)
             radius = Math.max(radius,Math.hypot(...subtract(point,modelCenter))/modelRadius);
         gl.bindBuffer(gl.ARRAY_BUFFER,previewBuffer);
         gl.bufferData(gl.ARRAY_BUFFER,meshBuffer(triangles,modelCenter,modelRadius),gl.DYNAMIC_DRAW);
-        extrusionPreview = { count: triangles.length*3, radius, origin, end,
+        extrusionPreview = { count: triangles.length*3, radius, origin, end, bevel,
             color: cut ? [1,0.32,0.36] : [0.28,0.95,0.56], cut };
     }
     function drawExtrudeArrow(frame,width,height) {
@@ -1142,6 +1142,7 @@ function startViewer() {
         const a = project(extrusionPreview.origin), b = project(extrusionPreview.end);
         const [x,y] = subtract(b,a), length = Math.hypot(x,y);
         arrow.classList.toggle("cut",extrusionPreview.cut);
+        arrow.classList.toggle("bevel-preview",extrusionPreview.bevel);
         if (length < 2) {
             arrow.setAttribute("d",`M${b[0]-4},${b[1]} a4,4 0 1 0 8,0 a4,4 0 1 0 -8,0`);
             if (!holeOpen()) hit.setAttribute("d",arrow.getAttribute("d"));
