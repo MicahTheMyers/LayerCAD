@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-45">
+<link rel="stylesheet" href="style.css?v=workspace-48">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -68,7 +68,9 @@
   </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option></select></nav>
 <main>
   <div id="workspace">
-  <aside id="parts-panel"><h2><span>Parts</span><button id="toggle-parts" type="button" aria-label="Collapse Parts" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button></h2><div id="parts"></div></aside>
+  <aside id="parts-panel"><h2><span>Parts</span><button id="toggle-parts" type="button" aria-label="Collapse Parts" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button></h2><div id="parts"></div>
+    <details id="feature-history" open><summary>Feature history</summary><ol id="feature-steps"></ol></details>
+  </aside>
   <div id="viewport">
   <div id="view-controls">
     <svg id="view-cube" class="view-cube" viewBox="0 0 88 88" role="group" aria-label="View orientation. Drag to orbit or click a face."></svg>
@@ -191,6 +193,14 @@
     <div><button id="cancel-feature" type="button">Cancel</button><button id="apply-feature" type="submit">Apply</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-10" defer></script><script src="viewer.js?v=workspace-47" defer></script>
+<dialog id="history-dialog" aria-labelledby="history-title">
+  <form id="history-form">
+    <h2 id="history-title">Edit feature</h2>
+    <div id="history-fields"></div>
+    <p id="history-error" role="alert"></p>
+    <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
+  </form>
+</dialog>
+<script src="sketch.js?v=editor-10" defer></script><script src="viewer.js?v=workspace-48" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

@@ -519,8 +519,8 @@ function startViewer() {
                     <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/>
                     <circle cx="12" cy="12" r="2.6"/>${part.Hidden ? '<path d="m3 3 18 18"/>' : ""}</svg>`;
                 visibility.setAttribute("aria-label", (part.Hidden ? "Show " : "Hide ") + part.Name);
-                visibility.onclick = () => changeParts(project.Parts.map((item, i) =>
-                    i === index ? { ...item, Hidden: !item.Hidden } : item));
+                visibility.onclick = () => commitFeature("visibility",part.Hidden ? "Show " + part.Name : "Hide " + part.Name,
+                    { Targets:[part.WebFeatureId],Hidden:!part.Hidden },selected);
                 row.append(pick, visibility);
                 section.append(row);
                 const count = sketchProfiles(part).length;
@@ -565,7 +565,8 @@ function startViewer() {
         byId("hole-pattern").disabled = !solid || !part.Holes?.length;
         byId("undo").disabled = !editor.hidden || !undo.length;
         byId("redo").disabled = !editor.hidden || !redo.length;
-        save.disabled = !project.Parts.length;
+        save.disabled = !project.Parts.length && !project.FeatureHistory?.Steps.length;
+        renderFeatureHistory();
     }
     function loadScene(next) {
         const result = parseProject(next);
@@ -578,10 +579,20 @@ function startViewer() {
         redraw();
         return result;
     }
-    function changeParts(parts, nextSelection = selected, minimumVersion = 11, bed = project.Bed) {
+    function changeParts(parts, nextSelection = selected, minimumVersion = 11, bed = project.Bed, history = null) {
         const before = project;
         try {
-            loadScene({ ...project, Version: Math.max(minimumVersion, project.Version), Parts: parts, Bed: bed });
+            if (parts !== project.Parts && !history) {
+                const step = { Id:crypto.randomUUID(), Type:"capture", Label:"Captured edit" };
+                parts = assignFeatureIds(parts,step.Id);
+                const prior = new Map(project.Parts.map(part => [part.WebFeatureId,part]));
+                step.Input = featureFingerprint(project.Parts);
+                step.Order = parts.map(part => part.WebFeatureId);
+                step.Changes = parts.filter(part => prior.get(part.WebFeatureId) !== part);
+                history = appendFeature(step);
+            }
+            loadScene({ ...project, Version: Math.max(minimumVersion, project.Version), Parts: parts, Bed: bed,
+                FeatureHistory:history ?? project.FeatureHistory });
         } catch (error) {
             status.textContent = error.message;
             return false;
@@ -594,6 +605,311 @@ function startViewer() {
         refreshParts();
         return true;
     }
+    function assignFeatureIds(parts,prefix) {
+        const seen = new Set();
+        return parts.map((part,index) => {
+            const existing = typeof part.WebFeatureId === "string" && part.WebFeatureId;
+            const id = existing && !seen.has(existing) ? existing : prefix + ":" + index;
+            seen.add(id);
+            return id === existing ? part : { ...part,WebFeatureId:id };
+        });
+    }
+    function featureFingerprint(parts) {
+        // Canonical keys keep checkpoints stable after JSON save and reopen.
+        const data = JSON.stringify(parts,(_,value) => value && typeof value === "object" && !Array.isArray(value) ?
+            Object.fromEntries(Object.keys(value).sort().map(key => [key,value[key]])) : value);
+        let first = 2166136261, second = 5381;
+        for (let i = 0; i < data.length; i++) {
+            const code = data.charCodeAt(i);
+            first = Math.imul(first^code,16777619);
+            second = Math.imul(second,33)^code;
+        }
+        return data.length + ":" + first + ":" + second;
+    }
+    function appendFeature(step) {
+        const history = project.FeatureHistory ?? { Schema:1,Base:project.Parts,Steps:[] };
+        return { ...history,Steps:[...history.Steps,step] };
+    }
+    function replayFeatureHistory(history) {
+        let parts = history.Base.slice();
+        for (const [index,step] of history.Steps.entries()) {
+            try { parts = applyHistoryFeature(parts,step); }
+            catch (error) { throw new Error(`Step ${index+1} (${step.Label}) failed. ${error.message}`); }
+        }
+        return parts;
+    }
+    function featureIndex(parts,id) {
+        const index = parts.findIndex(part => part.WebFeatureId === id);
+        if (index < 0) throw new Error("A required sketch or body is missing.");
+        return index;
+    }
+    function applyHistoryFeature(parts,step) {
+        const { Args:args,Type:type } = step;
+        if (type === "capture") {
+            if (featureFingerprint(parts) !== step.Input)
+                throw new Error("This captured operation can't rebuild after an upstream change.");
+            const records = new Map([...parts,...step.Changes].map(part => [part.WebFeatureId,part]));
+            return step.Order.map(id => {
+                if (!records.has(id)) throw new Error("A captured result is missing.");
+                return records.get(id);
+            });
+        }
+        if (type === "primitive") {
+            const { Kind,Width,Depth,Height } = args.Part;
+            const values = Kind === "Cylinder" ? [Width,Height] : [Width,Depth,Height];
+            if (!values.every(value => value >= .01 && value <= 10000) || Kind === "Tube" && Width-Depth < .02)
+                throw new Error("Enter valid dimensions. A tube needs a larger outer diameter.");
+            return [...parts,Kind === "Cylinder" ? { ...args.Part,Depth:Width } : args.Part];
+        }
+        if (type === "sketch") {
+            if (!args.Anchor) return [...parts,args.Part];
+            const { Anchor:anchor,Part:sketch } = args;
+            const face = replayPlanarFace(parts[featureIndex(parts,anchor.Target)],anchor.Point,anchor.Frame);
+            const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
+            return [...parts,{ ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z }];
+        }
+        if (type === "extrude") {
+            let result = [...parts];
+            for (const { Sketch,Profile,Link } of args.Sources) {
+                const index = featureIndex(result,Sketch);
+                const profiles = sketchProfiles(result[index]);
+                if (!profiles.length || Profile >= profiles.length) throw new Error("The selected sketch profile is missing.");
+                if (!result[index].SketchId) result[index] = { ...result[index],SketchId:Link };
+                const body = args.Body ? featureIndex(result,args.Body) : -1;
+                result = extrudeSketch(result,index,args.Distance,args.Operation,body,Profile);
+            }
+            return assignFeatureIds(result,step.Id);
+        }
+        if (type === "face-extrude") {
+            const index = featureIndex(parts,args.Target);
+            const part = parts[index], face = replayPlanarFace(part,args.Point,args.Frame);
+            const source = { ...faceExtrusionSource(face,part),SketchId:step.Id };
+            const bodyIndex = args.Operation === "add" ? index : -1;
+            const extended = bodyIndex >= 0 ? extendRegularBody(part,source,args.Distance) : null;
+            if (extended) return parts.map((item,i) => i === index ? extended : item);
+            const result = extrudeSketch([...parts,source],parts.length,args.Distance,args.Operation,bodyIndex,0)
+                .filter(item => !(item.Kind === "Sketch" && item.SketchId === step.Id))
+                .map(item => item.SketchId === step.Id ? { ...item,SketchId:undefined,SketchProfileIndex:undefined } : item);
+            return assignFeatureIds(result,step.Id);
+        }
+        if (type === "move" || type === "visibility" || type === "delete") {
+            const indices = new Set(args.Targets.map(id => featureIndex(parts,id)));
+            const removedSketches = new Set(parts.filter((part,i) => indices.has(i) &&
+                part.Kind === "Sketch" && part.SketchId).map(part => part.SketchId));
+            return parts.flatMap((part,i) => {
+                if (type === "delete") return indices.has(i) ? [] : [removedSketches.has(part.SketchId) ?
+                    { ...part,SketchId:undefined,SketchProfileIndex:undefined } : part];
+                if (!indices.has(i)) return [part];
+                if (type === "visibility") return [{ ...part,Hidden:args.Hidden }];
+                const [x,y,z] = args.Offset;
+                return [{ ...part,X:part.X+x,Y:part.Y+y,Z:part.Z+z }];
+            });
+        }
+        const index = featureIndex(parts,args.Target), part = parts[index];
+        if (type === "mirror") {
+            const mesh = transformMesh(solidMesh(part),
+                vertex => vertex.map((value,i) => i === args.Axis ? 2*args.Position-value : value),true);
+            return [...parts,{ ...meshBody(part.Name + " mirror",mesh),WebFeatureId:step.Id }];
+        }
+        if (type === "linear-pattern" || type === "circular-pattern") {
+            const { Count:count,Angle:angle,Offset:offset,U:u,V:v } = args;
+            if (!Number.isInteger(count) || count < 1 || count > 40)
+                throw new Error("Enter 1–40 copies.");
+            let copies;
+            if (type === "linear-pattern") {
+                if (!offset.some(Boolean) || ![part.X,part.Y,part.Z].every((value,i) => Math.abs(value+count*offset[i]) <= 10000))
+                    throw new Error("Enter nonzero spacing within the project bounds.");
+                copies = Array.from({ length:count },(_,i) => ({ ...part,
+                    X:part.X+offset[0]*(i+1),Y:part.Y+offset[1]*(i+1),Z:part.Z+offset[2]*(i+1),
+                    SketchId:undefined,SketchProfileIndex:undefined }));
+            } else {
+                if (!angle || Math.abs(angle)*count >= 360)
+                    throw new Error("Enter a nonzero angle spacing spanning less than 360°.");
+                const mesh = solidMesh(part);
+                if (mesh.length*(count+1) > triangleLimit) throw new Error("Reduce the copy count to fit the project.");
+                copies = Array.from({ length:count },(_,i) => {
+                    const radians = angle*(i+1)*Math.PI/180, c = Math.cos(radians), s = Math.sin(radians);
+                    return meshBody(part.Name,transformMesh(mesh,([x,y,z]) =>
+                        [u+(x-u)*c-(y-v)*s,v+(x-u)*s+(y-v)*c,z]));
+                });
+            }
+            return [...parts,...copies.map((item,i) => ({ ...item,Name:`${part.Name} copy ${i+1}`,
+                WebFeatureId:step.Id+":"+i }))];
+        }
+        if (type === "split") {
+            if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
+            const pieces = booleanEngine.split(solidMesh(part),args.Axis,args.Position);
+            if (pieces.some(piece => !piece.length)) throw new Error("Move the plane so it crosses the body.");
+            return parts.flatMap((item,i) => i === index ? pieces.map((mesh,n) =>
+                ({ ...meshBody(`${part.Name} ${n+1}`,mesh),WebFeatureId:step.Id+":"+n })) : [item]);
+        }
+        let updated;
+        let consumed = -1;
+        if (type === "scale") {
+            const factors = args.Factors, pivot = [part.X,part.Y,part.Z];
+            if (!factors.every(value => value >= .001 && value <= 1000))
+                throw new Error("Enter three scale factors between 0.001 and 1000.");
+            updated = meshBody(part.Name,transformMesh(solidMesh(part),vertex =>
+                vertex.map((value,i) => pivot[i]+(value-pivot[i])*factors[i])));
+        } else if (type === "hole-pattern") {
+            updated = patternHoles(part,args);
+        } else if (type === "combine" || type === "shell") {
+            if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
+            let tool;
+            if (type === "combine") {
+                consumed = featureIndex(parts,args.Tool);
+                tool = parts[consumed];
+            } else {
+                const thickness = args.Thickness;
+                if (!canShell(part) || !(thickness >= .01 && thickness < part.Height &&
+                    2*thickness < part.Width && (part.Kind !== "Box" || 2*thickness < part.Depth)))
+                    throw new Error("Reduce the wall thickness so the cavity fits.");
+                tool = { ...part,Width:part.Width-2*thickness,Depth:part.Depth-2*thickness,
+                    Z:part.Z+thickness,Height:part.Height-thickness+1 };
+            }
+            const triangles = booleanEngine.combine(solidMesh(part),solidMesh(tool),type === "shell" ? "subtract" : args.Operation);
+            if (!triangles.length) throw new Error("The operation leaves no solid geometry.");
+            updated = meshBody(part.Name,triangles);
+        } else {
+            updated = applyRecordedTool(type,part,args);
+        }
+        return parts.flatMap((item,i) => i === consumed ? [] : [i === index ?
+            { ...updated,WebFeatureId:part.WebFeatureId } : item]);
+    }
+    function commitFeature(type,label,args,nextSelection,minimumVersion = 11) {
+        const step = { Id:crypto.randomUUID(),Type:type,Label:label,Args:args };
+        if (type === "primitive" || type === "sketch") step.Args.Part = { ...args.Part,WebFeatureId:step.Id };
+        const parts = applyHistoryFeature(project.Parts,step);
+        return changeParts(parts,typeof nextSelection === "function" ? nextSelection(parts) : nextSelection,
+            minimumVersion,project.Bed,appendFeature(step));
+    }
+    function historyFields(step) {
+        const args = step.Args;
+        switch (step.Type) {
+            case "primitive": {
+                const { Part:part } = args;
+                return [
+                    ["Width",part.Kind === "Box" ? "Width" : "Diameter",part.Width],
+                    ...(part.Kind === "Cylinder" ? [] : [["Depth",part.Kind === "Tube" ? "Inner diameter" : "Depth",part.Depth]]),
+                    ["Height","Height",part.Height]
+                ];
+            }
+            case "extrude":
+            case "face-extrude": return [["Distance","Distance",args.Distance],
+                ["Operation","Operation",args.Operation,true,[["add","Add"],["cut","Cut"],["merge","Merge"]]]];
+            case "combine": return [["Operation","Operation",args.Operation,true,
+                [["add","Join"],["subtract","Cut"],["intersect","Intersect"]]]];
+            case "hole": return [
+                ["Amount","Diameter",args.Amount],
+                ...(args.Request.Through ? [] : [["Depth","Depth",args.Request.Depth]]),
+                ...(args.Request.HoleType === "Straight" ? [] : [["SeatDiameter","Opening diameter",args.Request.SeatDiameter],
+                    ["SeatSize",args.Request.HoleType === "Countersink" ? "Included angle (°)" : "Seat depth",
+                        args.Request.SeatSize,args.Request.HoleType === "Countersink"]])
+            ];
+            case "bevel": return [["Amount",args.Rounded ? "Radius" : "Size",args.Amount]];
+            case "thread": return [["Amount","Length (0 for auto)",args.Amount],["Chamfer","Start chamfer",args.Chamfer]];
+            case "shell": return [["Thickness","Wall thickness",args.Thickness]];
+            case "mirror":
+            case "split": return [["Position","Plane position",args.Position]];
+            case "scale": return args.Factors.map((value,i) => [String(i),["X factor","Y factor","Z factor"][i],value,true]);
+            case "linear-pattern": return [["Count","Copies",args.Count,true],
+                ...args.Offset.map((value,i) => [String(i),["X spacing","Y spacing","Z spacing"][i],value])];
+            case "circular-pattern": return [["Count","Copies",args.Count,true],["Angle","Spacing (°)",args.Angle,true],
+                ["U","Center X",args.U],["V","Center Y",args.V]];
+            case "hole-pattern": return [["Count","Instances",args.Count,true],["Angle","Total angle (°)",args.Angle,true],
+                ["U","Center U",args.U],["V","Center V",args.V]];
+            case "move": return args.Offset.map((value,i) => [String(i),["X offset","Y offset","Z offset"][i],value]);
+            default: return [];
+        }
+    }
+    function renderFeatureHistory() {
+        const list = byId("feature-steps");
+        list.replaceChildren();
+        const steps = project.FeatureHistory?.Steps ?? [];
+        for (const [index,step] of steps.entries()) {
+            const row = document.createElement("li");
+            const sketch = step.Type === "sketch" ?
+                project.Parts.findIndex(part => part.WebFeatureId === step.Args.Part.WebFeatureId) : -1;
+            if (historyFields(step).length || sketch >= 0) {
+                const edit = document.createElement("button");
+                edit.type = "button";
+                edit.textContent = step.Label;
+                edit.title = "Edit and rebuild later features";
+                edit.onclick = () => {
+                    if (sketch < 0) editHistoryFeature(index);
+                    else { selectPart(sketch); byId("edit-sketch").click(); }
+                };
+                row.append(edit);
+            } else {
+                row.textContent = step.Label;
+                if (step.Type === "capture") row.title = "This operation was saved as a captured result.";
+            }
+            list.append(row);
+        }
+        byId("feature-history").hidden = !steps.length;
+    }
+    function editHistoryFeature(index) {
+        const dialog = byId("history-dialog");
+        const step = project.FeatureHistory.Steps[index];
+        const fields = byId("history-fields");
+        byId("history-title").textContent = "Edit " + step.Label;
+        byId("history-error").textContent = "";
+        fields.replaceChildren();
+        for (const [key,label,value,unitless,choices] of historyFields(step)) {
+            const row = document.createElement("label");
+            row.textContent = unitless ? label : label + " (" + units + ")";
+            const input = document.createElement(choices ? "select" : "input");
+            input.name = key;
+            if (choices) {
+                for (const [key,label] of choices) input.add(new Option(label,key,key === value,key === value));
+            } else {
+                input.type = "number";
+                input.step = "any";
+                input.required = true;
+                input.defaultValue = unitless ? value : shownLength(value);
+            }
+            row.append(input);
+            fields.append(row);
+        }
+        const before = project;
+        byId("history-form").onsubmit = event => {
+            event.preventDefault();
+            const errorText = byId("history-error");
+            try {
+                if (project !== before) throw new Error("The project changed. Reopen this feature.");
+                const args = structuredClone(step.Args);
+                const inputs = [...fields.querySelectorAll("input,select")];
+                for (const [i,[key,,,unitless,choices]] of historyFields(step).entries()) {
+                    const input = inputs[i];
+                    if (choices) { args[key] = input.value; continue; }
+                    if (input.value === input.defaultValue) continue;
+                    const value = unitless ? input.valueAsNumber : readLength(input);
+                    if (!Number.isFinite(value)) throw new Error("Enter a valid number for each field.");
+                    if (step.Type === "primitive") args.Part[key] = value;
+                    else if (step.Type === "scale") args.Factors[Number(key)] = value;
+                    else if ((step.Type === "move" || step.Type === "linear-pattern") && /^\d$/.test(key)) args.Offset[Number(key)] = value;
+                    else if (step.Type === "hole" && key !== "Amount") args.Request[key] = value;
+                    else args[key] = value;
+                }
+                const history = before.FeatureHistory;
+                const operation = inputs.find(input => input.name === "Operation")?.selectedOptions[0];
+                const label = operation ? step.Label.split(" · ")[0] + " · " + operation.textContent : step.Label;
+                const steps = history.Steps.map((item,i) => i === index ? { ...item,Label:label,Args:args } : item);
+                const parts = replayFeatureHistory({ ...history,Steps:steps });
+                const selectedId = project.Parts[selected]?.WebFeatureId;
+                const nextSelection = parts.findIndex(part => part.WebFeatureId === selectedId);
+                const minimumVersion = step.Type === "thread" && args.Chamfer > 0 ? 23 : before.Version;
+                if (!changeParts(parts,nextSelection,minimumVersion,before.Bed,{ ...history,Steps:steps })) {
+                    errorText.textContent = status.textContent;
+                    return;
+                }
+                dialog.close();
+                status.textContent = `Rebuilt ${steps.length-index} features.`;
+            } catch (error) { errorText.textContent = error.message; }
+        };
+        dialog.showModal();
+    }
+    byId("history-cancel").onclick = () => byId("history-dialog").close();
     function stepHistory(from, to) {
         if (!from.length) return;
         const current = project;
@@ -671,7 +987,7 @@ function startViewer() {
                     if (!triangles?.length) throw new Error("The extrusion must connect to the selected body.");
                     vertices = meshVectors(triangles);
                 }
-                parts[bodyIndex] = meshBody(body.Name, triangles);
+                parts[bodyIndex] = { ...meshBody(body.Name,triangles),WebFeatureId:body.WebFeatureId };
                 return parts;
             }
             return [...parts, ...prisms];
@@ -690,7 +1006,7 @@ function startViewer() {
                 }
                 if (replacement === null) return [part];
                 changed = true;
-                return replacement.length ? [meshBody(part.Name, replacement)] : [];
+                return replacement.length ? [{ ...meshBody(part.Name,replacement),WebFeatureId:part.WebFeatureId }] : [];
             });
             if (!changed) throw new Error("The extrusion does not cut any visible solid.");
             return result;
@@ -728,9 +1044,8 @@ function startViewer() {
         }
         try {
             const part = project.Parts[selected];
-            const mesh = transformMesh(solidMesh(part),
-                vertex => vertex.map((value, i) => i === axis ? 2*offset-value : value), true);
-            changeParts([...project.Parts, meshBody(part.Name + " mirror", mesh)], project.Parts.length);
+            commitFeature("mirror","Mirror · " + part.Name,
+                { Target:part.WebFeatureId,Axis:axis,Position:offset },project.Parts.length);
         } catch (error) { status.textContent = error.message; }
     };
     byId("circular-pattern").onclick = () => {
@@ -744,16 +1059,9 @@ function startViewer() {
             return;
         }
         try {
-            const part = project.Parts[selected], original = solidMesh(part);
-            if (original.length * (count + 1) > triangleLimit)
-                throw new Error("Reduce the copy count to fit the project's triangle limit.");
-            const copies = Array.from({ length: count }, (_, i) => {
-                const radians = angle * (i + 1) * Math.PI / 180;
-                const cos = Math.cos(radians), sin = Math.sin(radians);
-                return meshBody(`${part.Name} copy ${i+1}`, transformMesh(original, ([x,y,z]) =>
-                    [cx + (x-cx)*cos - (y-cy)*sin, cy + (x-cx)*sin + (y-cy)*cos, z]));
-            });
-            changeParts([...project.Parts, ...copies]);
+            const part = project.Parts[selected];
+            commitFeature("circular-pattern","Circular pattern · " + part.Name,
+                { Target:part.WebFeatureId,Count:count,Angle:angle,U:cx,V:cy },selected);
         } catch (error) { status.textContent = error.message; }
     };
     byId("hole-pattern").onclick = () => {
@@ -764,28 +1072,34 @@ function startViewer() {
         if (answer === null) return;
         const fields = answer.split(",").map(Number);
         const [number,count,angle,u,v] = fields;
-        const hole = body.Holes[number-1];
-        if (fields.length !== 5 || !fields.every(Number.isFinite) || !Number.isInteger(number) || !hole ||
-            !Number.isInteger(count) || count < 2 || count > 64 || angle < 0.1 || angle > 360) {
-            status.textContent = "Choose an existing hole, 2–64 instances, and an angle up to 360°.";
+        if (fields.length !== 5 || !fields.every(Number.isFinite)) {
+            status.textContent = "Enter five numeric values.";
             return;
         }
+        try {
+            if (commitFeature("hole-pattern","Hole pattern · " + body.Name,
+                { Target:body.WebFeatureId,Number:number,Count:count,Angle:angle,U:u,V:v },selected,17))
+                status.textContent = `Added ${count-1} patterned holes.`;
+        } catch (error) { status.textContent = error.message; }
+    };
+    function patternHoles(body,{ Number:number,Count:count,Angle:angle,U:u,V:v }) {
+        const hole = body.Holes?.[number-1];
+        if (!Number.isInteger(number) || !hole || !Number.isInteger(count) || count < 2 || count > 64 ||
+            !(angle >= .1 && angle <= 360))
+            throw new Error("Choose an existing hole, 2–64 instances, and an angle up to 360°.");
         const x = hole.Center.X-u, y = hole.Center.Y-v;
-        if (Math.hypot(x,y) < 1e-6) {
-            status.textContent = "Move the pattern center away from the original hole.";
-            return;
-        }
+        if (Math.hypot(x,y) < 1e-6) throw new Error("Move the pattern center away from the original hole.");
         const radians = angle*Math.PI/180/(angle === 360 ? count : count-1);
         const holes = Array.from({length:count-1},(_,i) => {
             const a = radians*(i+1), c = Math.cos(a), s = Math.sin(a);
             return { ...hole, Center:{ X:u+x*c-y*s, Y:v+x*s+y*c } };
         });
         const thread = body.Threads?.find(item => item.Surface === number-1);
-        const replacement = { ...body, Holes:[...body.Holes,...holes], Threads:thread ?
+        const result = { ...body,Holes:[...body.Holes,...holes],Threads:thread ?
             [...body.Threads,...holes.map((_,i) => ({ ...thread, Surface:body.Holes.length+i }))] : body.Threads };
-        if (changeParts(project.Parts.map(part => part === body ? replacement : part),selected,17))
-            status.textContent = `Added ${holes.length} patterned holes.`;
-    };
+        solidMesh(result);
+        return result;
+    }
     byId("split-body").onclick = () => {
         const input = promptLengths("Split plane and position (mm): XY, XZ, or YZ", "XY, 5",[1]);
         if (input === null) return;
@@ -797,11 +1111,9 @@ function startViewer() {
         }
         try {
             const stock = project.Parts[selected];
-            const pieces = booleanEngine.split(solidMesh(stock), axis, Number(distance));
-            if (pieces.some(piece => !piece.length)) throw new Error("Move the plane so it crosses the body.");
-            const parts = [...project.Parts];
-            parts.splice(selected, 1, ...pieces.map((mesh,i) => meshBody(`${stock.Name} ${i+1}`, mesh)));
-            if (changeParts(parts)) status.textContent = "Body split into two pieces.";
+            if (commitFeature("split","Split · " + stock.Name,
+                { Target:stock.WebFeatureId,Axis:axis,Position:Number(distance) },selected))
+                status.textContent = "Body split into two pieces.";
         } catch (error) { status.textContent = error.message; }
     };
     byId("scale-body").onclick = () => {
@@ -813,25 +1125,16 @@ function startViewer() {
             return;
         }
         try {
-            const part = project.Parts[selected], pivot = [part.X, part.Y, part.Z];
-            const triangles = solidMesh(part).map(triangle => {
-                const point = vertex => {
-                    const [X,Y,Z] = vertex.map((value,i) => pivot[i] + (value-pivot[i]) * factors[i]);
-                    return { X,Y,Z };
-                };
-                return { A: point(triangle[0]), B: point(triangle[1]), C: point(triangle[2]) };
-            });
-            changeParts(project.Parts.map(item => item === part ? meshBody(part.Name, triangles) : item));
+            const part = project.Parts[selected];
+            commitFeature("scale","Scale · " + part.Name,{ Target:part.WebFeatureId,Factors:factors },selected);
         } catch (error) { status.textContent = error.message; }
     };
-    function applyBoolean(stock, tool, operation, consumeTool) {
+    function applyBoolean(stock, tool, operation) {
         try {
-            const triangles = booleanEngine.combine(solidMesh(stock), solidMesh(tool), operation);
-            if (!triangles.length) throw new Error("The operation leaves no solid geometry.");
-            const result = meshBody(stock.Name, triangles);
-            const parts = project.Parts.filter(part => !consumeTool || part !== tool)
-                .map(part => part === stock ? result : part);
-            if (changeParts(parts, parts.indexOf(result))) status.textContent = "Solid operation applied.";
+            if (commitFeature("combine","Combine · " + { add:"Join",subtract:"Cut",intersect:"Intersect" }[operation],
+                { Target:stock.WebFeatureId,Tool:tool.WebFeatureId,Operation:operation },
+                parts => parts.findIndex(part => part.WebFeatureId === stock.WebFeatureId)))
+                status.textContent = "Solid operation applied.";
         } catch (error) { status.textContent = error.message || "The selected meshes must be closed solids."; }
     }
     byId("combine").onclick = () => {
@@ -845,7 +1148,7 @@ function startViewer() {
         if (!operation) return;
         const method = new Map([["join","add"],["cut","subtract"],["intersect","intersect"]]).get(operation);
         if (!method) { status.textContent = "Choose Join, Cut, or Intersect."; return; }
-        applyBoolean(stock, tool, method, true);
+        applyBoolean(stock, tool, method);
     };
     byId("shell").onclick = () => {
         const stock = project.Parts[selected];
@@ -857,9 +1160,10 @@ function startViewer() {
             status.textContent = "Reduce the wall thickness so the cavity fits.";
             return;
         }
-        const cavity = { ...stock, Width: stock.Width-2*thickness, Depth: stock.Depth-2*thickness,
-            Z: stock.Z+thickness, Height: stock.Height-thickness+1 };
-        applyBoolean(stock, cavity, "subtract", false);
+        try {
+            if (commitFeature("shell","Shell · " + stock.Name,{ Target:stock.WebFeatureId,Thickness:thickness },selected))
+                status.textContent = "Shell applied.";
+        } catch (error) { status.textContent = error.message; }
     };
     const featureDialog = byId("feature-dialog");
     function makePopupDraggable(panel, container = null) {
@@ -1089,6 +1393,43 @@ function startViewer() {
             Math.max(max,...triangle.map(point => dot(subtract(origin,point),normal))),0) : depth;
         return { Region:region, Origin:xyz(origin), End:xyz(origin.map((value,i) => value-tip*normal[i])) };
     }
+    function replayPlanarFace(part,point,frame) {
+        const u = worldPoint(frame.Horizontal), v = worldPoint(frame.Vertical);
+        const normal = [u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+        const anchor = worldPoint(point), bounds = meshBounds(solidMesh(part));
+        const beyond = dot(normal,subtract(normal.map((value,i) => value > 0 ? bounds.max[i] : bounds.min[i]),anchor))+1;
+        const xyz = ([X,Y,Z]) => ({ X,Y,Z });
+        const face = JSON.parse(geometryEngine.pickFace(JSON.stringify({ Part:part,
+            Origin:xyz(anchor.map((value,i) => value+beyond*normal[i])),Direction:xyz(normal.map(value => -value)) })));
+        if (face && dot(u,worldPoint(face.Frame.Horizontal))*dot(v,worldPoint(face.Frame.Vertical)) -
+            dot(u,worldPoint(face.Frame.Vertical))*dot(v,worldPoint(face.Frame.Horizontal)) > .9999) return face;
+        throw new Error("The recorded point no longer lies on the required face.");
+    }
+    function applyRecordedTool(type,part,args) {
+        if (!geometryEngine) throw new Error("The geometry engine is still loading.");
+        if (type === "thread") return JSON.parse(geometryEngine.thread(JSON.stringify(part),args.Surface,args.Metric,
+            args.Amount,args.Pitch,args.Depth,args.Chamfer,args.Left,args.Reverse));
+        const request = { ...args.Request,Part:part };
+        if (type === "hole") {
+            const face = replayPlanarFace(part,request.Point,request.Frame);
+            request.Point = face.Point;
+            request.Frame = face.Frame;
+            if (part.Kind !== "Mesh") return JSON.parse(geometryEngine.hole(JSON.stringify(request),args.Amount));
+            if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
+            const feature = { part,request,detail:{ face } };
+            meshHolePreview(feature,args.Amount);
+            return meshBody(part.Name,feature.editedMesh);
+        }
+        if (type !== "bevel") throw new Error("Unsupported feature type.");
+        try { return JSON.parse(geometryEngine.bevel(JSON.stringify(request),args.Amount,args.Rounded)); }
+        catch (error) {
+            if (!booleanEngine || !args.Detail) throw error;
+            const { Detail:detail } = args;
+            const edges = booleanEngine.bevelEdges(meshVectors(JSON.parse(geometryEngine.buildPart(JSON.stringify(part)))),
+                detail.Edges,detail.Corner);
+            return meshBody(part.Name,booleanEngine.bevelMesh(edges,args.Amount,args.Rounded,request.BevelAngle ?? 45).triangles);
+        }
+    }
     function updateFeaturePreview() {
         if (!featureDialog.open || activeFeature?.tool === "thread") return true;
         const errorText = byId("feature-error");
@@ -1195,18 +1536,24 @@ function startViewer() {
         const errorText = byId("feature-error");
         try {
             if (project.Parts[index] !== part) throw new Error("The selected body changed. Reopen the tool.");
-            const mesh = activeFeature.beveledMesh ?? activeFeature.editedMesh;
-            const output = mesh ? null : tool === "thread"
-                ? geometryEngine.thread(JSON.stringify(part), Number(featureSurface.value),
-                    customThread() ? "custom" : featureMetric.value, amount,
-                    readLength(byId("feature-pitch")), readLength(byId("feature-depth")),
-                    readLength(byId("feature-chamfer")), byId("thread-left").checked, byId("thread-reverse").checked)
-                : tool === "bevel" ? geometryEngine.bevel(JSON.stringify(activeFeature.bevelRequest ?? request), amount,
-                    byId("feature-bevel-style").value === "Rounded") : geometryEngine.hole(JSON.stringify(request), amount);
-            const updated = output === null ? meshBody(part.Name,mesh) : JSON.parse(output);
-            const version = updated.Threads?.some(thread => thread.StartChamfer > 0) ? 23 :
-                updated.Holes?.some(hole => hole.Seat) ? 19 : tool === "thread" ? 13 : tool === "hole" ? 17 : 18;
-            if (!changeParts(project.Parts.map((item,i) => i === index ? updated : item), index, version)) {
+            const args = { Target:part.WebFeatureId,Amount:amount };
+            if (tool === "thread") Object.assign(args,{ Surface:Number(featureSurface.value),
+                Metric:customThread() ? "custom" : featureMetric.value,Pitch:readLength(byId("feature-pitch")),
+                Depth:readLength(byId("feature-depth")),Chamfer:readLength(byId("feature-chamfer")),
+                Left:byId("thread-left").checked,Reverse:byId("thread-reverse").checked });
+            else {
+                args.Request = { ...(activeFeature.bevelRequest ?? request),Part:undefined };
+                if (tool === "bevel") {
+                    const detail = activeFeature.detail;
+                    const perimeter = byId("bevel-perimeter").checked;
+                    args.Rounded = byId("feature-bevel-style").value === "Rounded";
+                    if (detail) args.Detail = { Edges:perimeter ? worldFaceEdges(detail.face) : detail.edges ?? [],
+                        Corner:!perimeter && detail.kind === "Corner" ? detail.point : null };
+                }
+            }
+            const version = tool === "thread" ? args.Chamfer > 0 ? 23 : 13 :
+                tool === "hole" ? args.Request.HoleType === "Straight" ? 17 : 19 : 18;
+            if (!commitFeature(tool,byId("feature-title").textContent + " · " + part.Name,args,index,version)) {
                 errorText.textContent = status.textContent;
                 return;
             }
@@ -1307,8 +1654,8 @@ function startViewer() {
         }
         const Kind = types[kind], Width = dimensions[0], Height = dimensions.at(-1);
         const Depth = kind === "cylinder" ? Width : dimensions[1];
-        changeParts([...project.Parts, { Kind, Width, Depth, Height, X: 0, Y: 0, Z: 0,
-            Name: `${Kind} ${project.Parts.length + 1}` }], project.Parts.length);
+        const part = { Kind,Width,Depth,Height,X:0,Y:0,Z:0,Name:`${Kind} ${project.Parts.length+1}` };
+        commitFeature("primitive",part.Name,{ Part:part },project.Parts.length);
     };
     byId("pattern").onclick = () => {
         const source = project.Parts[selected];
@@ -1322,10 +1669,10 @@ function startViewer() {
             status.textContent = "Enter 1–40 copies and a nonzero spacing within the project bounds.";
             return;
         }
-        const copies = Array.from({ length: count }, (_, i) => ({ ...source,
-            X: source.X+x*(i+1), Y: source.Y+y*(i+1), Z: source.Z+z*(i+1),
-            Name: `${source.Name} copy ${i+1}`, SketchId: undefined, SketchProfileIndex: undefined }));
-        changeParts([...project.Parts, ...copies]);
+        try {
+            commitFeature("linear-pattern","Linear pattern · " + source.Name,
+                { Target:source.WebFeatureId,Count:count,Offset:[x,y,z] },selected);
+        } catch (error) { status.textContent = error.message; }
     };
     const extrudePanel = byId("build-extrude");
     makePopupDraggable(extrudePanel, byId("viewport"));
@@ -1487,8 +1834,9 @@ function startViewer() {
         }
         if (next !== first || edges.size || profile.length < 3)
             throw new Error("Choose a face with one closed boundary.");
-        return { ...face.Center, Kind: "Sketch", Name: part.Name + " · planar face",
-            Width: 0, Depth: 0, Height: 0, Profile: profile, FaceFrame: face.Frame, SketchId: crypto.randomUUID() };
+        return { ...face.Center, Kind:"Sketch", Name:part.Name + " · planar face",
+            Width:0,Depth:0,Height:0,Profile:profile,FaceFrame:face.Frame,SketchId:crypto.randomUUID(),
+            Anchor:{ Point:face.Point,Frame:face.Frame } };
     }
     function extendRegularBody(body, source, amount) {
         if (!(amount >= 0.01 && amount <= 10000) || body.Bevel || body.BevelCuts?.length ||
@@ -1628,10 +1976,7 @@ function startViewer() {
             const operation = byId("build-extrude-operation").value.toLowerCase();
             const batch = batchExtrudeSources();
             if (batch.length) {
-                let parts = [...project.Parts];
-                for (const { part,profileIndex } of batch)
-                    parts = extrudeSketch(parts,parts.indexOf(part),distance,operation,-1,profileIndex);
-                if (!changeParts(parts,operation === "cut" ? -1 : parts.length-1)) {
+                if (!commitSketchExtrusion(batch,distance,operation)) {
                     errorText.textContent = status.textContent;
                     return;
                 }
@@ -1641,18 +1986,20 @@ function startViewer() {
             }
             const target = buildExtrudeSource();
             if (!target) throw new Error("Select a closed drawing or a planar face.");
-            const { part: source, profileIndex } = target;
-            const initial = [...project.Parts];
-            const index = extrudeFace ? initial.push(source) - 1 : selected;
-            const bodyIndex = extrudeFace && operation === "add" ? selected : -1;
-            const extended = bodyIndex >= 0 ? extendRegularBody(initial[bodyIndex],source,distance) : null;
-            if (extended) initial[bodyIndex] = extended;
-            let parts = extended ? initial : extrudeSketch(initial, index, distance, operation, bodyIndex, profileIndex);
-            if (extrudeFace) {
-                parts = parts.filter(part => !(part.Kind === "Sketch" && part.SketchId === source.SketchId))
-                    .map(part => part.SketchId === source.SketchId ? { ...part, SketchId: undefined } : part);
+            if (!extrudeFace) {
+                if (!commitSketchExtrusion([target],distance,operation)) {
+                    errorText.textContent = status.textContent;
+                    return;
+                }
+                closeExtrude();
+                status.textContent = `Extruded ${shownLength(distance)} ${units} · ${operation}`;
+                return;
             }
-            if (!changeParts(parts, bodyIndex >= 0 ? bodyIndex : operation === "cut" ? parts.indexOf(source) : parts.length - 1)) {
+            const body = project.Parts[selected];
+            const label = "Face extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation];
+            if (!commitFeature("face-extrude",label,{ ...extrudeFace.Anchor,Target:body.WebFeatureId,
+                Distance:distance,Operation:operation },parts => operation === "merge" ? parts.length-1 :
+                    parts.findIndex(part => part.WebFeatureId === body.WebFeatureId))) {
                 errorText.textContent = status.textContent;
                 return;
             }
@@ -1660,6 +2007,14 @@ function startViewer() {
             status.textContent = `Extruded ${shownLength(distance)} ${units} · ${operation}`;
         } catch (error) { errorText.textContent = error.message; }
     };
+    function commitSketchExtrusion(sources,distance,operation) {
+        const list = sources.map(({part,profileIndex}) => ({
+            Sketch:part.WebFeatureId,Profile:profileIndex,Link:part.SketchId ?? crypto.randomUUID()
+        }));
+        const label = "Extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation];
+        return commitFeature("extrude",label,{ Sources:list,Distance:distance,Operation:operation },
+            parts => operation === "cut" ? parts.findIndex(part => part.WebFeatureId === list[0].Sketch) : parts.length-1);
+    }
     byId("move-part").onclick = () => {
         const indices = selectedParts.size ? selectedParts : new Set([selected]);
         const value = promptLengths("Move by X, Y, Z (mm)", "0, 0, 0");
@@ -1667,16 +2022,13 @@ function startViewer() {
         if (!offsets || offsets.length !== 3 || !offsets.every(Number.isFinite)) return;
         const links = new Set([...indices].map(index => project.Parts[index])
             .filter(item => item?.Kind === "Sketch" && item.SketchId).map(item => item.SketchId));
-        changeParts(project.Parts.map((item,index) => indices.has(index) || links.has(item.SketchId)
-            ? { ...item, X: item.X + offsets[0], Y: item.Y + offsets[1], Z: item.Z + offsets[2] } : item));
+        const targets = project.Parts.filter((item,index) => indices.has(index) || links.has(item.SketchId));
+        commitFeature("move","Move",{ Targets:targets.map(item => item.WebFeatureId),Offset:offsets },selected);
     };
     byId("remove-part").onclick = () => {
         const indices = selectedParts.size ? selectedParts : new Set([selected]);
-        const links = new Set([...indices].map(index => project.Parts[index])
-            .filter(item => item?.Kind === "Sketch" && item.SketchId).map(item => item.SketchId));
-        changeParts(project.Parts.filter((_,index) => !indices.has(index)).map(part =>
-            links.has(part.SketchId)
-                ? { ...part, SketchId: undefined, SketchProfileIndex: undefined } : part), -1);
+        const targets = project.Parts.filter((_,index) => indices.has(index));
+        commitFeature("delete","Delete",{ Targets:targets.map(part => part.WebFeatureId) },-1);
     };
     const editor = document.querySelector("#sketch");
     const plane = document.querySelector("#sketch-plane");
@@ -2774,12 +3126,62 @@ function startViewer() {
                 }
             }
             const operation = byId("sketch-extrude-operation").value.toLowerCase();
+            const version = reference ? 22 : constraints.some(Boolean) ? 21 : dimensions.some(Boolean) ? 20 :
+                paths.length ? 17 : profiles.length > 1 ? 14 : 11;
             const bodyIndex = faceSketch?.Owner && operation === "add" ? list.indexOf(faceSketch.Owner) : -1;
+            let history = project.FeatureHistory;
+            if (editing < 0) {
+                const id = crypto.randomUUID();
+                const part = { ...list[index],WebFeatureId:id };
+                const anchor = faceSketch ? { Target:faceSketch.Owner.WebFeatureId,Point:faceSketch.Point,Frame:faceSketch.Frame } : null;
+                const sketchStep = { Id:id,Type:"sketch",Label:part.Name,Args:{ Part:part,Anchor:anchor } };
+                history = appendFeature(sketchStep);
+                let parts = applyHistoryFeature(project.Parts,sketchStep);
+                if (extrude) {
+                    const step = { Id:crypto.randomUUID(),Type:"extrude",
+                        Label:"Extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation],
+                        Args:{ Sources:[{ Sketch:id,Profile:-1,Link:link }],Distance:height,Operation:operation,
+                            Body:bodyIndex >= 0 ? list[bodyIndex].WebFeatureId : undefined } };
+                    parts = applyHistoryFeature(parts,step);
+                    history.Steps.push(step);
+                }
+                const nextSelection = extrude && bodyIndex >= 0 ? bodyIndex :
+                    extrude && operation !== "cut" ? parts.length-1 : index;
+                if (!changeParts(parts,nextSelection,version,project.Bed,history)) return;
+                showSketch(false);
+                status.textContent = extrude ? "Extrusion added to feature history." : "Sketch saved.";
+                return;
+            }
+            const recorded = history?.Steps.findIndex(step => step.Type === "sketch" &&
+                step.Args.Part.WebFeatureId === previous?.WebFeatureId) ?? -1;
+            if (recorded >= 0 && !extrude) {
+                const steps = history.Steps.map((step,i) => {
+                    if (i === recorded) {
+                        const part = { ...list[index],Hidden:step.Args.Part.Hidden };
+                        // Editing the drawing keeps the original attachment coordinates.
+                        const { X,Y,Z } = step.Args.Part;
+                        return { ...step,Args:{ ...step.Args,Part:{ ...part,X,Y,Z } } };
+                    }
+                    if (i <= recorded || step.Type !== "extrude") return step;
+                    return { ...step,Args:{ ...step.Args,Sources:step.Args.Sources.map(source => {
+                        if (source.Sketch !== previous.WebFeatureId || source.Profile < 0) return source;
+                        const profile = closed.findIndex(drawing => drawing.originalProfile === source.Profile);
+                        if (profile < 0) throw new Error(`The profile used by ${step.Label} was removed.`);
+                        return { ...source,Profile:profile };
+                    }) } };
+                });
+                history = { ...history,Steps:steps };
+                const rebuilt = replayFeatureHistory(history);
+                if (!changeParts(rebuilt,rebuilt.findIndex(part => part.WebFeatureId === previous.WebFeatureId),
+                    version,project.Bed,history)) return;
+                showSketch(false);
+                status.textContent = "Sketch saved and later features rebuilt.";
+                return;
+            }
             const parts = extrude ? extrudeSketch(list, index, height, operation, bodyIndex) : list;
             if (!changeParts(parts, extrude && bodyIndex >= 0 ? bodyIndex :
                 !extrude || operation === "cut" ? parts.indexOf(list[index]) : parts.length - 1,
-                reference ? 22 : constraints.some(Boolean) ? 21 : dimensions.some(Boolean) ? 20 :
-                    paths.length ? 17 : profiles.length > 1 ? 14 : 11)) return;
+                version)) return;
             showSketch(false);
             status.textContent = extrude ? `Extruded ${shownLength(height)} ${units} · Drag to orbit · Pinch or scroll to zoom` : "Sketch saved.";
         } catch (error) {
@@ -2804,8 +3206,7 @@ function startViewer() {
         if (!part || part.Hidden || part.Kind === "Sketch") return;
         const base = meshBounds(solidMesh(part)).min[2];
         if (Math.abs(base) < 1e-8) return;
-        changeParts(project.Parts.map(item => item === part ?
-            { ...part, Z:part.Z-base } : item));
+        commitFeature("move","Drop to Bed",{ Targets:[part.WebFeatureId],Offset:[0,0,-base] },selected);
     };
     save.addEventListener("click", () => {
         if (project) download(new Blob([JSON.stringify(project)], { type: "application/json" }), "LayerCAD-model.layercad");
@@ -2939,6 +3340,10 @@ function startViewer() {
                     const point = ([X,Y,Z]) => ({X,Y,Z});
                     return { A: point(a), B: point(b), C: point(c) };
                 }) } }] };
+            project = { ...project,Parts:assignFeatureIds(project.Parts,crypto.randomUUID()) };
+            const history = project.FeatureHistory;
+            if (history && (history.Schema !== 1 || !Array.isArray(history.Base) || !Array.isArray(history.Steps)))
+                project.FeatureHistory = undefined;
             selected = -1;
             selectedParts.clear();
             undo.length = redo.length = 0;
