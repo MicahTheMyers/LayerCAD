@@ -38,14 +38,15 @@ export function offsetSketchProfile(outline, distance) {
     }
 }
 
-function toSolid(triangles) {
+function toSolid(triangles, recenter = false) {
     const coordinates = [], indices = [], vertices = new Map();
+    const reference = recenter ? triangles[0]?.[0] : null;
     for (const triangle of triangles) {
         const face = triangle.map(point => {
             const key = point.map(value => Math.round(value * 1e9)).join(",");
             if (!vertices.has(key)) {
                 vertices.set(key, coordinates.length / 3);
-                coordinates.push(...point);
+                coordinates.push(...(reference ? point.map((value,i) => value-reference[i]) : point));
             }
             return vertices.get(key);
         });
@@ -76,6 +77,17 @@ function read(solid) {
         };
         return { A: point(0), B: point(1), C: point(2) };
     });
+}
+
+export function solidVolume(triangles) {
+    const solid = toSolid(triangles,true);
+    try {
+        if (solid.status() !== "NoError" || solid.isEmpty()) return null;
+        const volume = solid.volume();
+        return Number.isFinite(volume) && volume > 0 ? volume : null;
+    } finally {
+        solid.delete();
+    }
 }
 
 export function combine(stock, tool, operation) {

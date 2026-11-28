@@ -364,6 +364,7 @@ function startViewer() {
     const selectedParts = new Set();
     let measurement = null, areaSelection = null, selectionMode = "window", partBounds = [];
     let selectionReadout = null;
+    const objectVolumes = new Map();
     let measurementGeometry;
     let copiedParts = [];
     const undo = [], redo = [];
@@ -386,10 +387,13 @@ function startViewer() {
     }
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=9").then(module => {
+    import("./boolean.mjs?v=10").then(module => {
         booleanEngine = module;
+        if (selectionReadout?.objectIndex !== undefined) setSelectionReadout();
         refreshParts();
     }).catch(() => {
+        booleanEngine = null;
+        if (selectionReadout?.objectIndex !== undefined) setSelectionReadout();
         status.textContent = "The solid boolean engine could not load.";
     });
     const modeling = byId("model-tool");
@@ -440,6 +444,7 @@ function startViewer() {
     if (gl.getError() !== gl.NO_ERROR) throw new Error("The model exceeds available graphics memory.");
     vertexCount = data.length / 6;
         sceneTriangles = triangles;
+        objectVolumes.clear();
         measurementGeometry = null;
         if (measurement) measurement = {};
         setSelectionReadout(null);
@@ -585,6 +590,7 @@ function startViewer() {
         if (undo.length > 24) undo.shift();
         redo.length = 0;
         selected = nextSelection;
+        showWholeObjectReadout();
         refreshParts();
         return true;
     }
@@ -622,7 +628,6 @@ function startViewer() {
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
     const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
     function selectPart(index,drawing = -1, toggle = false) {
-        setSelectionReadout(null);
         extrudeFace = selectedDetail = null;
         if (toggle) {
             if (!selectedParts.size && selected >= 0) selectedParts.add(selected);
@@ -635,6 +640,7 @@ function startViewer() {
             selected = index;
             selectedDrawing = drawing;
         }
+        showWholeObjectReadout();
         refreshParts();
     }
     function extrudeSketch(parts, sketchIndex, distance, operation, bodyIndex = -1, profileIndex = -1) {
@@ -2679,12 +2685,12 @@ function startViewer() {
                 (forward ? "redo-point" : "undo-point")).click();
         } else if (editor.hidden) {
             if (command && key === "a") action = () => {
-                setSelectionReadout(null);
                 selectedParts.clear();
                 project.Parts.forEach((part,index) => { if (!part.Hidden) selectedParts.add(index); });
                 selected = [...selectedParts].at(-1) ?? -1;
                 selectedDrawing = -1;
                 selectedDetail = extrudeFace = null;
+                showWholeObjectReadout();
                 refreshParts();
             };
             if (command && key === "c") action = () => {
@@ -3141,11 +3147,37 @@ function startViewer() {
         // The face boundary is oriented: inner rims subtract from the outer loop.
         return Math.abs(face.Guide.reduce((sum,[a,b]) => sum+a.X*b.Y-a.Y*b.X,0))/2;
     }
+    function showWholeObjectReadout() {
+        const part = project.Parts[selected];
+        const whole = editor.hidden && selectedParts.size <= 1 && selectedDrawing < 0 &&
+            part && !part.Hidden && part.Kind !== "Sketch";
+        setSelectionReadout(whole ? { objectIndex:selected } : null);
+    }
     function setSelectionReadout(value = selectionReadout) {
         selectionReadout = value;
         const output = byId("selection-readout");
         output.hidden = !value;
         if (!value) return;
+        if (value.objectIndex !== undefined) {
+            if (!booleanEngine) {
+                output.textContent = booleanEngine === undefined ? "Calculating volume…" : "Volume unavailable";
+                return;
+            }
+            const index = value.objectIndex;
+            if (!objectVolumes.has(index)) {
+                let volume = null;
+                const [start,end] = partRanges[index] ?? [0,0];
+                if (end > start && end*3 <= solidVertexCount) {
+                    try { volume = booleanEngine.solidVolume(sceneTriangles.slice(start,end)); }
+                    catch { /* Invalid mesh; keep the volume unavailable. */ }
+                }
+                objectVolumes.set(index,volume);
+            }
+            const volume = objectVolumes.get(index);
+            output.textContent = volume === null ? "Volume unavailable for this mesh" :
+                `Volume ${(volume/unitScale()**3).toFixed(2)} ${units}³`;
+            return;
+        }
         if (value.area !== undefined) {
             output.textContent = `Face area ${(value.area/unitScale()**2).toFixed(2)} ${units}²`;
             return;
@@ -3255,7 +3287,6 @@ function startViewer() {
         return [start,[end[0],start[1]],end,[start[0],end[1]]];
     }
     function completeAreaSelection(drag) {
-        setSelectionReadout(null);
         const view = canvas.getBoundingClientRect();
         const projectPoint = screenProjector(cameraFrame(),view.width,view.height);
         const path = drag.path;
@@ -3289,6 +3320,7 @@ function startViewer() {
         selected = [...selectedParts].at(-1) ?? -1;
         selectedDrawing = -1;
         selectedDetail = extrudeFace = null;
+        showWholeObjectReadout();
         status.textContent = `${selectedParts.size} items selected.`;
         refreshParts();
     }
@@ -3357,12 +3389,17 @@ function startViewer() {
                     if (pick >= 0) selectPart(pick,-1,true);
                     return;
                 }
+                if (event.detail === 2 && selected >= 0 && extrudePanel.hidden && !featureDialog.open) {
+                    selectPart(selected,selectedDrawing);
+                    return;
+                }
                 selectedParts.clear();
                 refreshParts();
                 if (selected < 0 || project.Parts[selected].Kind === "Sketch") return;
             }
             if (!geometryEngine) {
                 if (!extrudePanel.hidden || pickingFace) throw new Error("Face picking requires the advanced geometry engine.");
+                if (!hitEdge) showWholeObjectReadout();
                 return;
             }
             let face = null;
@@ -3378,7 +3415,7 @@ function startViewer() {
                         if (!hitEdge && selectedDetail.kind === "Face") setSelectionReadout({ area:planarFaceArea(face) });
                         status.textContent = `${selectedDetail.kind} selected · ${project.Parts[selected].Name}`;
                         redraw();
-                    }
+                    } else if (!hitEdge) showWholeObjectReadout();
                     return;
                 }
                 if (!face) throw new Error("Select a planar face or a closed sketch.");
