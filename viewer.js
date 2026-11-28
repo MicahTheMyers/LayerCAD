@@ -356,7 +356,7 @@ function startViewer() {
     const byId = id => document.getElementById(id);
     const save = document.querySelector("#save");
     let booleanEngine;
-    import("./boolean.mjs?v=4").then(module => {
+    import("./boolean.mjs?v=5").then(module => {
         booleanEngine = module;
         refreshParts();
     }).catch(() => {
@@ -1492,6 +1492,42 @@ function startViewer() {
         if (result.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
         return result;
     }
+    function joinNewDrawing(next, onlyIfClosed = false) {
+        if (activeDrawing >= 0 || !points.length) return next;
+        const index = next.length-1, drawing = next[index];
+        if (drawing.rules.length) return next;
+        let joined = drawing.points, used = new Set([index]), open = drawing.open;
+        if (open) {
+            const path = stitchSketchPath(joined,next,index);
+            if (path.used.size < 2 || onlyIfClosed && !path.closed) return next;
+            ({ points:joined, used } = path);
+            open = !path.closed;
+        }
+        if (!open) joined = drawing.open ? joined : drawing.outline.map(({X,Y}) => [X,Y]);
+        if (!open && booleanEngine) {
+            // Restart after each join so a bridge can connect several profiles.
+            for (let i = 0; i < index; i++) {
+                const other = next[i];
+                if (used.has(i) || other.open || other.rules.length) continue;
+                const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
+                if (!merged || merged.length > 256) continue;
+                joined = merged;
+                used.add(i);
+                i = -1;
+            }
+        }
+        if (used.size < 2 || joined.length > 256) return next;
+        if (!open) {
+            try { extrudeProfile(joined,1); }
+            catch { return next; }
+        }
+        const first = Math.min(...used);
+        const originalProfile = next.find((item,i) => used.has(i) && item.originalProfile !== undefined)?.originalProfile;
+        return next.flatMap((item,i) => i === first ? [{
+            open, points:joined, outline:joined.map(([X,Y]) => ({X,Y})),
+            shape:open ? "Open path" : "Polygon", rules:[], originalProfile
+        }] : used.has(i) ? [] : [item]);
+    }
     function activateDrawing(index, tool = shape.value) {
         drawingMove = null;
         activeDrawing = index;
@@ -1502,12 +1538,19 @@ function startViewer() {
         redoPoints.length = 0;
         drawSketch();
     }
-    function switchDrawing(index, tool, closePolyline = false) {
+    function switchDrawing(index, tool, closePolyline = false, onlyIfJoined = false) {
         try {
             const next = allDrawings(closePolyline);
-            drawings.splice(0,drawings.length,...next);
-            activateDrawing(index,tool);
-            sketchHint();
+            const joined = joinNewDrawing(next,onlyIfJoined);
+            if (onlyIfJoined && joined === next) return false;
+            if (joined !== next) {
+                topologyUndo.push(next);
+                topologyRedo.length = 0;
+            }
+            drawings.splice(0,drawings.length,...joined);
+            activateDrawing(index < 0 ? -1 : joined.indexOf(next[index]),tool);
+            if (joined === next) sketchHint();
+            else status.textContent = "Connected drawings combined.";
             return true;
         } catch (error) {
             drawingChoice.value = String(activeDrawing);
@@ -2130,6 +2173,8 @@ function startViewer() {
         topologyRedo.length = 0;
         drawingMove = null;
         points.push(next);
+        if (activeDrawing < 0 && (shape.value === "Open path" && points.length >= 2 ||
+            twoPointShape() && points.length === 2) && switchDrawing(-1,shape.value,false,true)) return;
         drawSketch();
     }
     const vertexInput = () => ["vertex-x", "vertex-y"].map(id => byId(id).valueAsNumber);
@@ -2216,7 +2261,7 @@ function startViewer() {
     function finishSketch(extrude) {
         try {
             const height = document.querySelector("#height").valueAsNumber;
-            const drawingsToSave = allDrawings();
+            const drawingsToSave = joinNewDrawing(allDrawings());
             if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
             const closed = drawingsToSave.filter(drawing => !drawing.open);
             const paths = drawingsToSave.filter(drawing => drawing.open);
