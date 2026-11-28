@@ -161,6 +161,7 @@ main { border: 0; }
 #extrude-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #extrude-arrow { fill: none; stroke: #83ffc1; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
 #extrude-arrow.cut { stroke: #ff9298; }
+#extrude-arrow.bevel-preview { stroke: #ffd9d9; stroke-width: 4; filter: drop-shadow(0 1px 2px #450c12); }
 .drawing-row { display: block; width: calc(100% - 20px); margin: 2px 5px 2px 15px; text-align: left; min-height: 28px; padding: 3px 6px; background: transparent; border-color: transparent; font-size: 12px; }
 .drawing-row[aria-pressed=true] { background: #533b2b; border-color: #ce925d; }
 #feature-dialog.with-preview { position: fixed; inset: 205px 18px auto auto; margin: 0; max-height: calc(100dvh - 220px); overflow: auto; }
