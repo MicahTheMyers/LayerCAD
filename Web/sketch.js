@@ -347,6 +347,89 @@ function stitchSketchPath(points, drawings, start, protectedDrawing = () => fals
     return { points:closed ? path.slice(0,-1) : path, used, closed };
 }
 
+function closedSketchLoops(paths) {
+    const vertices = [], bins = new Map();
+    const tolerance = 1e-7;
+    function vertexAt(point) {
+        const [x,y] = point.map(value => Math.floor(value/tolerance));
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+            const existing = bins.get(`${x+dx},${y+dy}`)?.find(({ position }) =>
+                Math.hypot(position[0]-point[0],position[1]-point[1]) <= tolerance);
+            if (existing) return existing;
+        }
+        const vertex = { position:point, outgoing:[] };
+        const key = `${x},${y}`;
+        if (!bins.has(key)) bins.set(key,[]);
+        bins.get(key).push(vertex);
+        vertices.push(vertex);
+        return vertex;
+    }
+    function connect(points,key,segment,curved) {
+        const start = vertexAt(points[0]), end = vertexAt(points.at(-1));
+        if (start === end && points.length === 2) return;
+        points[0] = start.position;
+        points[points.length-1] = end.position;
+        const edge = { key,segment,curved };
+        const forward = { edge,points,end };
+        const reverse = { edge,points:points.slice().reverse(),end:start,reverse:forward };
+        forward.reverse = reverse;
+        start.outgoing.push(forward);
+        end.outgoing.push(reverse);
+    }
+    for (const { key,outline,shape } of paths) {
+        if (outline.length < 2) continue;
+        const points = outline.map(({X,Y}) => [X,Y]);
+        if (shape === "Arc") connect(points,key,0,true);
+        else for (let i = 0; i+1 < points.length; i++) connect(points.slice(i,i+2),key,i,false);
+    }
+    // Remove dangling paths before tracing faces, so a spur cannot spoil an otherwise closed loop.
+    const leaves = vertices.filter(vertex => vertex.outgoing.length === 1);
+    for (const vertex of leaves) {
+        if (vertex.outgoing.length !== 1) continue;
+        const side = vertex.outgoing.pop(), adjacent = side.end.outgoing;
+        adjacent.splice(adjacent.indexOf(side.reverse),1);
+        if (adjacent.length === 1) leaves.push(side.end);
+    }
+    const angle = ({ points:[a,b] }) => Math.atan2(b[1]-a[1],b[0]-a[0]);
+    for (const { outgoing } of vertices) outgoing.sort((a,b) => angle(a)-angle(b));
+    const visited = new Set(), loops = [];
+    for (const { outgoing } of vertices) for (const first of outgoing) {
+        if (visited.has(first)) continue;
+        const sides = [];
+        let side = first;
+        // Walk the face on the left of each directed path. The outside winds clockwise.
+        while (!visited.has(side)) {
+            visited.add(side);
+            sides.push(side);
+            const next = side.end.outgoing;
+            side = next.at(next.indexOf(side.reverse)-1);
+        }
+        const edges = new Set(sides.map(side => side.edge));
+        if (side !== first || edges.size !== sides.length) continue;
+        const vertexLimit = 256;
+        const count = sides.reduce((sum,side) => sum+side.points.length-1,0);
+        const minimum = ({ points,edge }) => edge.curved ? Math.min(2,points.length-1) : points.length-1;
+        const required = sides.reduce((sum,side) => sum+minimum(side),0);
+        if (count < 3 || required > vertexLimit) continue;
+        const scale = count > vertexLimit ? (vertexLimit-required)/(count-required) : 1;
+        const points = sides.flatMap(side => {
+            const segments = side.points.length-1, base = minimum(side);
+            const samples = base+Math.floor((segments-base)*scale);
+            return Array.from({ length:samples },(_,i) => side.points[Math.round(i*segments/samples)]);
+        });
+        const area = points.reduce((sum,[x,y],i) => {
+            const [u,v] = points[(i+1)%points.length];
+            return sum+x*v-y*u;
+        },0);
+        if (area <= tolerance) continue;
+        try { extrudeProfile(points,1); }
+        catch { continue; }
+        const signature = [...edges].map(({key,segment}) => JSON.stringify([key,segment])).sort();
+        loops.push({ points,keys:[...new Set(sides.map(side => side.edge.key))].sort(),signature });
+    }
+    return loops;
+}
+
 function trimSketchSegment(drawings, drawingIndex, edge, position) {
     const drawing = drawings[drawingIndex], loop = drawing.points;
     const count = loop.length - (drawing.open ? 1 : 0);
@@ -411,4 +494,4 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     return { removed,pieces,shared };
 }
 
-if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,stitchSketchPath,trimSketchSegment};
+if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,stitchSketchPath,closedSketchLoops,trimSketchSegment};
