@@ -117,7 +117,7 @@ main { border: 0; }
   #sketch-plane { max-width: 88%; }
 }
 .ribbon-icon svg { width: 27px; height: 27px; }
-.ribbon-icon.history-button { display: inline-flex; align-items: center; gap: 4px; width: auto; white-space: nowrap; }
+.ribbon-icon.history-button { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; width: auto; min-width: 42px; height: auto; min-height: 38px; white-space: nowrap; }
 .history-button svg { width: 18px; height: 18px; flex: none; }
 .settings summary svg { width: 23px; height: 23px; display: block; }
 .view-cube { display: block; width: 74px; height: 74px; overflow: visible; cursor: grab; touch-action: none; user-select: none; }
