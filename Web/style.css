@@ -197,6 +197,14 @@ main { border: 0; }
 #sketch-dimensions path { stroke: #b7d4ee; stroke-width: .45; fill: none; pointer-events: none; }
 #sketch-dimensions text { fill: #e3efff; stroke: #101a28; stroke-width: .75; paint-order: stroke fill; cursor: text; }
 #inline-dimension { position: fixed; z-index: 10; width: 86px; padding: 4px; color: #eef6ff; background: #18273a; border: 1px solid #80bcfb; }
+#placement-dimensions { position: absolute; bottom: 16px; right: 16px; z-index: 4; display: flex; align-items: end; flex-wrap: wrap; gap: 8px; padding: 8px; color: var(--text); background: #152235; border: 1px solid #39506c; border-radius: 6px; }
+#placement-dimensions label { display: grid; gap: 3px; }
+#placement-dimensions input { width: 88px; color: #eef6ff; background: #101a29; border: 1px solid #526981; border-radius: 4px; padding: 4px; }
+#placement-dimensions input[data-locked] { border-color: #66d5bd; }
+#placement-dimensions > span { align-self: center; color: #a9bfd9; }
+@media (max-width: 600px) {
+    #placement-dimensions { bottom: 8px; right: 8px; }
+}
 #feature-error { margin: 0; color: #ffb2b2; }
 #feature-error:empty { display: none; }
 #sketch-drawings polygon, #sketch-drawings polyline { stroke: #74b9df; stroke-width: .6; fill: none; pointer-events: none; }

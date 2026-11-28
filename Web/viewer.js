@@ -2272,16 +2272,77 @@ function startViewer() {
             if (startDrawing(button.dataset.shape)) setSketchModify(null);
         }
     };
-    const twoPointShape = () => ["Rectangle", "Circle", "Triangle", "Ellipse", "Hexagon"].includes(shape.value);
+    const twoPointShape = () => ["Line", "Rectangle", "Circle", "Triangle", "Ellipse", "Hexagon"].includes(shape.value);
+    const straightPath = tool => tool === "Line" || tool === "Open path";
     const threePointShape = () => ["Arc","Three-point circle","Three-point rectangle","Slot"].includes(shape.value);
     const shapePointCount = () => threePointShape() ? 3 : twoPointShape() ? 2 : 0;
     const requiresBothAxes = () => ["Rectangle", "Triangle", "Ellipse"].includes(shape.value);
     const undoPoint = document.querySelector("#undo-point");
     const drawingChoice = byId("sketch-drawing-choice");
+    const placement = byId("placement-dimensions");
+    const placementFields = [...placement.querySelectorAll("input")];
+    let placementPointer = null;
+    const placementLocks = [null,null];
+    function placementLabels() {
+        if (editor.hidden || !points.length || rules.length || sketchModify || calibration || drawingDrag) return [];
+        if (shapePointCount() && points.length >= shapePointCount()) return [];
+        if (requiresBothAxes()) return ["Width","Height"];
+        if (shape.value === "Circle") return ["Diameter"];
+        if (shape.value === "Hexagon") return ["Radius"];
+        if (straightPath(shape.value) || shape.value === "Polygon") return ["Length"];
+        return [];
+    }
+    function resetPlacement() {
+        placementPointer = null;
+        placementLocks.fill(null);
+        const focused = document.activeElement;
+        if (placementFields.includes(focused)) focused.blur();
+        updatePlacementFields();
+    }
+    function lockedEndpoint(candidate) {
+        const labels = placementLabels();
+        if (!labels.length || placementLocks.every(value => value === null)) return candidate;
+        const start = points.at(-1);
+        const delta = candidate.map((value,axis) => value-start[axis]);
+        if (labels.length === 2) return start.map((value,axis) => value +
+            (placementLocks[axis] === null ? delta[axis] : Math.sign(delta[axis] || 1)*placementLocks[axis]));
+        const radius = placementLocks[0]/(labels[0] === "Diameter" ? 2 : 1);
+        const length = Math.hypot(...delta);
+        return length ? start.map((value,axis) => value+delta[axis]*radius/length) : [start[0]+radius,start[1]];
+    }
+    function updatePlacementFields() {
+        const labels = placementLabels();
+        placement.hidden = !labels.length;
+        if (!labels.length) return;
+        const start = points.at(-1);
+        const end = lockedEndpoint(placementPointer ?? start);
+        const delta = end.map((value,axis) => Math.abs(value-start[axis]));
+        placementFields.forEach((input,axis) => {
+            const label = input.parentElement;
+            label.hidden = !labels[axis];
+            if (label.hidden) return;
+            const description = `${labels[axis]} (${units})`;
+            if (label.firstElementChild.textContent !== description) label.firstElementChild.textContent = description;
+            input.toggleAttribute("data-locked",placementLocks[axis] !== null);
+            if (document.activeElement !== input) {
+                const length = labels.length === 2 ? delta[axis] :
+                    Math.hypot(...delta)*(labels[0] === "Diameter" ? 2 : 1);
+                writeLength(input,placementLocks[axis] ?? length);
+            }
+        });
+    }
+    placementFields.forEach((input,axis) => {
+        input.oninput = () => {
+            const length = readLength(input);
+            if (input.validity.badInput) return;
+            placementLocks[axis] = length > 0 && Number.isFinite(length) ? length : null;
+            renderPlacement();
+        };
+    });
     function currentDrawing(closePolyline = false) {
         const tool = closePolyline ? "Polygon" : shape.value;
-        const open = tool === "Open path" || tool === "Arc";
-        const outline = tool === "Open path" ? points : shapeProfile(tool, points);
+        const open = straightPath(tool) || tool === "Arc";
+        const outline = straightPath(tool) ? points : shapeProfile(tool, points);
         if (open && (outline.length < 2 || outline.some((point,i) => i &&
             point.every((value, axis) => value === outline[i-1][axis]))))
             throw new Error("Place at least two distinct consecutive points for the open path.");
@@ -2368,6 +2429,7 @@ function startViewer() {
         return next;
     }
     function activateDrawing(index, tool = shape.value) {
+        resetPlacement();
         drawingMove = null;
         activeDrawing = index;
         const drawing = drawings[index];
@@ -2377,20 +2439,45 @@ function startViewer() {
         redoPoints.length = 0;
         drawSketch();
     }
+    function splitDrawings(next, index) {
+        const cutter = next[index];
+        if (!cutter?.open || !straightPath(cutter.shape)) return next;
+        const path = cutter.points;
+        let split = false;
+        const result = next.flatMap((drawing,i) => {
+            if (i === index || drawing.open) return [drawing];
+            const regions = splitSketchProfile(drawing.outline.map(({X,Y}) => [X,Y]),path);
+            if (regions.length < 2) return [drawing];
+            split = true;
+            return regions.map((points,region) => ({
+                open:false, points, outline:points.map(([X,Y]) => ({X,Y})),
+                shape:"Polygon", rules:[], originalProfile:region === 0 ? drawing.originalProfile : undefined
+            }));
+        });
+        if (!split) return next;
+        const profiles = result.filter(drawing => drawing !== cutter);
+        if (profiles.length > 64 || profiles.some(drawing => drawing.points.length > 256))
+            throw new Error("The split exceeds the sketch's drawing or vertex limit.");
+        return profiles;
+    }
     function switchDrawing(index, tool, closePolyline = false, onlyIfJoined = false) {
         try {
             const next = allDrawings(closePolyline);
-            const joined = activeDrawing < 0 && points.length ?
+            const split = activeDrawing < 0 && points.length ? splitDrawings(next,next.length-1) : next;
+            if (onlyIfJoined && split !== next) return false;
+            const joined = split !== next ? split : activeDrawing < 0 && points.length ?
                 joinSketchDrawing(next,next.length-1,onlyIfJoined) : next;
             if (onlyIfJoined && joined === next) return false;
-            if (joined !== next) {
-                topologyUndo.push(next);
+            const placedLine = activeDrawing < 0 && shape.value === "Line" && points.length === 2;
+            if (joined !== next || placedLine) {
+                topologyUndo.push(split !== next || placedLine ? drawings.slice() : next);
                 topologyRedo.length = 0;
             }
             drawings.splice(0,drawings.length,...joined);
             activateDrawing(index < 0 ? -1 : joined.indexOf(next[index]),tool);
             if (joined === next) sketchHint();
-            else status.textContent = "Connected drawings combined.";
+            else status.textContent = split !== next ? "Profile split into separately selectable regions." :
+                "Connected drawings combined.";
             return true;
         } catch (error) {
             drawingChoice.value = String(activeDrawing);
@@ -2741,11 +2828,11 @@ function startViewer() {
         preview.removeAttribute("points");
         const fixedShape = shapePointCount();
         let profile = points;
-        if (fixedShape && points.length === fixedShape) {
+        if (fixedShape && points.length === fixedShape && shape.value !== "Line") {
             try { profile = shapeProfile(shape.value,points); }
             catch { profile = points; }
         }
-        const open = shape.value === "Open path" || shape.value === "Arc" || fixedShape && points.length < fixedShape;
+        const open = straightPath(shape.value) || shape.value === "Arc" || fixedShape && points.length < fixedShape;
         drawSketchDimensions(profile,open);
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
@@ -2784,6 +2871,7 @@ function startViewer() {
         rulePicker.disabled = !geometryEngine || shape.value !== "Polygon" || points.length < 3;
         for (const id of ["move-vertex", "remove-vertex"]) byId(id).disabled = !points.length || !!rules.length;
         byId("add-vertex").disabled = !!rules.length;
+        renderPlacement();
     }
     const inlineDimension = byId("inline-dimension");
     const dimensionLayer = byId("sketch-dimensions");
@@ -2884,6 +2972,7 @@ function startViewer() {
                 `M ${110+a.X} ${110-a.Y} L ${110+b.X} ${110-b.Y}`).join(" "));
         }
         editor.hidden = !active;
+        resetPlacement();
         inlineDimension.hidden = true;
         byId("selection-tools").hidden = active;
         setSelectionReadout(null);
@@ -2989,6 +3078,7 @@ function startViewer() {
             Circle: "Tap the center, then a point on the circle.",
             Ellipse: "Tap opposite corners of the ellipse bounds.",
             Hexagon: "Tap the center, then a hexagon vertex.",
+            Line: "Place two endpoints. A line across a closed profile splits it into separate regions.",
             Arc: "Tap the start, end, and a point on the arc.",
             "Three-point circle": "Tap three points on the circle.",
             "Three-point rectangle": "Tap two corners along one edge, then set the width.",
@@ -3088,9 +3178,21 @@ function startViewer() {
             }
             return;
         }
-        const next = sketchPoint(event,true), fixed = shapePointCount();
+        const candidate = sketchPoint(event,true);
+        if (!points.length) return;
+        placementPointer = candidate;
+        renderPlacement();
+    });
+    function renderPlacement() {
+        updatePlacementFields();
+        if (!placementPointer || sketchModify || calibration) return;
+        const next = lockedEndpoint(placementPointer), fixed = shapePointCount();
         if (!points.length) return;
         if (fixed && points.length >= fixed) return;
+        if (next.some((value,axis) => Math.abs(value-placementPointer[axis]) > 1e-7)) {
+            sketchOrigin.classList.remove("snapped");
+            showDrawingSnap(null);
+        }
         let draft;
         if (fixed && points.length+1 === fixed) {
             const matchedAxes = next.filter((value, i) => value === points[0][i]).length;
@@ -3098,14 +3200,14 @@ function startViewer() {
                 preview.removeAttribute("points");
                 return;
             }
-            try { draft = shapeProfile(shape.value,[...points,next]); }
+            try { draft = shape.value === "Line" ? [...points,next] : shapeProfile(shape.value,[...points,next]); }
             catch { draft = [...points,next]; }
-            if (shape.value !== "Arc") draft.push(draft[0]);
+            if (shape.value !== "Arc" && !straightPath(shape.value)) draft.push(draft[0]);
         } else {
             draft = shape.value === "Open path" || fixed ? [...points,next] : [points.at(-1),next];
         }
         preview.setAttribute("points", svgPoints(draft));
-    });
+    }
     plane.addEventListener("pointerleave", () => {
         if (sketchModify === "trim") modifyPreview.removeAttribute("points");
         drawSketch();
@@ -3138,9 +3240,12 @@ function startViewer() {
             return;
         }
         if (points.length >= 256 || rules.length) return;
+        plane.focus({ preventScroll:true });
         addSketchPoint(sketchPoint(event,true));
     });
     function addSketchPoint(next) {
+        if (points.length >= 256 || rules.length) return;
+        next = lockedEndpoint(next);
         if (next.some(value => Math.abs(value) > 110)) return;
         if (shape.value === "Open path" && points.length >= 3 && next.every((value,i) => value === points[0][i])) {
             switchDrawing(-1,"Open path",true);
@@ -3163,6 +3268,8 @@ function startViewer() {
         topologyRedo.length = 0;
         drawingMove = null;
         points.push(next);
+        resetPlacement();
+        if (activeDrawing < 0 && shape.value === "Line" && points.length === 2 && startDrawing()) return;
         if (activeDrawing < 0 && (shape.value === "Open path" && points.length >= 2 ||
             limit && points.length === limit) && switchDrawing(-1,shape.value,false,true)) return;
         drawSketch();
@@ -3194,6 +3301,7 @@ function startViewer() {
         drawSketch();
     };
     byId("redo-point").onclick = () => {
+        resetPlacement();
         if (drawingMove?.undone) {
             setDrawingPoints(drawingMove.index,drawingMove.after);
             drawingMove.undone = false;
@@ -3202,6 +3310,7 @@ function startViewer() {
         drawSketch();
     };
     undoPoint.addEventListener("click", () => {
+        resetPlacement();
         if (drawingMove && !drawingMove.undone) {
             setDrawingPoints(drawingMove.index,drawingMove.before);
             drawingMove.undone = true;
@@ -3217,6 +3326,27 @@ function startViewer() {
         if (event.defaultPrevented || event.isComposing) return;
         const key = event.key.toLowerCase(), command = event.ctrlKey || event.metaKey;
         const editable = event.target.closest?.("input, textarea, select, [contenteditable]");
+        const dimensionField = placementFields.indexOf(event.target);
+        const labels = placementLabels();
+        if (key === "tab" && labels.length && !command && !event.altKey &&
+            (dimensionField >= 0 || event.target === plane || event.target === document.body)) {
+            event.preventDefault();
+            const step = event.shiftKey ? -1 : 1;
+            const index = dimensionField < 0 ? (event.shiftKey ? labels.length-1 : 0) :
+                (dimensionField+step+labels.length)%labels.length;
+            placementFields[index].focus();
+            placementFields[index].select();
+            return;
+        }
+        if (dimensionField >= 0 && key === "enter") {
+            event.preventDefault();
+            if (labels.length && event.target.validity.valid && (!event.target.value || readLength(event.target) > 0)) {
+                const start = points.at(-1);
+                addSketchPoint(placementPointer ?? start.map(value => value+1));
+                plane.focus({ preventScroll:true });
+            }
+            return;
+        }
         if (editable && (key !== "escape" || editor.hidden || editable.matches("select"))) return;
         let action;
         if (command && (key === "z" || key === "y")) {
@@ -3261,6 +3391,8 @@ function startViewer() {
             if (key === "backspace" || key === "delete") action = () => byId("remove-part").click();
         } else if (key === "t" && !command) {
             action = () => byId("sketch-trim").click();
+        } else if (key === "l" && !command) {
+            action = () => document.querySelector('[data-shape="Line"]').click();
         } else if (key === "enter" && !event.target.closest?.("button")) {
             action = shape.value === "Open path" && points.length ? () => startDrawing() :
                 () => byId("finish-sketch").click();
@@ -3281,7 +3413,9 @@ function startViewer() {
         try {
             const height = readLength(byId("height"));
             const next = allDrawings();
-            const drawingsToSave = activeDrawing < 0 && points.length ? joinSketchDrawing(next,next.length-1) : next;
+            const split = activeDrawing < 0 && points.length ? splitDrawings(next,next.length-1) : next;
+            const drawingsToSave = split === next && activeDrawing < 0 && points.length ?
+                joinSketchDrawing(next,next.length-1) : split;
             if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
             const closed = drawingsToSave.filter(drawing => !drawing.open);
             const paths = drawingsToSave.filter(drawing => drawing.open);

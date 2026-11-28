@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-50">
+<link rel="stylesheet" href="style.css?v=workspace-51">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -42,7 +42,7 @@
     <span>Inspect</span>
   </div>
 <div class="ribbon-row history"><button id="undo" class="ribbon-icon history-button" type="button" aria-label="Undo" title="Undo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3"/></svg><span>Undo</span></button><button id="redo" class="ribbon-icon history-button" type="button" aria-label="Redo" title="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3" transform="translate(24 0) scale(-1 1)"/></svg><span>Redo</span></button></div></nav>
-<nav id="sketch-tools" aria-label="Sketch tools" hidden><div class="ribbon-group" role="group" aria-label="Create"><div class="ribbon-row"><button class="ribbon-icon" type="button" data-shape="Open path" aria-label="Polyline" title="Polyline"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 3,19 L 3,8 L 11,12 L 20,3" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Circle" aria-label="Circle" title="Circle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 12,3 A 9,9 0 1 1 11.99,3 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Rectangle" aria-label="Rectangle" title="Rectangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 2,6 H 22 V 18 H 2 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Triangle" aria-label="Triangle" title="Triangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 12,3 L 22,21 H 2 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Polygon" aria-label="Polygon" title="Polygon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 7,3 H 17 L 22,12 L 17,21 H 7 L 2,12 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button></div><span>Create</span></div><div class="ribbon-group" role="group" aria-label="Modify"><div class="ribbon-row"><button id="sketch-trim" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Trim" title="Trim sketch segment (T)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="m8 8 13 13M8 16 21 3"/></svg></button><button id="sketch-combine" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Combine profiles" title="Combine profiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h12v5h6v11H9v-5H3z"/></svg></button><details><summary>Extrude</summary><div class="tool-popover">
+<nav id="sketch-tools" aria-label="Sketch tools" hidden><div class="ribbon-group" role="group" aria-label="Create"><div class="ribbon-row"><button class="ribbon-icon" type="button" data-shape="Line" aria-label="Line" title="Line (L)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg></button><button class="ribbon-icon" type="button" data-shape="Open path" aria-label="Polyline" title="Polyline"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 3,19 L 3,8 L 11,12 L 20,3" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Circle" aria-label="Circle" title="Circle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 12,3 A 9,9 0 1 1 11.99,3 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Rectangle" aria-label="Rectangle" title="Rectangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 2,6 H 22 V 18 H 2 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Triangle" aria-label="Triangle" title="Triangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 12,3 L 22,21 H 2 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Polygon" aria-label="Polygon" title="Polygon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 7,3 H 17 L 22,12 L 17,21 H 7 L 2,12 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button></div><span>Create</span></div><div class="ribbon-group" role="group" aria-label="Modify"><div class="ribbon-row"><button id="sketch-trim" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Trim" title="Trim sketch segment (T)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="m8 8 13 13M8 16 21 3"/></svg></button><button id="sketch-combine" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Combine profiles" title="Combine profiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h12v5h6v11H9v-5H3z"/></svg></button><details><summary>Extrude</summary><div class="tool-popover">
       <label>Distance (mm) <input id="height" type="number" min="-10000" max="10000" step="any" value="10"></label>
       <label>Operation <select id="sketch-extrude-operation"><option>Add</option><option>Cut</option><option>Merge</option></select></label>
       <button id="extrude" type="button">Extrude</button>
@@ -65,7 +65,7 @@
     <button type="button" data-shape="Slot">Slot</button>
     <button type="button" id="sketch-break" aria-pressed="false">Break</button>
     <button type="button" id="sketch-offset" aria-pressed="false">Offset</button>
-  </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option></select></nav>
+  </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Line</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option></select></nav>
 <main>
   <div id="workspace">
   <aside id="parts-panel"><h2><span>Parts</span><button id="toggle-parts" type="button" aria-label="Collapse Parts" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button></h2><div id="parts"></div>
@@ -125,7 +125,7 @@
     </div>
   </div>
   <section id="sketch" hidden>
-    <svg id="sketch-plane" aria-label="Sketch plane">
+    <svg id="sketch-plane" tabindex="-1" aria-label="Sketch plane">
       <defs><pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M 10 0 H 0 V 10" fill="none" stroke="#29415a" stroke-width=".4"/></pattern></defs>
       <g id="sketch-surface">
       <rect width="220" height="220" fill="#26394c" fill-opacity=".18"/>
@@ -146,6 +146,11 @@
     </svg>
 
   </section>
+  <div id="placement-dimensions" role="group" aria-label="Drawing dimensions" hidden>
+    <label><span></span><input type="number" inputmode="decimal" step="any" min="0" placeholder="0"></label>
+    <label><span></span><input type="number" inputmode="decimal" step="any" min="0" placeholder="0"></label>
+    <span>Tab to lock</span>
+  </div>
   <input id="inline-dimension" type="number" step="any" min="0.01" aria-label="Sketch dimension in millimeters" hidden>
   </div>
   <aside id="vertices-panel" hidden><h2>Vertices</h2><details><summary>Reference image</summary><div class="tool-popover">
@@ -205,6 +210,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-10" defer></script><script src="viewer.js?v=workspace-50" defer></script>
+<script src="sketch.js?v=editor-11" defer></script><script src="viewer.js?v=workspace-51" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

@@ -145,6 +145,71 @@ function sketchProfileArcs(profile, start, end) {
     return [forward(from,to),forward(to,from).reverse()];
 }
 
+function splitSketchProfile(outline,path) {
+    const tolerance = 1e-7;
+    const delta = (a,b) => [a[0]-b[0],a[1]-b[1]];
+    const cross = ([x,y],[u,v]) => x*v-y*u;
+    const dot = ([x,y],[u,v]) => x*u+y*v;
+    const clamp = value => Math.max(0,Math.min(1,value));
+    const crossings = [];
+    for (let i = 0; i+1 < path.length; i++) {
+        const start = path[i], line = delta(path[i+1],start);
+        for (let j = 0; j < outline.length; j++) {
+            const a = outline[j], b = outline[(j+1)%outline.length], edge = delta(b,a);
+            const denominator = cross(line,edge);
+            if (Math.abs(denominator) <= 1e-12*Math.hypot(...line)*Math.hypot(...edge)) continue;
+            const relative = delta(a,start), along = cross(relative,edge)/denominator;
+            const boundary = cross(relative,line)/denominator;
+            if (along < -tolerance || along > 1+tolerance || boundary < -tolerance || boundary > 1+tolerance)
+                continue;
+            const point = boundary <= tolerance ? a : boundary >= 1-tolerance ? b :
+                a.map((value,axis) => value+boundary*edge[axis]);
+            crossings.push({ order:i+clamp(along),point });
+        }
+    }
+    crossings.sort((a,b) => a.order-b.order);
+    const unique = crossings.filter((hit,i) => !i ||
+        Math.abs(hit.order-crossings[i-1].order) > tolerance ||
+        Math.hypot(...delta(hit.point,crossings[i-1].point)) > tolerance);
+    function strictlyInside(region,point) {
+        let inside = false;
+        for (let i = 0; i < region.length; i++) {
+            const a = region[i], b = region[(i+1)%region.length], edge = delta(b,a), offset = delta(point,a);
+            const t = clamp(dot(offset,edge)/dot(edge,edge));
+            if (Math.hypot(...offset.map((value,j) => value-t*edge[j])) <= tolerance) return false;
+            if ((a[1] > point[1]) !== (b[1] > point[1]) && point[0] < a[0]+edge[0]*offset[1]/edge[1])
+                inside = !inside;
+        }
+        return inside;
+    }
+    function clean(points) {
+        for (let i = points.length-1; i >= 0 && points.length > 3; i--) {
+            const a = delta(points[i],points.at(i-1)), b = delta(points[(i+1)%points.length],points[i]);
+            if (Math.abs(cross(a,b)) <= 1e-9 && dot(a,b) >= 0) points.splice(i,1);
+        }
+        return points;
+    }
+    const regions = [outline];
+    for (let i = 1; i < unique.length; i++) {
+        const first = unique[i-1], last = unique[i];
+        const start = first.point, end = last.point;
+        const internal = path.slice(Math.floor(first.order)+1,Math.ceil(last.order-tolerance));
+        const cut = [start,...internal,end];
+        for (let j = 0; j < regions.length; j++) {
+            const region = regions[j], arcs = sketchProfileArcs(region,start,end);
+            if (!arcs.length || cut.slice(1).some((point,k) =>
+                !strictlyInside(region,point.map((value,axis) => (value+cut[k][axis])/2)))) continue;
+            const left = clean([start,...arcs[0],end,...internal.slice().reverse()]);
+            const right = clean([end,...arcs[1].slice().reverse(),start,...internal]);
+            try { extrudeProfile(left,1); extrudeProfile(right,1); }
+            catch { continue; }
+            regions.splice(j,1,left,right);
+            break;
+        }
+    }
+    return regions;
+}
+
 function stitchSketchPath(points, drawings, start) {
     const match = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]) <= 1e-7;
     const used = new Set([start]);
