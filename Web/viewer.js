@@ -1461,19 +1461,20 @@ function startViewer() {
     const requiresBothAxes = () => ["Rectangle", "Triangle"].includes(shape.value);
     const undoPoint = document.querySelector("#undo-point");
     const drawingChoice = byId("sketch-drawing-choice");
-    function currentDrawing() {
-        const open = shape.value === "Open path";
-        const outline = open ? points : shapeProfile(shape.value, points);
+    function currentDrawing(closePolyline = false) {
+        const tool = closePolyline ? "Polygon" : shape.value;
+        const open = tool === "Open path";
+        const outline = open ? points : shapeProfile(tool, points);
         if (open && (outline.length < 2 || outline.some((point,i) => i &&
             point.every((value, axis) => value === outline[i-1][axis]))))
             throw new Error("Place at least two distinct consecutive points for the open path.");
         if (!open) extrudeProfile(outline,1);
-        return { open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: shape.value, rules };
+        return { open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules };
     }
-    function allDrawings() {
+    function allDrawings(closePolyline = false) {
         const result = [...drawings];
-        if (activeDrawing >= 0) result[activeDrawing] = currentDrawing();
-        else if (points.length) result.push(currentDrawing());
+        if (activeDrawing >= 0) result[activeDrawing] = currentDrawing(closePolyline);
+        else if (points.length) result.push(currentDrawing(closePolyline));
         if (result.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
         return result;
     }
@@ -1487,9 +1488,9 @@ function startViewer() {
         redoPoints.length = 0;
         drawSketch();
     }
-    function switchDrawing(index, tool) {
+    function switchDrawing(index, tool, closePolyline = false) {
         try {
-            const next = allDrawings();
+            const next = allDrawings(closePolyline);
             drawings.splice(0,drawings.length,...next);
             activateDrawing(index,tool);
             sketchHint();
@@ -1665,7 +1666,7 @@ function startViewer() {
         drawingDrag.moving = true;
         let [dx,dy] = subtract(sketchPoint(event),drawingDrag.position);
         const [x,y] = drawingDrag.center;
-        const snapped = nearSketchOrigin([x+dx,y+dy],event.pointerType);
+        const snapped = withinSketchSnapRange([x+dx,y+dy],event.pointerType);
         if (snapped) { dx = -x; dy = -y; }
         setDrawingPoints(drawingDrag.index,drawingDrag.before.map(([x,y]) => [x+dx,y+dy]));
         drawSketch();
@@ -1777,7 +1778,7 @@ function startViewer() {
         ++loadSequence;
         editing = -1;
         rules = [];
-        shape.value = "Polygon";
+        shape.value = "Open path";
         faceSketch = face;
         pickingFace = false;
         byId("plane-choice").disabled = byId("plane-offset").disabled = !!face;
@@ -1836,11 +1837,11 @@ function startViewer() {
             Rectangle: "Tap two opposite corners of the rectangle.",
             Triangle: "Tap opposite corners of the triangle's bounding box.",
             Circle: "Tap the center, then a point on the circle.",
-            "Open path": "Place path points, then press Enter to end the path."
+            "Open path": "Place points, then click the first point to close the profile or press Enter to end the path."
         }[shape.value];
     }
     const svgPoints = vertices => vertices.map(([x,y]) => `${x + 110},${110 - y}`).join(" ");
-    function nearSketchOrigin([x,y], pointerType) {
+    function withinSketchSnapRange([x,y], pointerType) {
         const matrix = sketchSurface.getScreenCTM();
         const tolerance = pointerType === "touch" ? 16 : 10;
         return Math.hypot(matrix.a*x-matrix.c*y,matrix.b*x-matrix.d*y) <= tolerance;
@@ -1849,10 +1850,15 @@ function startViewer() {
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         const local = [point.x-110,110-point.y];
         if (snap) {
+            if (shape.value === "Open path" && points.length >= 3 &&
+                withinSketchSnapRange(subtract(local,points[0]),event.pointerType)) {
+                sketchOrigin.classList.toggle("snapped",points[0].every(value => value === 0));
+                return points[0];
+            }
             const last = points.at(-1);
             const originValid = !last || last.some(Boolean) &&
                 !(points.length === 1 && requiresBothAxes() && last.includes(0));
-            const snapped = originValid && nearSketchOrigin(local,event.pointerType);
+            const snapped = originValid && withinSketchSnapRange(local,event.pointerType);
             sketchOrigin.classList.toggle("snapped",snapped);
             if (snapped) return [0,0];
         }
@@ -1909,6 +1915,10 @@ function startViewer() {
     });
     function addSketchPoint(next) {
         if (next.some(value => Math.abs(value) > 110)) return;
+        if (shape.value === "Open path" && points.length >= 3 && next.every((value,i) => value === points[0][i])) {
+            switchDrawing(-1,"Open path",true);
+            return;
+        }
         const last = points.at(-1);
         if (last && next.every((value, i) => value === last[i])) return;
         if (requiresBothAxes() && points.length === 1 && next.some((value, i) => value === last[i])) return;
