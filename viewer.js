@@ -1492,9 +1492,8 @@ function startViewer() {
         if (result.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
         return result;
     }
-    function joinNewDrawing(next, onlyIfClosed = false) {
-        if (activeDrawing >= 0 || !points.length) return next;
-        const index = next.length-1, drawing = next[index];
+    function joinSketchDrawing(next, index, onlyIfClosed = false) {
+        const drawing = next[index];
         if (drawing.rules.length) return next;
         let joined = drawing.points, used = new Set([index]), open = drawing.open;
         if (open) {
@@ -1506,7 +1505,7 @@ function startViewer() {
         if (!open) joined = drawing.open ? joined : drawing.outline.map(({X,Y}) => [X,Y]);
         if (!open && booleanEngine) {
             // Restart after each join so a bridge can connect several profiles.
-            for (let i = 0; i < index; i++) {
+            for (let i = 0; i < next.length; i++) {
                 const other = next[i];
                 if (used.has(i) || other.open || other.rules.length) continue;
                 const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
@@ -1528,6 +1527,17 @@ function startViewer() {
             shape:open ? "Open path" : "Polygon", rules:[], originalProfile
         }] : used.has(i) ? [] : [item]);
     }
+    function closeSketchPaths(next) {
+        for (let index = 0; index < next.length; index++) {
+            if (!next[index].open) continue;
+            const joined = joinSketchDrawing(next,index,true);
+            if (joined !== next) {
+                next = joined;
+                index = -1;
+            }
+        }
+        return next;
+    }
     function activateDrawing(index, tool = shape.value) {
         drawingMove = null;
         activeDrawing = index;
@@ -1541,7 +1551,8 @@ function startViewer() {
     function switchDrawing(index, tool, closePolyline = false, onlyIfJoined = false) {
         try {
             const next = allDrawings(closePolyline);
-            const joined = joinNewDrawing(next,onlyIfJoined);
+            const joined = activeDrawing < 0 && points.length ?
+                joinSketchDrawing(next,next.length-1,onlyIfJoined) : next;
             if (onlyIfJoined && joined === next) return false;
             if (joined !== next) {
                 topologyUndo.push(next);
@@ -1664,7 +1675,8 @@ function startViewer() {
             next.splice(hit.index,1,...hit.pieces.map(points => ({
                 open:true, points, outline:points.map(([X,Y])=>({X,Y})), shape:"Open path", rules:[]
             })));
-            replaceSketchDrawings(next,"Trimmed sketch segment.");
+            const joined = closeSketchPaths(next);
+            replaceSketchDrawings(joined,joined === next ? "Trimmed sketch segment." : "Trimmed segment and closed the connected outline.");
         } catch (error) { status.textContent = error.message; }
     }
     function stepSketchTopology(from,to) {
@@ -1998,14 +2010,18 @@ function startViewer() {
         const closed = [part.Profile,...(part.AdditionalProfiles ?? [])].filter(Boolean);
         const paths = part.OpenPaths ?? [];
         topologyUndo.length = topologyRedo.length = 0;
-        drawings.splice(0,drawings.length,...[...closed,...paths].map((outline,index) => ({
+        const existing = [...closed,...paths].map((outline,index) => ({
             open: index >= closed.length, outline, points: outline.map(({X,Y}) => [X,Y]),
             shape: index < closed.length ? "Polygon" : "Open path", rules: part.Constraints?.[index] ?? [],
             originalProfile: index < closed.length ? index : undefined
-        })));
-        activateDrawing(0);
+        }));
+        const joined = closeSketchPaths(existing);
+        if (joined !== existing) topologyUndo.push(existing);
+        drawings.splice(0,drawings.length,...joined);
+        activateDrawing(joined === existing ? 0 : -1,"Open path");
         showSketch(true);
-        status.textContent = "Undo points or append vertices, then finish the sketch.";
+        status.textContent = joined === existing ? "Undo points or append vertices, then finish the sketch." :
+            "Closed the connected outline. Finish Sketch to save it.";
     };
     function sketchHint() {
         status.textContent = {
@@ -2261,7 +2277,8 @@ function startViewer() {
     function finishSketch(extrude) {
         try {
             const height = document.querySelector("#height").valueAsNumber;
-            const drawingsToSave = joinNewDrawing(allDrawings());
+            const next = allDrawings();
+            const drawingsToSave = activeDrawing < 0 && points.length ? joinSketchDrawing(next,next.length-1) : next;
             if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
             const closed = drawingsToSave.filter(drawing => !drawing.open);
             const paths = drawingsToSave.filter(drawing => drawing.open);
