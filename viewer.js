@@ -360,7 +360,7 @@ function startViewer() {
         status.textContent = "The solid boolean engine could not load.";
     });
     const modeling = byId("model-tool");
-    const engineReady = import("./engine/engine.js?v=features-3").then(engine => {
+    const engineReady = import("./engine/engine.js?v=features-4").then(engine => {
         geometryEngine = engine;
         modeling.disabled = !editor.hidden;
         refreshParts();
@@ -857,13 +857,18 @@ function startViewer() {
             featureDialog.showModal();
             featureAmount.select();
         }
-        if (!updateFeaturePreview() && tool === "hole") {
-            activeFeature.request.Point = detail.face.Point;
-            if (!updateFeaturePreview()) {
-                activeFeature.request.Point = detail.face.Center;
-                updateFeaturePreview();
+        if (tool === "hole") {
+            for (const point of [detail.face.Center, detail.face.Point]) {
+                activeFeature.request.Point = point;
+                try {
+                    featureAmount.value = geometryEngine.holeDefaultDiameter(JSON.stringify(activeFeature.request));
+                    break;
+                } catch {
+                    activeFeature.request.Point = detail.face.Center;
+                }
             }
         }
+        updateFeaturePreview();
     }
     function updateFeaturePreview() {
         if (!featureDialog.open || activeFeature?.tool === "thread") return true;
@@ -1832,7 +1837,10 @@ function startViewer() {
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         const local = [point.x-110,110-point.y];
         if (snap) {
-            const snapped = nearSketchOrigin(local,event.pointerType);
+            const last = points.at(-1);
+            const originValid = !last || last.some(Boolean) &&
+                !(points.length === 1 && requiresBothAxes() && last.includes(0));
+            const snapped = originValid && nearSketchOrigin(local,event.pointerType);
             sketchOrigin.classList.toggle("snapped",snapped);
             if (snapped) return [0,0];
         }
