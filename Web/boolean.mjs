@@ -24,6 +24,20 @@ export function joinSketchProfiles(first, second, automatic = false, allowEnclos
     }
 }
 
+export function offsetSketchProfile(outline, distance) {
+    const profile = new CrossSection([outline],"NonZero");
+    let offset;
+    try {
+        offset = profile.offset(distance,"Miter");
+        const loops = offset.toPolygons();
+        if (loops.length !== 1) throw new Error("Use an offset that produces one closed outline.");
+        return loops[0];
+    } finally {
+        offset?.delete();
+        profile.delete();
+    }
+}
+
 function toSolid(triangles) {
     const coordinates = [], indices = [], vertices = new Map();
     for (const triangle of triangles) {

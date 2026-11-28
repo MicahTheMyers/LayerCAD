@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-36">
+<link rel="stylesheet" href="style.css?v=workspace-37">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -12,6 +12,9 @@
   <button id="drop-to-bed" type="button" disabled>Drop to Bed</button>
   <details class="settings"><summary aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 8.94,4.61 L 10.07,4.24 L 10.11,1.67 L 13.89,1.67 L 13.93,4.24 L 15.06,4.61 L 16.13,5.15 L 17.97,3.36 L 20.64,6.03 L 18.85,7.87 L 19.39,8.94 L 19.76,10.07 L 22.33,10.11 L 22.33,13.89 L 19.76,13.93 L 19.39,15.06 L 18.85,16.13 L 20.64,17.97 L 17.97,20.64 L 16.13,18.85 L 15.06,19.39 L 13.93,19.76 L 13.89,22.33 L 10.11,22.33 L 10.07,19.76 L 8.94,19.39 L 7.87,18.85 L 6.03,20.64 L 3.36,17.97 L 5.15,16.13 L 4.61,15.06 L 4.24,13.93 L 1.67,13.89 L 1.67,10.11 L 4.24,10.07 L 4.61,8.94 L 5.15,7.87 L 3.36,6.03 L 6.03,3.36 L 7.87,5.15 Z M 12,7.8 A 4.2,4.2 0 1 0 12,16.2 A 4.2,4.2 0 1 0 12,7.8 Z" fill="#DDE7F5" stroke="none" fill-rule="evenodd"/></svg></summary><div class="tool-popover">
     <button id="build-volume" type="button">Build volume…</button>
+    <label class="scroll-setting">Units
+      <select id="display-units"><option value="mm">Millimeters</option><option value="in">Inches</option></select>
+    </label>
     <label class="scroll-setting">Viewport scroll
       <select id="viewport-scroll"><option value="auto">Automatic</option><option value="pan">Pan</option><option value="zoom">Zoom</option></select>
     </label>
@@ -47,6 +50,7 @@
     <button type="button" data-shape="Ellipse">Ellipse</button>
     <button type="button" data-shape="Hexagon">Hexagon</button>
     <button type="button" id="sketch-break" aria-pressed="false">Break</button>
+    <button type="button" id="sketch-offset" aria-pressed="false">Offset</button>
   </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Ellipse</option><option>Hexagon</option></select></nav>
 <main>
   <div id="workspace">
@@ -66,6 +70,7 @@
   <div id="part-menu" role="group" aria-label="Part actions" hidden>
     <button type="button" data-part-command="move-part">Move…</button>
     <button type="button" data-part-command="drop-to-bed">Drop to Bed</button>
+    <button type="button" id="hole-pattern" disabled>Circular Hole Pattern…</button>
     <button type="button" data-part-command="remove-part">Delete</button>
   </div>
   <form id="build-extrude" hidden aria-label="Extrude">
@@ -103,6 +108,7 @@
       <polygon id="outline"/>
       <polyline id="sketch-preview" fill="none" stroke="#83cbff" stroke-width=".7" pointer-events="none"/>
       <g id="vertices"></g>
+      <g id="sketch-dimensions"></g>
       <g id="drawing-centers"></g>
       <polyline id="sketch-modify-preview"/>
       <circle id="drawing-snap" r="2.5" hidden aria-hidden="true"/>
@@ -110,6 +116,7 @@
     </svg>
 
   </section>
+  <input id="inline-dimension" type="number" step="any" min="0.01" aria-label="Sketch dimension in millimeters" hidden>
   </div>
   <aside id="vertices-panel" hidden><h2>Vertices</h2><details><summary>Reference image</summary><div class="tool-popover">
       <label class="open">Choose image<input id="reference-file" type="file" accept="image/png,image/jpeg"></label>
@@ -160,6 +167,6 @@
     <div><button id="cancel-feature" type="button">Cancel</button><button id="apply-feature" type="submit">Apply</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-9" defer></script><script src="viewer.js?v=workspace-36" defer></script>
+<script src="sketch.js?v=editor-9" defer></script><script src="viewer.js?v=workspace-37" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
