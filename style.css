@@ -213,3 +213,6 @@ main { border: 0; }
 #sketch-origin.snapped { fill: #b3ffe5; stroke: #6af2c0; r: 2.5px; }
 .part-visibility { display: grid; place-items: center; }
 .part-visibility svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+#drawing-snap { fill: #1a3c35; stroke: #7dffd1; stroke-width: 2px; vector-effect: non-scaling-stroke; pointer-events: none; }
+#drawing-snap[data-kind="edge"] { r: 1.7px; }
+#drawing-snap[data-kind="midpoint"] { fill: #7dffd1; }
