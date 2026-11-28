@@ -4,14 +4,15 @@ const runtime = await Module();
 runtime.setup();
 const { CrossSection, Manifold, Mesh } = runtime;
 
-export function joinSketchProfiles(first, second, automatic = false) {
+export function joinSketchProfiles(first, second, automatic = false, allowEnclosing = false) {
     let a, b, union;
     try {
         a = new CrossSection([first],"NonZero");
         b = new CrossSection([second],"NonZero");
         union = CrossSection.union([a,b]);
         const outlines = union.toPolygons();
-        if (automatic && (outlines.length !== 1 || union.area() <= Math.max(a.area(),b.area())+1e-8))
+        const previousArea = allowEnclosing ? a.area() : Math.max(a.area(),b.area());
+        if (automatic && (outlines.length !== 1 || union.area() <= previousArea+1e-8))
             return null;
         if (outlines.length !== 1)
             throw new Error("Choose overlapping profiles or profiles that share an edge and form one closed outline.");

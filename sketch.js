@@ -72,6 +72,30 @@ function shapeProfile(shape, points) {
     });
 }
 
+function sketchProfileArcs(profile, start, end) {
+    const length = profile.length;
+    function station(point) {
+        for (let i = 0; i < length; i++) {
+            const a = profile[i], b = profile[(i+1)%length];
+            const dx = b[0]-a[0], dy = b[1]-a[1], squared = dx*dx+dy*dy;
+            if (!squared) continue;
+            const t = Math.max(0,Math.min(1,((point[0]-a[0])*dx+(point[1]-a[1])*dy)/squared));
+            if (Math.hypot(point[0]-a[0]-dx*t,point[1]-a[1]-dy*t) <= 1e-7)
+                return (i+t)%length;
+        }
+        return null;
+    }
+    const from = station(start), to = station(end);
+    if (from === null || to === null || Math.abs(from-to) <= 1e-9) return [];
+    function forward(a,b) {
+        const vertices = [];
+        if (b < a) b += length;
+        for (let i = Math.floor(a+1e-9)+1; i < b-1e-9; i++) vertices.push(profile[i%length]);
+        return vertices;
+    }
+    return [forward(from,to),forward(to,from).reverse()];
+}
+
 function stitchSketchPath(points, drawings, start) {
     const match = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]) <= 1e-7;
     const used = new Set([start]);
