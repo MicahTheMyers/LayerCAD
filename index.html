@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-54">
+<link rel="stylesheet" href="style.css?v=workspace-55">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -56,6 +56,11 @@
       <button id="constraint-coincident" type="button" aria-pressed="false">Coincident Points</button>
       <button id="constraint-tangent" type="button" aria-pressed="false">Tangent Line and Arc</button>
       <button id="constraint-equal" type="button" aria-pressed="false">Equal Size</button>
+      <button id="constraint-parallel" type="button" aria-pressed="false">Parallel</button>
+      <button id="constraint-perpendicular" type="button" aria-pressed="false">Perpendicular</button>
+      <button id="constraint-concentric" type="button" aria-pressed="false">Concentric</button>
+      <button id="constraint-symmetry" type="button" aria-pressed="false">Symmetry</button>
+      <button id="constraint-fix" type="button" aria-pressed="false">Fix Point</button>
   </div></details></div><span>Modify</span></div><div class="ribbon-row"><button id="undo-point" class="ribbon-icon history-button" type="button" aria-label="Undo" title="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3"/></svg><span>Undo</span></button><button id="redo-point" class="ribbon-icon history-button" type="button" aria-label="Redo" title="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3" transform="translate(24 0) scale(-1 1)"/></svg><span>Redo</span></button></div><div class="sketch-actions">
     <button id="cancel-sketch" type="button">Cancel sketch</button>
     <button id="finish-sketch" type="button">Finish sketch</button>
@@ -157,7 +162,7 @@
   </div>
   <input id="inline-dimension" type="number" step="any" min="0.01" aria-label="Sketch dimension in millimeters" hidden>
   </div>
-  <aside id="vertices-panel" hidden><h2>Vertices</h2><details><summary>Reference image</summary><div class="tool-popover">
+  <aside id="vertices-panel" hidden><h2>Vertices</h2><output id="sketch-constraint-status" aria-live="polite"></output><details><summary>Reference image</summary><div class="tool-popover">
       <label class="open">Choose image<input id="reference-file" type="file" accept="image/png,image/jpeg"></label>
       <button id="reference-settings" type="button" disabled>Image settings</button>
       <button id="reference-calibrate" type="button" disabled>Calibrate image</button>
@@ -215,6 +220,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-14" defer></script><script src="viewer.js?v=workspace-54" defer></script>
+<script src="sketch.js?v=editor-15" defer></script><script src="viewer.js?v=workspace-55" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

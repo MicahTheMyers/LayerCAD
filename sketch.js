@@ -66,12 +66,11 @@ function sketchCurveCenter([a,b,c]) {
     return [a[0]+(first*v-second*y)/divisor,a[1]+(second*x-first*u)/divisor];
 }
 
-function solveSketchRelations(drawings,relations,pin = null) {
-    const byKey = new Map(drawings.map((drawing,index) => [drawing.key,index]));
-    const involved = new Set(relations.flatMap(({A,B}) => [A.Drawing,B.Drawing]));
-    const next = drawings.map(drawing => involved.has(drawing.key) ?
-        { ...drawing, points:drawing.points.map(point => point.slice()) } : drawing);
-    const find = ({ Drawing }) => next[byKey.get(Drawing)];
+const sketchRelationReferences = ({ A,B,Axis }) => [A,B,Axis].filter(Boolean);
+
+function sketchConstraintRows(drawings,relations,pinned = new Set()) {
+    const byKey = new Map(drawings.map(drawing => [drawing.key,drawing]));
+    const find = ({ Drawing }) => byKey.get(Drawing);
     const point = ref => find(ref).points[ref.Point];
     const edge = ref => {
         const drawing = find(ref);
@@ -79,26 +78,55 @@ function solveSketchRelations(drawings,relations,pin = null) {
     };
     const length = ([a,b]) => Math.hypot(b[0]-a[0],b[1]-a[1]);
     const radius = points => length([sketchCurveCenter(points),points[points.length === 2 ? 1 : 0]]);
+    const vector = ([a,b]) => [b[0]-a[0],b[1]-a[1]];
+    const dot = ([x,y],[u,v]) => x*u+y*v;
+    const cross = ([x,y],[u,v]) => x*v-y*u;
     const rows = [];
-    // Hold the driving coordinate or drawing at the value the user just entered.
-    const fixed = pin ? next[byKey.get(pin.drawing)]?.points ?? [] : [];
-    const pinned = new Set(pin?.point === undefined ? fixed : fixed.slice(pin.point,pin.point+1));
-    function row(points,value) {
-        rows.push({ value,variables:[...new Set(points)].filter(point => !pinned.has(point))
-            .flatMap(point => [[point,0],[point,1]]) });
+    function row(points,value,movable = points) {
+        rows.push({ value,points:[...new Set(points)],movable:[...new Set(movable)].filter(point => !pinned.has(point)) });
     }
     function join(a,b) {
         for (const axis of [0,1]) row([a,b],() => a[axis]-b[axis]);
     }
-    for (const { Kind,A,B } of relations) {
+    for (const { Kind,A,B,Axis,Position } of relations) {
         if (Kind === "Coincident") join(point(A),point(B));
+        if (Kind === "Fix") {
+            const a = point(A);
+            for (const axis of [0,1]) row([a],() => a[axis]-Position[axis]);
+        }
         if (Kind === "Equal") {
             const first = A.Edge === undefined ? find(A).points : edge(A);
             const second = B.Edge === undefined ? find(B).points : edge(B);
             const measure = A.Edge === undefined ? radius : length;
             const controls = points => measure === radius && points.length === 2 && !pinned.has(points[1]) ?
                 points.slice(1) : points;
-            row([...controls(first),...controls(second)],() => measure(first)-measure(second));
+            row([...first,...second],() => measure(first)-measure(second),[...controls(first),...controls(second)]);
+        }
+        if (Kind === "Parallel" || Kind === "Perpendicular") {
+            const first = edge(A), second = edge(B);
+            const alignment = () => {
+                const u = vector(first), v = vector(second);
+                return Kind === "Parallel" ? [dot(u,v),cross(u,v)] : [cross(u,v),-dot(u,v)];
+            };
+            const [x,y] = alignment();
+            const sign = x < 0 || x === 0 && y < 0 ? -1 : 1;
+            row([...first,...second],() => {
+                const [x,y] = alignment();
+                if (!(length(first) > 1e-8 && length(second) > 1e-8)) return NaN;
+                return Math.atan2(sign*y,sign*x);
+            });
+        }
+        if (Kind === "Concentric") {
+            const first = find(A).points, second = find(B).points;
+            for (const axis of [0,1]) row([...first,...second],() =>
+                sketchCurveCenter(first)[axis]-sketchCurveCenter(second)[axis]);
+        }
+        if (Kind === "Symmetry") {
+            const a = point(A), b = point(B), axis = edge(Axis);
+            for (const i of [0,1]) row([a,b,...axis],() => {
+                const u = vector(axis), relative = vector([axis[0],a]);
+                return a[i]+b[i]-2*(axis[0][i]+u[i]*dot(relative,u)/dot(u,u));
+            });
         }
         if (Kind === "Tangent") {
             const [a,b] = edge(A), curve = find(B).points, tip = point(B);
@@ -110,8 +138,7 @@ function solveSketchRelations(drawings,relations,pin = null) {
             });
         }
     }
-    for (const drawing of next) {
-        if (!involved.has(drawing.key)) continue;
+    for (const drawing of drawings) {
         const { points,locks,rules } = drawing;
         if (drawing.axisAligned && points.length === 4) for (let i = 0; i < 4; i++) {
             const a = points[i], b = points[(i+1)%4], axis = i%2 === 0 ? 1 : 0;
@@ -131,8 +158,8 @@ function solveSketchRelations(drawings,relations,pin = null) {
             if (["Line","Open path","Polygon"].includes(locks.Tool)) {
                 const pair = points.slice(axis,axis+2);
                 row(pair,() => length(pair)-value);
-            } else if (locks.Tool === "Circle" && drawing.shape === "Circle") {
-                row(points,() => 2*length(points)-value);
+            } else if (["Circle","Hexagon"].includes(locks.Tool) && drawing.shape === locks.Tool) {
+                row(points,() => (locks.Tool === "Circle" ? 2 : 1)*length(points)-value);
             } else {
                 row(points,() => {
                     const values = points.map(point => point[axis]);
@@ -141,22 +168,45 @@ function solveSketchRelations(drawings,relations,pin = null) {
             }
         });
     }
+    return rows;
+}
+
+function constraintDerivative(point,axis,value) {
+    const original = point[axis], step = 1e-5;
+    point[axis] = original+step;
+    const plus = value();
+    point[axis] = original-step;
+    const minus = value();
+    point[axis] = original;
+    return (plus-minus)/(2*step);
+}
+
+function solveSketchRelations(drawings,relations,pin = null) {
+    const involved = new Set(relations.flatMap(relation => sketchRelationReferences(relation).map(ref => ref.Drawing)));
+    const next = drawings.map(drawing => involved.has(drawing.key) ?
+        { ...drawing, points:drawing.points.map(point => point.slice()) } : drawing);
+    const driven = Array.isArray(pin) ? pin : pin ? [pin] : [];
+    const pinned = new Set(driven.flatMap(({drawing,point}) => {
+        const points = next.find(item => item.key === drawing)?.points ?? [];
+        return point === undefined ? points : points.slice(point,point+1);
+    }));
+    for (const { Kind,A,Position } of relations) {
+        if (Kind !== "Fix") continue;
+        const point = next.find(drawing => drawing.key === A.Drawing).points[A.Point];
+        if (pinned.has(point)) continue;
+        [point[0],point[1]] = Position;
+        pinned.add(point);
+    }
+    const rows = sketchConstraintRows(next.filter(drawing => involved.has(drawing.key)),relations,pinned);
     const tolerance = 1e-8;
     const satisfies = () => rows.every(row => Math.abs(row.value()) <= tolerance);
     for (let pass = 0; pass < 240 && !satisfies(); pass++) {
-        for (const { value,variables } of rows) {
+        for (const { value,movable } of rows) {
             const residual = value();
             if (!Number.isFinite(residual)) throw new Error("The constraint would collapse a line or flatten an arc.");
-            if (Math.abs(residual) <= tolerance || !variables.length) continue;
-            const gradient = variables.map(([point,axis]) => {
-                const original = point[axis], step = 1e-5;
-                point[axis] = original+step;
-                const plus = value();
-                point[axis] = original-step;
-                const minus = value();
-                point[axis] = original;
-                return (plus-minus)/(2*step);
-            });
+            if (Math.abs(residual) <= tolerance || !movable.length) continue;
+            const variables = movable.flatMap(point => [[point,0],[point,1]]);
+            const gradient = variables.map(([point,axis]) => constraintDerivative(point,axis,value));
             const norm = gradient.reduce((sum,derivative) => sum+derivative*derivative,0);
             if (!(norm > 1e-14 && Number.isFinite(norm))) continue;
             const step = Math.max(-10,Math.min(10,residual/norm));
@@ -164,7 +214,59 @@ function solveSketchRelations(drawings,relations,pin = null) {
         }
     }
     if (!satisfies()) throw new Error("These constraints or locked dimensions conflict with the requested change.");
+    const controlledRims = new Set(relations.flatMap(relation => sketchRelationReferences(relation)
+        .filter(ref => relation.Kind === "Equal" || ref.Point === 1).map(ref => ref.Drawing)));
+    next.forEach((drawing,i) => {
+        if (drawing === drawings[i] || drawing.shape !== "Circle" || drawing.locks || drawing.rules.length ||
+            controlledRims.has(drawing.key) || pinned.has(drawing.points[1])) return;
+        // Moving a free center should translate the rim with it instead of changing the radius.
+        const [oldCenter,oldRim] = drawings[i].points;
+        const [center,rim] = drawing.points;
+        for (const axis of [0,1]) rim[axis] = center[axis]+oldRim[axis]-oldCenter[axis];
+    });
     return next;
+}
+
+function sketchDegreesOfFreedom(drawings,relations) {
+    drawings = drawings.map(drawing => ({ ...drawing,points:drawing.points.map(point => point.slice()) }));
+    const columns = new Map();
+    let degrees = 0;
+    // Some controls position construction points without changing the resulting curve.
+    const extraControls = { Circle:1,Arc:1,Slot:1,"Three-point rectangle":1,"Three-point circle":3 };
+    for (const { points,shape } of drawings) {
+        for (const point of points) columns.set(point,2*columns.size);
+        degrees += 2*points.length-(extraControls[shape] ?? 0);
+    }
+    const pivots = new Map();
+    const threshold = 1e-6;
+    for (const { value,points } of sketchConstraintRows(drawings,relations)) {
+        const row = new Map();
+        let magnitude = 0;
+        for (const point of points) for (const axis of [0,1]) {
+            const derivative = constraintDerivative(point,axis,value);
+            if (!Number.isFinite(derivative)) return null;
+            row.set(columns.get(point)+axis,derivative);
+            magnitude = Math.max(magnitude,Math.abs(derivative));
+        }
+        if (!magnitude) continue;
+        for (const [index,coefficient] of row) row.set(index,coefficient/magnitude);
+        // Eliminate earlier independent rows, then choose the strongest remaining coefficient as pivot.
+        for (const [index,basis] of pivots) {
+            const factor = row.get(index) ?? 0;
+            if (Math.abs(factor) >= threshold)
+                for (const [column,value] of basis) row.set(column,(row.get(column) ?? 0)-factor*value);
+            row.delete(index);
+        }
+        let pivot, coefficient = threshold;
+        for (const [index,value] of row) if (Math.abs(value) > Math.abs(coefficient)) {
+            pivot = index;
+            coefficient = value;
+        }
+        if (pivot !== undefined) pivots.set(pivot,new Map([...row]
+            .filter(([,value]) => Math.abs(value) >= threshold)
+            .map(([index,value]) => [index,value/coefficient])));
+    }
+    return Math.max(0,degrees-pivots.size);
 }
 
 function shapeProfile(shape, points) {
@@ -494,4 +596,5 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     return { removed,pieces,shared };
 }
 
-if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,stitchSketchPath,closedSketchLoops,trimSketchSegment};
+if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,
+    sketchDegreesOfFreedom,stitchSketchPath,closedSketchLoops,trimSketchSegment};
