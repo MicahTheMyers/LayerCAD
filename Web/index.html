@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
-<link rel="stylesheet" href="style.css?v=workspace-17">
+<link rel="stylesheet" href="style.css?v=workspace-19">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -39,7 +39,11 @@
   <div id="workspace">
   <aside id="parts-panel"><h2>Parts <button id="toggle-parts" type="button" aria-label="Collapse Parts" aria-expanded="true">‹</button></h2><div id="parts"></div></aside>
   <div id="viewport">
-  <div id="view-controls"><svg id="view-cube" class="view-cube" viewBox="0 0 88 88" role="group" aria-label="View orientation. Drag to orbit or click a face."></svg><button id="fit" type="button">Reset view</button></div>
+  <div id="view-controls">
+    <svg id="view-cube" class="view-cube" viewBox="0 0 88 88" role="group" aria-label="View orientation. Drag to orbit or click a face."></svg>
+    <button id="fit" type="button">Reset view</button>
+    <button id="pan-view" type="button" aria-pressed="false" title="Pan the view by dragging, or hold Space while dragging">Pan</button>
+  </div>
   <output id="volume-label"></output>
   <form id="build-extrude" hidden aria-label="Extrude">
     <strong class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys">Extrude</strong>
@@ -113,5 +117,5 @@
     <div><button id="cancel-feature" type="button">Cancel</button><button id="apply-feature" type="submit">Apply</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-5" defer></script><script src="viewer.js?v=workspace-18" defer></script>
+<script src="sketch.js?v=editor-5" defer></script><script src="viewer.js?v=workspace-19" defer></script>
 </html>
