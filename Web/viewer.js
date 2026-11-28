@@ -220,6 +220,7 @@ function startViewer() {
     let tapStart = null;
     let vertexCount = 0, yaw = -0.6, pitch = 0.5, zoom = 1, pending = false, loadSequence = 0;
     let buildView = null, roll = 0;
+    let buildCameraOrigin = [0,0,0], viewRadius = 1;
     let cameraPan = [0,0,0], touchGesture = null;
     let selectedDetail = null, choosingSketchPlane = false;
     const dot = (a,b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
@@ -233,7 +234,7 @@ function startViewer() {
     }
     function cameraFrame() {
         let rows = cameraRows();
-        let origin = modelCenter, basis;
+        let origin = buildCameraOrigin, basis;
         if (!editor.hidden) {
             const part = sketchFrame();
             origin = modelPoint(part, [0,0,0]);
@@ -248,7 +249,7 @@ function startViewer() {
         };
     }
     function viewportScale(width, height) {
-        return Math.min(width, height) * 0.88 * zoom / plateDepth;
+        return Math.min(width, height) * 0.88 * zoom * modelRadius / viewRadius;
     }
     function positionSketch(frame, width, height) {
         const [u,v] = frame.basis;
@@ -333,6 +334,8 @@ function startViewer() {
         }
     }
     function fit() {
+        if (editor.hidden) buildCameraOrigin = modelCenter.slice();
+        viewRadius = modelRadius * plateDepth;
         yaw = editor.hidden ? -0.6 : 0;
         pitch = editor.hidden ? 0.5 : Math.PI / 2;
         zoom = 1;
@@ -653,7 +656,7 @@ function startViewer() {
             const part = project.Parts[selected];
             const mesh = transformMesh(solidMesh(part),
                 vertex => vertex.map((value, i) => i === axis ? 2*offset-value : value), true);
-            if (changeParts([...project.Parts, meshBody(part.Name + " mirror", mesh)], project.Parts.length)) fit();
+            changeParts([...project.Parts, meshBody(part.Name + " mirror", mesh)], project.Parts.length);
         } catch (error) { status.textContent = error.message; }
     };
     byId("circular-pattern").onclick = () => {
@@ -676,7 +679,7 @@ function startViewer() {
                 return meshBody(`${part.Name} copy ${i+1}`, transformMesh(original, ([x,y,z]) =>
                     [cx + (x-cx)*cos - (y-cy)*sin, cy + (x-cx)*sin + (y-cy)*cos, z]));
             });
-            if (changeParts([...project.Parts, ...copies])) fit();
+            changeParts([...project.Parts, ...copies]);
         } catch (error) { status.textContent = error.message; }
     };
     byId("split-body").onclick = () => {
@@ -714,7 +717,7 @@ function startViewer() {
                 };
                 return { A: point(triangle[0]), B: point(triangle[1]), C: point(triangle[2]) };
             });
-            if (changeParts(project.Parts.map(item => item === part ? meshBody(part.Name, triangles) : item))) fit();
+            changeParts(project.Parts.map(item => item === part ? meshBody(part.Name, triangles) : item));
         } catch (error) { status.textContent = error.message; }
     };
     function applyBoolean(stock, tool, operation, consumeTool) {
@@ -1007,7 +1010,7 @@ function startViewer() {
                     thickness, height, 0, 0)));
                 const triangles = walls.reduce((wall, next) =>
                     booleanEngine.combine(meshVectors(wall), meshVectors(next), "add"));
-                if (changeParts([...project.Parts, meshBody(tool, triangles)], project.Parts.length)) fit();
+                changeParts([...project.Parts, meshBody(tool, triangles)], project.Parts.length);
                 return;
             } else if (tool === "Sweep" || tool === "Pipe") {
                 const path = project.Parts[selected];
@@ -1046,9 +1049,9 @@ function startViewer() {
             const triangles = JSON.parse(geometryEngine.modelPart(tool, JSON.stringify(sources), a, b, c, d));
             let lowest = Infinity;
             for (const { A, B, C } of triangles) lowest = Math.min(lowest, A.Z, B.Z, C.Z);
-            if (changeParts([...project.Parts, { Kind: "Mesh", Name: tool, X: 0, Y: 0,
+            changeParts([...project.Parts, { Kind: "Mesh", Name: tool, X: 0, Y: 0,
                 Z: sources.length ? 0 : -lowest, Width: 0, Depth: 0, Height: 0, Mesh: { Triangles: triangles } }],
-                project.Parts.length)) fit();
+                project.Parts.length);
         } catch (error) { status.textContent = error.message; }
     };
     byId("primitive").onclick = () => {
@@ -1068,8 +1071,8 @@ function startViewer() {
         }
         const Kind = types[kind], Width = dimensions[0], Height = dimensions.at(-1);
         const Depth = kind === "cylinder" ? Width : dimensions[1];
-        if (changeParts([...project.Parts, { Kind, Width, Depth, Height, X: 0, Y: 0, Z: 0,
-            Name: `${Kind} ${project.Parts.length + 1}` }], project.Parts.length)) fit();
+        changeParts([...project.Parts, { Kind, Width, Depth, Height, X: 0, Y: 0, Z: 0,
+            Name: `${Kind} ${project.Parts.length + 1}` }], project.Parts.length);
     };
     byId("pattern").onclick = () => {
         const source = project.Parts[selected];
@@ -1086,7 +1089,7 @@ function startViewer() {
         const copies = Array.from({ length: count }, (_, i) => ({ ...source,
             X: source.X+x*(i+1), Y: source.Y+y*(i+1), Z: source.Z+z*(i+1),
             Name: `${source.Name} copy ${i+1}`, SketchId: undefined, SketchProfileIndex: undefined }));
-        if (changeParts([...project.Parts, ...copies])) fit();
+        changeParts([...project.Parts, ...copies]);
     };
     const extrudePanel = byId("build-extrude");
     makePopupDraggable(extrudePanel, byId("viewport"));
@@ -1389,7 +1392,6 @@ function startViewer() {
                 return;
             }
             closeExtrude();
-            fit();
             status.textContent = `Extruded ${distance} mm · ${operation}`;
         } catch (error) { errorText.textContent = error.message; }
     };
@@ -1427,6 +1429,7 @@ function startViewer() {
     const drawings = [];
     let activeDrawing = -1;
     const drawingCenters = byId("drawing-centers");
+    const sketchPointRadius = 1.4;
     const sketchOrigin = byId("sketch-origin");
     const drawingSnap = byId("drawing-snap");
     let drawingDrag = null, drawingMove = null;
@@ -1618,7 +1621,7 @@ function startViewer() {
         marker.dataset.drawing = index;
         marker.setAttribute("cx",110+x/divisor);
         marker.setAttribute("cy",110-y/divisor);
-        marker.setAttribute("r",3.4);
+        marker.setAttribute("r",sketchPointRadius);
         const title = document.createElementNS("http://www.w3.org/2000/svg","title");
         title.textContent = "Hold to move drawing";
         marker.append(title);
@@ -1721,7 +1724,7 @@ function startViewer() {
             const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
             dot.setAttribute("cx", x + 110);
             dot.setAttribute("cy", 110 - y);
-            dot.setAttribute("r", 1.4);
+            dot.setAttribute("r", sketchPointRadius);
             vertices.append(dot);
         }
         undoPoint.disabled = !(drawingMove && !drawingMove.undone) && (!points.length || !!rules.length);
@@ -1743,7 +1746,7 @@ function startViewer() {
         ++referenceSequence;
         calibration = null;
         if (active) {
-            if (editor.hidden) buildView = [yaw,pitch,roll,zoom,cameraPan];
+            if (editor.hidden) buildView = [yaw,pitch,roll,zoom,cameraPan,viewRadius];
             reference = project.Parts[editing]?.ReferenceImage ?? null;
             drawReference();
             const guide = faceSketch?.Guide ?? [];
@@ -1753,7 +1756,7 @@ function startViewer() {
         editor.hidden = !active;
         if (active) fit();
         else if (buildView) {
-            [yaw,pitch,roll,zoom,cameraPan] = buildView;
+            [yaw,pitch,roll,zoom,cameraPan,viewRadius] = buildView;
             buildView = null;
         }
         closeExtrude();
@@ -2479,5 +2482,6 @@ function startViewer() {
     });
     new ResizeObserver(redraw).observe(canvas);
     uploadPlate();
+    fit();
     refreshParts();
 }
