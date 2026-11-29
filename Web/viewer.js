@@ -2527,6 +2527,12 @@ function startViewer() {
     }
     let relations = [], relationPicks = [], relationHover = null;
     let failedConstraint = null;
+    const dimensionTool = byId("sketch-dimension"), dimensionKind = byId("sketch-dimension-kind");
+    const dimensionDialog = byId("sketch-dimension-dialog"), dimensionForm = byId("sketch-dimension-form");
+    const dimensionValue = byId("sketch-dimension-value"), dimensionReference = byId("sketch-dimension-reference");
+    const dimensionError = byId("sketch-dimension-error"), drivingDimensions = byId("sketch-driving-dimensions");
+    let dimensionEdit = null;
+    makePopupDraggable(dimensionDialog);
     const relationButtons = Object.fromEntries(["Coincident","Tangent","Equal","Parallel","Perpendicular","Concentric","Symmetry","Fix"].map(kind =>
         [kind,byId("constraint-"+kind.toLowerCase())]));
     const relationMarkers = byId("sketch-relation-markers");
@@ -2536,7 +2542,8 @@ function startViewer() {
     const mobilityPaths = [...byId("sketch-mobility").children];
     const mobilityKey = byId("sketch-mobility-key");
     let constraintStatusFrame = 0;
-    const related = drawing => !!drawing?.projectionPins?.length || drawing?.key && relations.some(relation =>
+    const related = (drawing,includeReference = false) => !!drawing?.projectionPins?.length || drawing?.key && relations.some(relation =>
+        (includeReference || !relation.Reference) &&
         sketchRelationReferences(relation).some(ref => ref.Drawing === drawing.key));
     let sketchSelectionMode = null, sketchSelection = new Set(), sketchSelectionDrag = null;
     let sketchClipboard = null;
@@ -2629,10 +2636,10 @@ function startViewer() {
     const placementLocks = [null,null];
     const lockedOutline = () => shape.value === "Polygon" && drawingLocks && !segmentDimensions(drawingLocks.Tool);
     const canUndoSketchPoint = () => points.length && !rules.length &&
-        !(activeDrawing >= 0 && splineShape(shape.value)) && !related(drawings[activeDrawing]) &&
+        !(activeDrawing >= 0 && splineShape(shape.value)) && !related(drawings[activeDrawing],true) &&
         (!drawingLocks || points.length > (drawings[activeDrawing]?.points.length ?? 0));
     function placementLabels() {
-        if (editor.hidden || !points.length || rules.length || lockedOutline() || related(drawings[activeDrawing]) ||
+        if (editor.hidden || !points.length || rules.length || lockedOutline() || related(drawings[activeDrawing],true) ||
             sketchModify || calibration || drawingDrag || geometryDrag?.moving)
             return [];
         if (shapePointCount() && points.length >= shapePointCount()) return [];
@@ -2756,7 +2763,7 @@ function startViewer() {
         if (!booleanEngine) return null;
         for (const [index,drawing] of drawings.entries()) {
             if (drawing.open || drawing.instance || isLinkedSource(drawing,drawings) || drawing.rules.length || drawing.locks ||
-                related(drawing)) continue;
+                related(drawing,true)) continue;
             const outline = drawing.outline.map(({X,Y}) => [X,Y]);
             for (const arc of sketchProfileArcs(outline,path.at(-1),path[0])) {
                 const loop = [...path,...arc];
@@ -2773,12 +2780,12 @@ function startViewer() {
         const drawing = next[index];
         if (drawing.instance || isLinkedSource(drawing,next) || drawing.rules.length || drawing.locks ||
             isSketchCurve(drawing) || splineShape(drawing.shape) ||
-            drawing.loopSource || related(drawing)) return next;
+            drawing.loopSource || related(drawing,true)) return next;
         let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
         let used = new Set([index]), open = drawing.open;
         if (open) {
             const path = stitchSketchPath(joined,next,index,other =>
-                other.instance || isLinkedSource(other,next) || other.loopSource || related(other));
+                other.instance || isLinkedSource(other,next) || other.loopSource || related(other,true));
             ({ points:joined, used } = path);
             open = !path.closed;
             if (open) {
@@ -2797,7 +2804,7 @@ function startViewer() {
             for (let i = 0; i < next.length; i++) {
                 const other = next[i];
                 if (used.has(i) || other.instance || isLinkedSource(other,next) || other.open || isSketchCurve(other) || splineShape(other.shape) ||
-                    other.rules.length || other.locks || related(other)) continue;
+                    other.rules.length || other.locks || related(other,true)) continue;
                 const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
                 if (!merged || merged.length > 256) continue;
                 joined = merged;
@@ -2853,7 +2860,7 @@ function startViewer() {
             if (regions.length < 2) return [drawing];
             if (drawing.instance || isLinkedSource(drawing,next))
                 throw new Error("Remove linked copies before splitting this profile.");
-            if (related(drawing)) throw new Error("Remove the affected sketch constraints before splitting this profile.");
+            if (related(drawing,true)) throw new Error("Remove the affected constraints and dimensions before splitting this profile.");
             split = true;
             return regions.map((points,region) => ({
                 open:false, points, outline:points.map(([X,Y]) => ({X,Y})),
@@ -2913,13 +2920,17 @@ function startViewer() {
         byId("sketch-combine").setAttribute("aria-pressed",mode === "combine");
         byId("sketch-break").setAttribute("aria-pressed",mode === "break");
         byId("sketch-offset").setAttribute("aria-pressed",mode === "offset");
+        dimensionTool.setAttribute("aria-pressed",mode === "dimension");
+        dimensionKind.hidden = mode !== "dimension";
         if (mode === "trim") status.textContent = "Hover or tap a segment to trim it.";
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select a closed profile to offset.";
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
+        if (mode === "dimension") sketchDimensionHint();
         if (relationButtons[mode]) showRelationHint();
         drawRelationList();
+        drawDrivingDimensions();
     }
     const isSketchCurve = drawing => ["Circle","Three-point circle","Arc"].includes(drawing.shape);
     const isSketchStraight = drawing => straightPath(drawing.shape) || drawing.shape === "Polygon";
@@ -2971,12 +2982,29 @@ function startViewer() {
         const validEdge = (ref,drawing) => isSketchStraight(drawing) && Number.isInteger(ref.Edge) &&
             ref.Edge >= 0 && ref.Edge < drawing.points.length-(drawing.open ? 1 : 0);
         return saved.slice(0,128).filter(relation => {
-            const { Kind,A,B,Axis,Position } = relation ?? {};
+            const { Kind,A,B,Axis,Position,Value,Sense,Reference } = relation ?? {};
             const a = byKey.get(A?.Drawing);
             if (!a) return false;
             if (Kind === "Fix") return validPoint(A,a) && Array.isArray(Position) &&
                 Position.length === 2 && Position.every(Number.isFinite);
             const b = byKey.get(B?.Drawing);
+            if (isSketchDimension(relation)) {
+                if (a.instance || b?.instance || !Number.isFinite(Value) || Value < 0 ||
+                    Value > (Kind === "Angle" ? 180 : 10000) ||
+                    !Reference && Kind !== "Angle" && Value === 0) return false;
+                const indexInProfile = (index,drawing) => Number.isInteger(index) && index >= 0 &&
+                    index < sketchDimensionVertices(drawing).length;
+                const dimensionEdge = (ref,drawing) => validEdge(ref,drawing) ||
+                    hasGeneratedDimensionEdges(drawing) && indexInProfile(ref.Edge,drawing);
+                if (Kind === "Length") return dimensionEdge(A,a);
+                if (Kind === "Radius" || Kind === "Diameter") return isSketchCurve(a);
+                if (Kind === "Angle") return (Sense === 1 || Sense === -1) && b &&
+                    dimensionEdge(A,a) && dimensionEdge(B,b);
+                const validDistance = (ref,drawing) => ref.Center ? isSketchCurve(drawing) :
+                    ref.ProfilePoint !== undefined ? hasGeneratedDimensionEdges(drawing) &&
+                        indexInProfile(ref.ProfilePoint,drawing) : validPoint(ref,drawing);
+                return b && validDistance(A,a) && validDistance(B,b);
+            }
             if (!b) return false;
             if (Kind === "Coincident") return validPoint(A,a) && validPoint(B,b);
             if (Kind === "Equal") return validEdge(A,a) && validEdge(B,b) ||
@@ -3208,6 +3236,29 @@ function startViewer() {
     function tangentEnds(drawing) {
         return drawing.shape === "Arc" ? [0,1] : drawing.shape === "Spline" ? [0,drawing.points.length-2] : [];
     }
+    function sketchDimensionHint() {
+        const kind = dimensionKind.value, second = relationPicks.length > 0;
+        status.textContent = ({
+            Auto: second ? "Pick the second point or center." : "Pick an edge, circle, arc, or the first point.",
+            Distance:second ? "Pick the second point or center." : "Pick the first point or center.",
+            Length:"Pick a straight edge.", Angle:second ? "Pick the second straight edge." : "Pick the first straight edge.",
+            Radius:"Pick a circle or arc.", Diameter:"Pick a circle or arc."
+        })[kind];
+    }
+    dimensionTool.onclick = () => {
+        if (sketchModify === "dimension") {
+            setSketchModify(null);
+            sketchHint();
+        } else if (startDrawing()) {
+            ensureDrawingKeys();
+            setSketchModify("dimension");
+            drawSketch();
+        }
+    };
+    dimensionKind.onchange = () => {
+        setSketchModify("dimension");
+        plane.focus({ preventScroll:true });
+    };
     function relationAt(event) {
         const matrix = sketchSurface.getScreenCTM();
         const screen = ([x,y]) => {
@@ -3235,6 +3286,29 @@ function startViewer() {
             const drawing = relationEntity(item);
             const { points } = drawing;
             const straight = isSketchStraight(drawing);
+            if (sketchModify === "dimension") {
+                const kind = dimensionKind.value;
+                const pointMode = kind === "Distance" || kind === "Auto";
+                const generated = hasGeneratedDimensionEdges(drawing);
+                const vertices = sketchDimensionVertices(drawing);
+                if (pointMode) {
+                    const indices = straight ? points.map((_,i) => i) : splineShape(drawing.shape) ?
+                        points.flatMap((_,i) => i%2 === 0 ? [i] : []) : tangentEnds(drawing);
+                    for (const i of indices) consider(drawing,[points[i]],{ Point:i });
+                    if (generated) vertices.forEach((point,i) => consider(drawing,[point],{ ProfilePoint:i }));
+                    if (isSketchCurve(drawing)) consider(drawing,[sketchCurveCenter(points)],{ Center:true });
+                }
+                if ((straight || generated) && (["Length","Angle"].includes(kind) || kind === "Auto" && !relationPicks.length)) {
+                    for (let i = 0; i < vertices.length-(drawing.open ? 1 : 0); i++)
+                        consider(drawing,[vertices[i],vertices[(i+1)%vertices.length]],{ Edge:i });
+                }
+                if (isSketchCurve(drawing) && (["Radius","Diameter"].includes(kind) || kind === "Auto" && !relationPicks.length)) {
+                    const curve = drawing.outline.map(({X,Y}) => [X,Y]);
+                    if (!drawing.open) curve.push(curve[0]);
+                    consider(drawing,curve,{});
+                }
+                continue;
+            }
             if (sketchModify === "Tangent") {
                 if (straight && relationPicks[0]?.Edge === undefined) {
                     for (let i = 0; i < points.length-(drawing.open ? 1 : 0); i++)
@@ -3267,7 +3341,12 @@ function startViewer() {
     function relationSamples(ref) {
         const source = (failedConstraint?.sources ?? drawings).find(item => item.key === ref.Drawing);
         const drawing = relationEntity(source);
-        if (ref.Edge !== undefined) return [drawing.points[ref.Edge],drawing.points[(ref.Edge+1)%drawing.points.length]];
+        if (ref.Center) return [sketchCurveCenter(drawing.points)];
+        if (ref.Edge !== undefined || ref.ProfilePoint !== undefined) {
+            const vertices = sketchDimensionVertices(drawing);
+            return ref.ProfilePoint !== undefined ? [vertices[ref.ProfilePoint]] :
+                [vertices[ref.Edge],vertices[(ref.Edge+1)%vertices.length]];
+        }
         if (ref.Point !== undefined) return [drawing.points[ref.Point]];
         const curve = drawing.outline.map(({X,Y}) => [X,Y]);
         if (!drawing.open) curve.push(curve[0]);
@@ -3305,7 +3384,134 @@ function startViewer() {
         }
     }
     function sameRelationReference(a,b) {
-        return (!a || !b) ? a === b : a.Drawing === b.Drawing && a.Edge === b.Edge && a.Point === b.Point;
+        return (!a || !b) ? a === b : a.Drawing === b.Drawing && a.Edge === b.Edge &&
+            a.Point === b.Point && a.Center === b.Center && a.ProfilePoint === b.ProfilePoint;
+    }
+    function pickSketchDimension(event) {
+        const hit = relationAt(event);
+        if (!hit) return;
+        const item = drawings.find(drawing => drawing.key === hit.Drawing);
+        const kind = dimensionKind.value;
+        const Kind = kind !== "Auto" ? kind : hit.Point !== undefined || hit.Center || hit.ProfilePoint !== undefined ? "Distance" :
+            hit.Edge !== undefined ? "Length" : item.shape === "Arc" ? "Radius" : "Diameter";
+        if (["Distance","Angle"].includes(Kind) && !relationPicks.length) {
+            relationPicks = [hit];
+            relationHover = null;
+            paintRelationMarkers();
+            sketchDimensionHint();
+            return;
+        }
+        const [A,B] = [...relationPicks,hit];
+        const duplicate = relations.find(relation =>
+            (relation.Kind === Kind || ["Radius","Diameter"].includes(relation.Kind) &&
+                ["Radius","Diameter"].includes(Kind)) &&
+            (sameRelationReference(A,relation.A) && sameRelationReference(B,relation.B) ||
+                B && sameRelationReference(A,relation.B) && sameRelationReference(B,relation.A)));
+        if (duplicate) editSketchDimension(duplicate,duplicate.Kind === Kind ? duplicate : { Kind,A,B });
+        else editSketchDimension(null,{ Kind,A,B });
+    }
+    function dimensionEntityMap(items = drawings) {
+        return new Map(items.map(item => [item.key,relationEntity(item)]));
+    }
+    function editSketchDimension(existing,definition = existing) {
+        if (sketchSelectionDrag || geometryDrag || dimensionDialog.open) return;
+        if (!startDrawing()) return;
+        const { Kind } = definition;
+        const measured = sketchDimensionGeometry(dimensionEntityMap(),definition).measure();
+        if (!Number.isFinite(measured)) {
+            status.textContent = "The selected geometry has no measurable dimension.";
+            return;
+        }
+        const value = existing?.Kind === Kind && !existing.Reference ? existing.Value : Math.abs(measured);
+        dimensionEdit = { existing,definition,measured };
+        byId("sketch-dimension-title").textContent = Kind;
+        byId("sketch-dimension-unit").textContent = `Value (${Kind === "Angle" ? "°" : units})`;
+        dimensionValue.value = Number((Kind === "Angle" ? value : value/unitScale()).toPrecision(12));
+        dimensionReference.checked = existing?.Reference === true;
+        dimensionValue.disabled = dimensionReference.checked;
+        dimensionError.hidden = true;
+        dimensionDialog.showModal();
+        if (!dimensionValue.disabled) {
+            dimensionValue.focus();
+            dimensionValue.select();
+        }
+    }
+    dimensionReference.onchange = () => { dimensionValue.disabled = dimensionReference.checked; };
+    byId("sketch-dimension-cancel").onclick = () => dimensionDialog.close();
+    dimensionDialog.onclose = () => {
+        dimensionEdit = null;
+        relationPicks = [];
+        relationHover = null;
+        paintRelationMarkers();
+        if (sketchModify === "dimension" && !failedConstraint) sketchDimensionHint();
+        plane.focus({ preventScroll:true });
+    };
+    dimensionForm.onsubmit = event => {
+        event.preventDefault();
+        const { existing,definition,measured } = dimensionEdit;
+        const { Kind,A,B } = definition;
+        const Reference = dimensionReference.checked;
+        const Value = Reference ? Math.abs(measured) : Kind === "Angle" ? dimensionValue.valueAsNumber : readLength(dimensionValue);
+        const max = Kind === "Angle" ? 180 : 10000;
+        dimensionError.hidden = true;
+        if (!Number.isFinite(Value) || Value < 0 || Value > max || !Reference && Kind !== "Angle" && Value <= 0) {
+            dimensionError.textContent = Kind === "Angle" ? "Enter an angle between 0° and 180°." :
+                `Enter a positive dimension up to ${shownLength(max)} ${units}.`;
+            dimensionError.hidden = false;
+            return;
+        }
+        if (!existing && relations.length >= 128) {
+            dimensionError.textContent = "A sketch can contain up to 128 constraints and dimensions.";
+            dimensionError.hidden = false;
+            return;
+        }
+        const relation = { Kind,A,B,Value,Reference:Reference || undefined,
+            Sense:Kind === "Angle" ? definition.Sense ?? (measured < 0 ? -1 : 1) : undefined };
+        const base = relations.filter(item => item !== existing);
+        const next = existing ? relations.map(item => item === existing ? relation : item) : [...relations,relation];
+        const affected = new Set(sketchRelationReferences(relation).map(ref => ref.Drawing));
+        const candidates = drawings.map(item => affected.has(item.key) ? relationEntity(item) : item);
+        try {
+            const solved = Reference ? candidates : solveDrivingDimension(candidates,next,relation,base);
+            commitRelationEdit(drawings,solved,next);
+            dimensionDialog.close();
+            status.textContent = Reference ? "Reference dimension saved." : `${Kind} dimension applied.`;
+        } catch (error) {
+            showSketchConflict(candidates,relation,drawings,base);
+            dimensionError.textContent = error.message;
+            dimensionError.hidden = false;
+        }
+    };
+    function solveDrivingDimension(candidates,relations,relation,existing) {
+        const { Kind,A,B,Value,Sense } = relation;
+        const moving = candidates.find(item => item.key === (B ?? A).Drawing);
+        const free = !moving.rules.length && !moving.locks && !moving.projectionPins?.length &&
+            !existing.some(item => !item.Reference && sketchRelationReferences(item).some(ref => ref.Drawing === moving.key));
+        let seed = candidates;
+        if (free && Kind === "Angle" && A.Drawing !== B.Drawing && moving.shape === "Line") {
+            const source = sketchDimensionVertices(candidates.find(item => item.key === A.Drawing));
+            const [x,y] = sketchDelta(source[A.Edge],source[(A.Edge+1)%source.length]);
+            const [a,b] = moving.points;
+            const angle = Math.atan2(y,x)+Sense*Value*Math.PI/180;
+            const length = Math.hypot(...subtract(b,a));
+            seed = candidates.map(item => item === moving ? { ...item,points:[a,[a[0]+length*Math.cos(angle),a[1]+length*Math.sin(angle)]] } : item);
+        } else if (free && ["Radius","Diameter"].includes(Kind) && moving.shape !== "Circle") {
+            const { measure } = sketchDimensionGeometry(new Map(candidates.map(item => [item.key,item])),relation);
+            const ratio = Value/measure(), center = sketchCurveCenter(moving.points);
+            seed = candidates.map(item => item === moving ? { ...item,points:item.points.map(point =>
+                point.map((value,i) => center[i]+(value-center[i])*ratio)) } : item);
+        } else if (free && Kind === "Distance" && A.Drawing !== B.Drawing &&
+            sketchDimensionGeometry(new Map(candidates.map(item => [item.key,item])),relation).measure() < 1e-8) {
+            seed = candidates.map(item => item === moving ?
+                { ...item,points:item.points.map(([x,y]) => [x+Value,y]) } : item);
+        }
+        const pin = Kind === "Length" ? { drawing:A.Drawing,point:hasGeneratedDimensionEdges(moving) ? 0 : A.Edge } :
+            B && A.Drawing !== B.Drawing ? { drawing:A.Drawing } : null;
+        if (pin) {
+            try { return resolveRelations(seed,relations,pin); }
+            catch { /* Allow other geometry to move if the preferred anchor is overconstrained. */ }
+        }
+        return resolveRelations(seed,relations);
     }
     function applySketchRelation(event) {
         const hit = relationAt(event);
@@ -3373,12 +3579,12 @@ function startViewer() {
             status.textContent = error.message;
         }
     }
-    function showSketchConflict(candidates,attempted,sources = candidates) {
+    function showSketchConflict(candidates,attempted,sources = candidates,existing = relations) {
         const rule = attempted.Rule;
         const opposite = rule && rule.Kind < 2 && candidates.find(drawing => drawing.key === attempted.A.Drawing)
             ?.rules.find(item => item.Vertex === rule.Vertex && Number(item.Kind) === 1-rule.Kind);
         const diagnosis = opposite ? { items:[{ drawing:attempted.A.Drawing,rule:opposite }],complete:true } :
-            findSketchConflict(candidates,relations,attempted,(items,next) => {
+            findSketchConflict(candidates,existing,attempted,(items,next) => {
             try { resolveRelations(items,next); return true; }
             catch { return false; }
             });
@@ -3387,6 +3593,7 @@ function startViewer() {
         relationHover = null;
         drawRelationList();
         paintRelationMarkers();
+        drawDrivingDimensions();
     }
     const vertexRuleName = rule => ["Horizontal Edge","Vertical Edge","Coincident with Origin"][Number(rule.Kind)];
     function conflictReference(item) {
@@ -3401,7 +3608,7 @@ function startViewer() {
         relationList.replaceChildren(...relations.map((relation,index) => {
             const row = document.createElement("li");
             const button = document.createElement("button");
-            const label = relationButtons[relation.Kind].textContent;
+            const label = relationButtons[relation.Kind]?.textContent ?? `${relation.Kind} dimension`;
             row.append(document.createTextNode(`${label} · ${sketchRelationReferences(relation).map(number).join(", ")} `));
             row.classList.toggle("conflict",conflicts.has(relation));
             button.type = "button";
@@ -3414,14 +3621,22 @@ function startViewer() {
                     status.textContent = "Sketch constraint removed.";
                 } catch (error) { status.textContent = error.message; }
             };
+            if (isSketchDimension(relation)) {
+                const edit = document.createElement("button");
+                edit.type = "button";
+                edit.textContent = "Edit";
+                edit.setAttribute("aria-label",`Edit ${relation.Kind.toLowerCase()} dimension`);
+                edit.onclick = () => editSketchDimension(relation);
+                row.append(edit);
+            }
             row.append(button);
             return row;
         }));
         conflictSummary.hidden = !failedConstraint;
         if (!failedConstraint) return;
         const { Kind,Rule } = failedConstraint.attempted;
-        const name = Rule ? vertexRuleName(Rule) : relationButtons[Kind].textContent;
-        conflictSummary.textContent = `Couldn’t add ${name}. ` + (failedConstraint.items.length ?
+        const name = Rule ? vertexRuleName(Rule) : relationButtons[Kind]?.textContent ?? Kind.toLowerCase()+" dimension";
+        conflictSummary.textContent = `Couldn’t apply ${name}. ` + (failedConstraint.items.length ?
             (failedConstraint.complete ? "Conflicts highlighted below." : "Possible conflicts highlighted below.") :
             "Check the highlighted geometry.");
         function addConflict(text, attempted = false) {
@@ -3516,6 +3731,7 @@ function startViewer() {
         return -1;
     }
     function applySketchModify(event) {
+        if (sketchModify === "dimension") { pickSketchDimension(event); return; }
         if (sketchModify === "project") { addSketchProjection(event); return; }
         if (relationButtons[sketchModify]) { applySketchRelation(event); return; }
         try {
@@ -3734,6 +3950,7 @@ function startViewer() {
         for (let count = 0; count !== keys.size;) {
             count = keys.size;
             for (const relation of relations) {
+                if (relation.Reference) continue;
                 const refs = sketchRelationReferences(relation);
                 if (refs.some(ref => keys.has(ref.Drawing))) for (const ref of refs) keys.add(ref.Drawing);
             }
@@ -3833,6 +4050,7 @@ function startViewer() {
         }
         drawSketchCopyList();
         drawSketchDimensions(profile,open);
+        drawDrivingDimensions();
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
         const drawingGroup = byId("sketch-drawings");
@@ -3875,8 +4093,8 @@ function startViewer() {
         rulePicker.disabled = shape.value !== "Polygon" || points.length < 3;
         byId("move-vertex").disabled = !points.length || !!rules.length || !!drawingLocks;
         byId("remove-vertex").disabled = !points.length || !!rules.length || !!drawingLocks ||
-            splineShape(shape.value) || !!related(drawings[activeDrawing]);
-        byId("add-vertex").disabled = !!rules.length || !!lockedOutline() || !!related(drawings[activeDrawing]) ||
+            splineShape(shape.value) || !!related(drawings[activeDrawing],true);
+        byId("add-vertex").disabled = !!rules.length || !!lockedOutline() || !!related(drawings[activeDrawing],true) ||
             activeDrawing >= 0 && splineShape(shape.value);
         renderPlacement();
         updateSelectionTools();
@@ -3941,6 +4159,86 @@ function startViewer() {
     }
     const inlineDimension = byId("inline-dimension");
     const dimensionLayer = byId("sketch-dimensions");
+    function dimensionCaption({ Kind,Value,Reference },measured = Value) {
+        const rounded = Kind === "Angle" ? Number(measured.toFixed(2))+"°" :
+            shownLength(measured,units === "in" ? 4 : 3)+" "+units;
+        const label = (Kind === "Radius" ? "R " : Kind === "Diameter" ? "⌀ " : "") + rounded;
+        return Reference ? "(" + label + ")" : label;
+    }
+    function dimensionAnnotation(relation,guides,angle) {
+        const [a,b] = guides[0];
+        const [x,y] = sketchDelta(a,b), length = Math.hypot(x,y);
+        const svg = ([x,y]) => `${110+x},${110-y}`;
+        const line = (a,b) => `M ${svg(a)} L ${svg(b)} `;
+        if (relation.Kind === "Angle") {
+            const [c,d] = guides[1];
+            const [u,v] = sketchDelta(c,d);
+            const cross = x*v-y*u;
+            const [dx,dy] = sketchDelta(a,c);
+            const t = Math.abs(cross) > 1e-7 ? (dx*v-dy*u)/cross : Infinity;
+            const intersection = [a[0]+t*x,a[1]+t*y];
+            const near = [a,b,c,d].some(point => Math.hypot(...sketchDelta(intersection,point)) < 35);
+            const center = near ? intersection : [(a[0]+b[0]+c[0]+d[0])/4,(a[1]+b[1]+c[1]+d[1])/4];
+            const start = Math.atan2(y,x), sweep = angle*Math.PI/180;
+            const at = (angle,radius) => [center[0]+Math.cos(angle)*radius,center[1]+Math.sin(angle)*radius];
+            const radius = 10, first = at(start,radius), second = at(start+sweep,radius);
+            return { path:line(center,first)+line(center,second)+
+                `M ${svg(first)} A ${radius} ${radius} 0 0 ${sweep < 0 ? 1 : 0} ${svg(second)}`,
+            label:at(start+sweep/2,radius+5) };
+        }
+        const radial = ["Radius","Diameter"].includes(relation.Kind);
+        const normal = length ? [-y/length,x/length] : [0,1];
+        const offset = radial ? 0 : 6;
+        const shift = (point,amount) => point.map((value,i) => value+normal[i]*amount);
+        const start = shift(a,offset), end = shift(b,offset);
+        const mark = point => line(shift(point,-1.2),shift(point,1.2));
+        const axis = length ? [x/length,y/length] : [1,0];
+        const label = radial ? shift(b.map((value,i) => value+axis[i]*5),3) :
+            shift([(a[0]+b[0])/2,(a[1]+b[1])/2],offset+2);
+        return { path:(radial ? "" : line(a,start)+line(b,end))+line(start,end)+mark(start)+mark(end),label };
+    }
+    function drawDrivingDimensions() {
+        const items = relations.filter(isSketchDimension);
+        if (!items.length) { drivingDimensions.replaceChildren(); return; }
+        const entities = dimensionEntityMap();
+        const conflicts = new Set(failedConstraint?.items.map(item => item.relation));
+        const svg = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+        drivingDimensions.replaceChildren(...items.flatMap(relation => {
+            const { A,B,Kind } = relation;
+            if (!entities.has(A.Drawing) || B && !entities.has(B.Drawing)) return [];
+            const { guides,measure } = sketchDimensionGeometry(entities,relation);
+            const measured = measure();
+            if (!Number.isFinite(measured)) return [];
+            const annotation = dimensionAnnotation(relation,guides(),measured);
+            const group = svg("g"), path = svg("path"), label = svg("text");
+            group.dataset.dimension = Kind;
+            group.classList.toggle("reference",!!relation.Reference);
+            group.classList.toggle("conflict",conflicts.has(relation));
+            path.setAttribute("d",annotation.path);
+            label.setAttribute("x",110+annotation.label[0]);
+            label.setAttribute("y",110-annotation.label[1]);
+            label.setAttribute("text-anchor","middle");
+            label.setAttribute("font-size",4);
+            label.setAttribute("role","button");
+            label.setAttribute("tabindex",0);
+            label.textContent = dimensionCaption(relation,relation.Reference ? Math.abs(measured) : relation.Value);
+            label.setAttribute("aria-label",`Edit ${Kind.toLowerCase()} dimension ${label.textContent}`);
+            label.onpointerdown = event => {
+                if (event.button !== 0 || sketchSelectionMode || panEnabled || spaceHeld ||
+                    sketchModify && sketchModify !== "dimension") return;
+                event.preventDefault();
+                event.stopPropagation();
+                editSketchDimension(relation);
+            };
+            label.onkeydown = event => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                editSketchDimension(relation);
+            };
+            group.append(path,label);
+            return [group];
+        }));
+    }
     function addDimensionLabel(index,axis,x,y,distance,name,locked,center = false) {
         const label = document.createElementNS("http://www.w3.org/2000/svg","text");
         label.setAttribute("x",x);
@@ -4582,7 +4880,7 @@ function startViewer() {
                 paintSketchProjections();
                 return;
             }
-            if (relationButtons[sketchModify]) {
+            if (relationButtons[sketchModify] || sketchModify === "dimension") {
                 const target = relationAt(event);
                 if (JSON.stringify(target) !== JSON.stringify(relationHover)) {
                     relationHover = target;
@@ -4699,7 +4997,7 @@ function startViewer() {
     });
     function addSketchPoint(next,projection = null) {
         if (points.length >= 256 && !splineShape(shape.value) || rules.length || lockedOutline() ||
-            related(drawings[activeDrawing])) return;
+            related(drawings[activeDrawing],true)) return;
         next = lockedEndpoint(next);
         if (next.some(value => Math.abs(value) > 110)) return;
         if (splineShape(shape.value)) {
@@ -4858,7 +5156,7 @@ function startViewer() {
     });
     document.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
-        if (sketchCopyDialog.open) return;
+        if (sketchCopyDialog.open || dimensionDialog.open) return;
         const key = event.key.toLowerCase(), command = event.ctrlKey || event.metaKey;
         if (geometryDrag && (key === "escape" || command && key === "z")) {
             event.preventDefault();
@@ -4950,6 +5248,8 @@ function startViewer() {
                 setSketchSelectionMode(null);
                 sketchHint();
             };
+        } else if (key === "d" && !command && !event.altKey) {
+            action = () => dimensionTool.click();
         } else if (key === "t" && !command) {
             action = () => byId("sketch-trim").click();
         } else if (key === "l" && !command) {
