@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-60">
+<link rel="stylesheet" href="style.css?v=workspace-61">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -100,6 +100,12 @@
     <button id="multi-select" type="button" aria-label="Multi-select" title="Multi-select faces, edges and profiles" aria-pressed="false">
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 12H2V2h10v2m-5 3h11v11H7zm5.5 2.5v6m-3-3h6"/></svg>
     </button>
+    <div id="sketch-selection-actions" role="group" aria-label="Selected drawings" hidden>
+      <button id="move-sketch-selection" type="button">Move</button>
+      <button id="copy-sketch-selection" type="button">Copy</button>
+      <button id="paste-sketch-selection" type="button">Paste</button>
+      <button id="delete-sketch-selection" type="button">Delete</button>
+    </div>
   </div>
   <output id="volume-label"></output>
   <div id="part-menu" role="group" aria-label="Part actions" hidden>
@@ -253,6 +259,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-18" defer></script><script src="viewer.js?v=workspace-60" defer></script>
+<script src="sketch.js?v=editor-18" defer></script><script src="viewer.js?v=workspace-61" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

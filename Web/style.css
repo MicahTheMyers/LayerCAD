@@ -192,6 +192,12 @@ main { border: 0; }
 #selection-tools button[aria-pressed="true"], #measure[aria-pressed="true"], #measure-points[aria-pressed="true"] { background: #1c5685; }
 #selection-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #selection-overlay polygon { stroke: #8fcfff; fill: #3989cb33; }
+#sketch-selection-actions:not([hidden]) { display: flex; gap: 4px; }
+#sketch-selection-actions button { width: auto; padding-inline: 7px; }
+.sketch-select-mode #selection-overlay { z-index: 2; }
+.sketch-select-mode #sketch-plane { cursor: default; }
+.sketch-select-mode :is(#sketch-mobility, #drawing-centers, #sketch-dimensions) { visibility: hidden; }
+.sketch-select-mode #sketch-plane.dragging-selection { cursor: grabbing; }
 #part-menu { position: fixed; z-index: 20; padding: 5px; border: 1px solid #52647a; border-radius: 5px; background: #172435; }
 #part-menu:not([hidden]) { display: grid; gap: 3px; }
 #part-menu button { text-align: left; }
@@ -233,7 +239,8 @@ main { border: 0; }
 #spline-handles .guides { fill: none; stroke: #a79be5; stroke-dasharray: 3 3; }
 #spline-handles .fixed { fill: #a9bccf; stroke: #111c29; }
 #spline-handles .movable { fill: #b9a4ff; stroke: #111c29; }
-#sketch-mobility-key { display: flex; position: absolute; bottom: 12px; left: 12px; gap: 10px; padding: 5px 8px; background: #131f30; border-radius: 4px; pointer-events: none; }
+#sketch-mobility-key { display: flex; position: absolute; bottom: 49px; left: 12px; gap: 10px; padding: 5px 8px; background: #131f30; border-radius: 4px; pointer-events: none; }
+.sketch-select-mode #sketch-mobility-key { visibility: hidden; }
 #sketch-mobility-key span { color: #a9bccf; }
 #sketch-mobility-key span:first-child { color: #4bdcff; }
 #sketch-mobility-key span::before { content: ""; display: inline-block; width: 13px; margin: 0 4px 3px 0; border-top: 2px solid currentColor; }
@@ -257,6 +264,8 @@ main { border: 0; }
 #feature-error:empty { display: none; }
 #sketch-drawings polygon, #sketch-drawings polyline { stroke: #74b9df; stroke-width: .6; fill: none; pointer-events: none; }
 #sketch-drawings polygon { fill: #1769c42a; }
+#sketch-drawings .sketch-selected { stroke: #ffb478; stroke-width: 2; vector-effect: non-scaling-stroke; }
+#sketch-drawings polygon.sketch-selected { fill: #ff9c493b; }
 #extrude-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #extrude-arrow { fill: none; stroke: #83ffc1; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
 #extrude-arrow.cut { stroke: #ff9298; }
