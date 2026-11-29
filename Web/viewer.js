@@ -701,6 +701,13 @@ function startViewer() {
             }
             return assignFeatureIds(result,step.Id);
         }
+        if (type === "sweep") {
+            if (!geometryEngine) throw new Error("The geometry engine is still loading.");
+            const profile = sweepSketchInput(parts,args.Profile,false);
+            const rail = sweepSketchInput(parts,args.Rail,true);
+            const triangles = JSON.parse(geometryEngine.modelPart("Sweep",JSON.stringify([profile,rail]),0,0,0,0));
+            return [...parts,{ ...meshBody(step.Label,triangles),WebFeatureId:step.Id }];
+        }
         if (type === "face-extrude") {
             const index = featureIndex(parts,args.Target);
             const part = parts[index], face = replayPlanarFace(part,args.Point,args.Frame);
@@ -1019,6 +1026,20 @@ function startViewer() {
     }
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
     const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
+    function sweepSketchReference(part,index) {
+        return { Target:part.WebFeatureId,Index:index,Key:part.SketchControls?.[index]?.Key,
+            Loop:part.LoopProfiles?.find(item => item.Profile === index)?.Signature };
+    }
+    function sweepSketchInput(parts,ref,rail) {
+        const part = parts[featureIndex(parts,ref.Target)], closed = sketchProfiles(part);
+        let index = ref.Index;
+        if (ref.Key) index = part.SketchControls?.findIndex(item => item?.Key === ref.Key) ?? -1;
+        else if (ref.Loop) index = part.LoopProfiles?.find(item => JSON.stringify(item.Signature) === JSON.stringify(ref.Loop))?.Profile ?? -1;
+        const outline = rail ? part.OpenPaths?.[index-closed.length] : closed[index];
+        if (!outline) throw new Error(rail ? "The selected sweep path is missing or closed." : "The selected sweep profile is missing.");
+        return { ...part,Profile:rail ? null : outline,AdditionalProfiles:null,OpenPaths:rail ? [outline] : null,
+            Constraints:null,Dimensions:null };
+    }
     function selectPart(index,drawing = -1, toggle = false) {
         selectedElements.clear();
         extrudeFace = selectedDetail = null;
@@ -1779,9 +1800,17 @@ function startViewer() {
                 if (path?.Kind !== "Sketch" || !path.OpenPaths?.length)
                     throw new Error("Select a sketch containing an open path.");
                 if (tool === "Sweep") {
-                    const profile = project.Parts.find(part => part.Kind === "Sketch" && part.Profile && !part.Hidden && part !== path);
-                    if (!profile) throw new Error("Show a separate closed profile for Sweep.");
-                    sources = [profile, path];
+                    const picked = [...selectedElements.values()].find(({index,profile}) =>
+                        profile >= 0 && !!sketchProfiles(project.Parts[index])[profile]);
+                    const profile = picked ? project.Parts[picked.index] :
+                        project.Parts.find(part => part.Kind === "Sketch" && part.Profile && !part.Hidden && part !== path) ??
+                        (path.Profile ? path : null);
+                    if (!profile) throw new Error("Show a closed profile for Sweep.");
+                    const closedCount = sketchProfiles(path).length;
+                    const railIndex = selectedDrawing >= closedCount ? selectedDrawing : closedCount;
+                    commitFeature("sweep","Sweep",{ Profile:sweepSketchReference(profile,picked?.profile ?? 0),
+                        Rail:sweepSketchReference(path,railIndex) },project.Parts.length);
+                    return;
                 } else {
                     const answer = promptLengths("Outer radius and wall thickness (mm)", "5, 1");
                     if (answer === null) return;
@@ -2566,6 +2595,9 @@ function startViewer() {
     };
     const twoPointShape = (tool = shape.value) => ["Line","Rectangle","Circle","Triangle","Ellipse","Hexagon"].includes(tool);
     const straightPath = tool => tool === "Line" || tool === "Open path";
+    const openSketchTool = tool => straightPath(tool) || tool === "Arc" || tool === "Spline";
+    const splineKnots = () => points.filter((_,i) => i%2 === 0);
+    const lastSketchAnchor = () => points.at(splineShape(shape.value) ? -2 : -1);
     const segmentDimensions = tool => straightPath(tool) || tool === "Polygon";
     function placementNames(tool) {
         if (["Rectangle","Triangle","Ellipse"].includes(tool)) return ["Width","Height"];
@@ -2591,7 +2623,8 @@ function startViewer() {
     const placementLocks = [null,null];
     const lockedOutline = () => shape.value === "Polygon" && drawingLocks && !segmentDimensions(drawingLocks.Tool);
     const canUndoSketchPoint = () => points.length && !rules.length &&
-        !related(drawings[activeDrawing]) && (!drawingLocks || points.length > (drawings[activeDrawing]?.points.length ?? 0));
+        !(activeDrawing >= 0 && splineShape(shape.value)) && !related(drawings[activeDrawing]) &&
+        (!drawingLocks || points.length > (drawings[activeDrawing]?.points.length ?? 0));
     function placementLabels() {
         if (editor.hidden || !points.length || rules.length || lockedOutline() || related(drawings[activeDrawing]) ||
             sketchModify || calibration || drawingDrag || geometryDrag?.moving)
@@ -2648,7 +2681,7 @@ function startViewer() {
     });
     function currentDrawing(closePolyline = false) {
         const tool = closePolyline ? "Polygon" : shape.value;
-        const open = straightPath(tool) || tool === "Arc";
+        const open = openSketchTool(tool);
         const outline = straightPath(tool) ? points : shapeProfile(tool, points);
         if (open && (outline.length < 2 || outline.some((point,i) => i &&
             point.every((value, axis) => value === outline[i-1][axis]))))
@@ -2685,7 +2718,8 @@ function startViewer() {
     }
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
-        if (drawing.rules.length || drawing.locks || isSketchCurve(drawing) || drawing.loopSource || related(drawing)) return next;
+        if (drawing.rules.length || drawing.locks || isSketchCurve(drawing) || splineShape(drawing.shape) ||
+            drawing.loopSource || related(drawing)) return next;
         let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
         let used = new Set([index]), open = drawing.open;
         if (open) {
@@ -2707,7 +2741,8 @@ function startViewer() {
             // Restart after each join so a bridge can connect several profiles.
             for (let i = 0; i < next.length; i++) {
                 const other = next[i];
-                if (used.has(i) || other.open || isSketchCurve(other) || other.rules.length || other.locks || related(other)) continue;
+                if (used.has(i) || other.open || isSketchCurve(other) || splineShape(other.shape) ||
+                    other.rules.length || other.locks || related(other)) continue;
                 const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
                 if (!merged || merged.length > 256) continue;
                 joined = merged;
@@ -2781,9 +2816,10 @@ function startViewer() {
             const joined = split !== next ? split : activeDrawing < 0 && points.length ?
                 joinSketchDrawing(next,next.length-1,onlyIfJoined) : next;
             if (onlyIfJoined && joined === next) return false;
-            const placedLine = activeDrawing < 0 && shape.value === "Line" && points.length === 2;
-            if (joined !== next || placedLine) {
-                topologyUndo.push(snapshot(split !== next || placedLine ? drawings : next));
+            const placedPath = activeDrawing < 0 && (shape.value === "Line" && points.length === 2 ||
+                splineShape(shape.value) && points.length >= 4);
+            if (joined !== next || placedPath) {
+                topologyUndo.push(snapshot(split !== next || placedPath ? drawings : next));
                 topologyRedo.length = 0;
             }
             drawings.splice(0,drawings.length,...joined);
@@ -2839,9 +2875,10 @@ function startViewer() {
     function restoreSketchDrawing(drawing,saved) {
         const key = typeof saved?.Key === "string" ? saved.Key : crypto.randomUUID();
         drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true,projectionPins:saved?.Pins ?? [] };
-        if (saved?.Shape && shapePointCount(saved.Shape) &&
-            (saved.Shape === "Arc" || saved.Shape === "Line") === drawing.open &&
-            saved.Points?.length === shapePointCount(saved.Shape) && Array.isArray(saved.Points) &&
+        const count = saved?.Shape && shapePointCount(saved.Shape);
+        const spline = splineShape(saved?.Shape);
+        if ((count || spline) && openSketchTool(saved.Shape) === drawing.open &&
+            Array.isArray(saved.Points) && (spline ? saved.Points.length <= 256 : saved.Points.length === count) &&
             saved.Points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) {
             try { return regenerateDrawing({ ...drawing,shape:saved.Shape },saved.Points); }
             catch { return drawing; }
@@ -2863,7 +2900,8 @@ function startViewer() {
     function saveSketchControls(drawing) {
         return { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
             Pins:drawing.projectionPins?.length ? drawing.projectionPins : undefined,
-            ...(drawing.shape && shapePointCount(drawing.shape) && { Shape:drawing.shape, Points:drawing.points }) };
+            ...(drawing.shape && (shapePointCount(drawing.shape) || splineShape(drawing.shape)) &&
+                { Shape:drawing.shape, Points:drawing.points }) };
     }
     function readSketchRelations(saved,items) {
         if (!Array.isArray(saved)) return [];
@@ -2888,8 +2926,10 @@ function startViewer() {
                 const axis = byKey.get(Axis?.Drawing);
                 return !!axis && validEdge(Axis,axis) && validPoint(A,a) && validPoint(B,b);
             }
-            return Kind === "Tangent" && validEdge(A,a) && validPoint(A,a) &&
-                [A.Edge,(A.Edge+1)%a.points.length].includes(A.Point) && b.shape === "Arc" && [0,1].includes(B.Point);
+            const tangentValid = (ref,drawing) => validPoint(ref,drawing) && (ref.Edge !== undefined ?
+                validEdge(ref,drawing) && [ref.Edge,(ref.Edge+1)%drawing.points.length].includes(ref.Point) :
+                tangentEnds(drawing).includes(ref.Point));
+            return Kind === "Tangent" && tangentValid(A,a) && tangentValid(B,b) && (A.Edge === undefined || B.Edge === undefined);
         });
     }
     function resolveRelations(items,next,pin,refs = sketchProjections) {
@@ -2910,7 +2950,7 @@ function startViewer() {
     function showRelationHint() {
         const text = {
             Coincident:["Pick the first point.","Pick the point to join to it."],
-            Tangent:["Pick a line segment near the intended join.","Pick the endpoint of the arc to make tangent."],
+            Tangent:["Pick a line near an end, or an arc or spline endpoint.","Pick the line, arc, or spline to join tangentially."],
             Equal:["Pick a line segment, circle, or arc.","Pick another segment or round curve of the same type."],
             Parallel:["Pick the first line segment.","Pick a second line segment to make parallel."],
             Perpendicular:["Pick the first line segment.","Pick a second line segment to make perpendicular."],
@@ -2936,6 +2976,9 @@ function startViewer() {
         setSketchModify(kind);
         drawSketch();
     };
+    function tangentEnds(drawing) {
+        return drawing.shape === "Arc" ? [0,1] : drawing.shape === "Spline" ? [0,drawing.points.length-2] : [];
+    }
     function relationAt(event) {
         const matrix = sketchSurface.getScreenCTM();
         const screen = ([x,y]) => {
@@ -2962,13 +3005,22 @@ function startViewer() {
             const drawing = relationEntity(item);
             const { points } = drawing;
             const straight = isSketchStraight(drawing);
-            const secondTangent = sketchModify === "Tangent" && relationPicks.length === 1;
+            if (sketchModify === "Tangent") {
+                if (straight && relationPicks[0]?.Edge === undefined) {
+                    for (let i = 0; i < points.length-(drawing.open ? 1 : 0); i++)
+                        consider(drawing,[points[i],points[(i+1)%points.length]],{ Edge:i });
+                }
+                if (drawing.key !== relationPicks[0]?.Drawing)
+                    for (const i of tangentEnds(drawing)) consider(drawing,[points[i]],{ Point:i });
+                continue;
+            }
             const pickPoint = ["Coincident","Fix"].includes(sketchModify) ||
-                sketchModify === "Symmetry" && relationPicks.length < 2 || secondTangent;
+                sketchModify === "Symmetry" && relationPicks.length < 2;
             const equalCurve = sketchModify === "Equal" && relationPicks.length && relationPicks[0].Edge === undefined;
             if (pickPoint) {
-                const indices = straight && !secondTangent ? points.map((_,i) => i) :
-                    drawing.shape === "Arc" ? [0,1] : drawing.shape === "Circle" && !secondTangent ? [0] : [];
+                const indices = straight ? points.map((_,i) => i) : splineShape(drawing.shape) ?
+                    points.flatMap((_,i) => i%2 === 0 ? [i] : []) :
+                    drawing.shape === "Arc" ? [0,1] : drawing.shape === "Circle" ? [0] : [];
                 for (const i of indices) consider(drawing,[points[i]],{ Point:i });
             } else if (straight && sketchModify !== "Concentric" && !equalCurve) {
                 for (let i = 0; i < points.length-(drawing.open ? 1 : 0); i++)
@@ -3518,11 +3570,13 @@ function startViewer() {
         preview.removeAttribute("points");
         const fixedShape = shapePointCount();
         let profile = points;
-        if (fixedShape && points.length === fixedShape && shape.value !== "Line") {
+        if (fixedShape && points.length === fixedShape && shape.value !== "Line" ||
+            splineShape(shape.value) && points.length >= 4) {
             try { profile = shapeProfile(shape.value,points); }
             catch { profile = points; }
         }
-        const open = straightPath(shape.value) || shape.value === "Arc" || fixedShape && points.length < fixedShape;
+        if (splineShape(shape.value) && points.length === 2) profile = points.slice(0,1);
+        const open = openSketchTool(shape.value) || fixedShape && points.length < fixedShape;
         drawSketchDimensions(profile,open);
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
@@ -3544,7 +3598,7 @@ function startViewer() {
         drawingChoice.value = String(activeDrawing);
         byId("add-sketch-drawing").disabled = !points.length;
         vertices.replaceChildren();
-        for (const [x, y] of points) {
+        for (const [x, y] of splineShape(shape.value) ? splineKnots() : points) {
             const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
             dot.setAttribute("cx", x + 110);
             dot.setAttribute("cy", 110 - y);
@@ -3558,12 +3612,15 @@ function startViewer() {
             button.setAttribute("aria-pressed", button.dataset.shape === shape.value);
         }
         const vertex = vertexPicker.value;
-        vertexPicker.replaceChildren(...points.map(([x,y], i) => new Option(`${i + 1}   ${shownLength(x)}, ${shownLength(y)}`, String(i))));
+        vertexPicker.replaceChildren(...points.map(([x,y], i) => new Option(
+            `${splineShape(shape.value) ? (i%2 ? "Handle " : "Point ")+ (Math.floor(i/2)+1) : i+1}   ${shownLength(x)}, ${shownLength(y)}`,String(i))));
         if (vertex && Number(vertex) < points.length) vertexPicker.value = vertex;
         rulePicker.disabled = shape.value !== "Polygon" || points.length < 3;
         byId("move-vertex").disabled = !points.length || !!rules.length || !!drawingLocks;
-        byId("remove-vertex").disabled = !points.length || !!rules.length || !!drawingLocks || !!related(drawings[activeDrawing]);
-        byId("add-vertex").disabled = !!rules.length || !!lockedOutline() || !!related(drawings[activeDrawing]);
+        byId("remove-vertex").disabled = !points.length || !!rules.length || !!drawingLocks ||
+            splineShape(shape.value) || !!related(drawings[activeDrawing]);
+        byId("add-vertex").disabled = !!rules.length || !!lockedOutline() || !!related(drawings[activeDrawing]) ||
+            activeDrawing >= 0 && splineShape(shape.value);
         renderPlacement();
         scheduleConstraintStatus();
     }
@@ -3576,11 +3633,11 @@ function startViewer() {
         if (editor.hidden) return;
         const indexed = drawings.map((drawing,index) => ({ drawing,index })).filter(entry => entry.index !== activeDrawing);
         let analysis = null, label = "No sketch geometry";
-        const count = shapePointCount() || (straightPath(shape.value) ? 2 : 3);
+        const count = shapePointCount() || (splineShape(shape.value) ? 4 : straightPath(shape.value) ? 2 : 3);
         const drawingInProgress = points.length && points.length < count;
         if (points.length && !drawingInProgress) indexed.push({ index:activeDrawing < 0 ? drawings.length : activeDrawing,
             drawing:{ ...drawings[activeDrawing],key:drawings[activeDrawing]?.key ?? "draft",points,shape:shape.value,
-                open:straightPath(shape.value) || shape.value === "Arc",locks:drawingLocks,rules,projectionPins:drawingProjectionPins } });
+                open:openSketchTool(shape.value),locks:drawingLocks,rules,projectionPins:drawingProjectionPins } });
         if (indexed.length) {
             try {
                 const items = indexed.map(entry => entry.drawing);
@@ -3599,8 +3656,9 @@ function startViewer() {
     }
     function paintSketchMobility(geometry) {
         const paths = [[],[],[],[]];
+        const splinePaths = [[],[],[]];
         const svg = ([x,y]) => `${110+x},${110-y}`;
-        for (const { path,vertices,open,movable } of geometry) {
+        for (const { path,vertices,handles,open,movable } of geometry) {
             const count = path.length-(open ? 1 : 0);
             if (movable !== undefined) paths[Number(movable)].push(`M ${path.map(svg).join(" ")}${open ? "" : " Z"}`);
             else for (let i = 0; i < count; i++) {
@@ -3612,8 +3670,14 @@ function startViewer() {
                 const cx = 110+x, cy = 110-y, r = movable ? 1.6 : 1.25;
                 paths[2+Number(movable)].push(`M ${cx-r},${cy} a ${r},${r} 0 1 0 ${2*r},0 a ${r},${r} 0 1 0 ${-2*r},0 Z`);
             }
+            for (const { position,anchor,movable } of handles ?? []) {
+                const [x,y] = [110+position[0],110-position[1]];
+                splinePaths[0].push(`M ${svg(anchor)} L ${svg(position)}`);
+                splinePaths[movable ? 2 : 1].push(`M${x},${y-1.7}l1.7,1.7 -1.7,1.7 -1.7,-1.7 Z`);
+            }
         }
         mobilityPaths.forEach((element,i) => element.setAttribute("d",paths[i].join(" ")));
+        [...byId("spline-handles").children].forEach((element,i) => element.setAttribute("d",splinePaths[i].join(" ")));
         mobilityKey.hidden = !geometry.length;
     }
     const inlineDimension = byId("inline-dimension");
@@ -3732,7 +3796,8 @@ function startViewer() {
                 return anchor+(value-anchor)*(radial ? size/locks.Values[0] : desired[i]/span[i]);
             });
             resized = vertices.map(resize);
-            if (drawing.projectionPins?.length && ["Rectangle","Triangle","Ellipse"].includes(drawing.shape))
+            if (splineShape(drawing.shape) || drawing.projectionPins?.length &&
+                ["Rectangle","Triangle","Ellipse"].includes(drawing.shape))
                 resizedControls = drawing.points.map(resize);
             if (!locks || dimensions) dimensions = { ...dimensions,
                 Width:radial ? span[0]*size/locks.Values[0] : desired[0],
@@ -3970,6 +4035,8 @@ function startViewer() {
             Hexagon: "Tap the center, then a hexagon vertex.",
             Line: "Place two endpoints. A line across a closed profile splits it into separate regions.",
             Arc: "Tap the start, end, and a point on the arc.",
+            Spline: "Place spline points. Enter ends the curve. Click the first point to close it. Drag points or diamond handles to edit.",
+            "Closed spline": "Drag the spline points or diamond handles to edit the closed curve.",
             "Three-point circle": "Tap three points on the circle.",
             "Three-point rectangle": "Tap two corners along one edge, then set the width.",
             Slot: "Tap the two end centers, then set the radius.",
@@ -3988,7 +4055,7 @@ function startViewer() {
         const pointer = screen(point);
         const tolerance = pointerType === "touch" ? 16 : 10;
         let nearestPoint = null, nearestEdge = null;
-        const last = points.at(-1);
+        const last = lastSketchAnchor();
         function measure(candidate) {
             const [x,y] = candidate;
             if (last && (Math.hypot(x-last[0],y-last[1]) < 1e-8 ||
@@ -4004,9 +4071,11 @@ function startViewer() {
         drawings.forEach((drawing,index) => {
             if (index === activeDrawing) return;
             const outline = drawing.outline;
-            const smooth = ["Circle","Ellipse","Three-point circle","Arc"].includes(drawing.shape);
+            const smooth = ["Circle","Ellipse","Three-point circle","Arc"].includes(drawing.shape) || splineShape(drawing.shape);
             if (!smooth) {
                 for (const { X,Y } of outline) offerPoint([X,Y],"vertex");
+            } else if (splineShape(drawing.shape)) {
+                drawing.points.forEach((point,i) => { if (i%2 === 0) offerPoint(point,"vertex"); });
             } else if (drawing.open) {
                 for (const { X,Y } of [outline[0],outline.at(-1)]) offerPoint([X,Y],"vertex");
             }
@@ -4044,14 +4113,15 @@ function startViewer() {
                 showDrawingSnap(projectionSnap);
                 return projectionSnap.candidate;
             }
-            if (shape.value === "Open path" && points.length >= 3 &&
+            if ((shape.value === "Open path" && points.length >= 3 || shape.value === "Spline" &&
+                activeDrawing < 0 && points.length >= 6) &&
                 withinSketchSnapRange(subtract(local,points[0]),event.pointerType)) {
                 const atOrigin = points[0].every(value => value === 0);
                 sketchOrigin.classList.toggle("snapped",atOrigin);
                 showDrawingSnap(atOrigin ? null : { candidate:points[0], kind:"vertex" });
                 return points[0];
             }
-            const last = points.at(-1);
+            const last = lastSketchAnchor();
             const originValid = !last || last.some(Boolean) &&
                 !(points.length === 1 && requiresBothAxes() && last.includes(0));
             const snapped = originValid && withinSketchSnapRange(local,event.pointerType);
@@ -4067,7 +4137,7 @@ function startViewer() {
     function findProjectionSnap(local,pointerType) {
         const matrix = sketchSurface.getScreenCTM(), tolerance = pointerType === "touch" ? 16 : 10;
         const screen = ([x,y]) => [matrix.a*x-matrix.c*y,matrix.b*x-matrix.d*y];
-        const pointer = screen(local), last = points.at(-1);
+        const pointer = screen(local), last = lastSketchAnchor();
         let vertex, edge;
         function offer(candidate,Id,T,point) {
             const distance = Math.hypot(...subtract(screen(candidate),pointer));
@@ -4105,11 +4175,12 @@ function startViewer() {
             matrix.b*(x+110)+matrix.d*(110-y)+matrix.f];
         const pointer = [event.clientX,event.clientY], touch = event.pointerType === "touch";
         let nearest, best = touch ? 15 : 9;
-        for (const { index,vertices } of mobilityGeometry) vertices.forEach(({ position,movable },vertex) => {
+        for (const { index,vertices,handles } of mobilityGeometry) [...vertices,...(handles ?? [])]
+            .forEach(({ position,movable,control,reflected },vertex) => {
             const distance = Math.hypot(...subtract(pointer,screen(position)));
             if (distance < best) {
                 best = distance;
-                nearest = { index,vertex,movable };
+                nearest = { index,vertex:control ?? vertex,movable,reflected };
             }
         });
         if (nearest) return nearest.movable ? nearest : null;
@@ -4260,6 +4331,16 @@ function startViewer() {
     function renderPlacement() {
         updatePlacementFields();
         if (!placementPointer || sketchModify || calibration || lockedOutline() || geometryDrag?.moving) return;
+        if (shape.value === "Spline" && activeDrawing < 0 && points.length) {
+            const knots = splineKnots();
+            if (Math.hypot(...subtract(placementPointer,knots.at(-1))) < 1e-7) return;
+            const closes = knots.length >= 3 && Math.hypot(...subtract(placementPointer,knots[0])) < 1e-7;
+            if (!closes && points.length >= 256) return;
+            const curve = shapeProfile(closes ? "Closed spline" : "Spline",
+                splineControls(closes ? knots : [...knots,placementPointer],closes));
+            preview.setAttribute("points",svgPoints(closes ? [...curve,curve[0]] : curve));
+            return;
+        }
         const next = lockedEndpoint(placementPointer), fixed = shapePointCount();
         if (!points.length) return;
         if (fixed && points.length >= fixed) return;
@@ -4321,7 +4402,7 @@ function startViewer() {
                 status.textContent = "Reference image calibrated.";
             return;
         }
-        if (points.length >= 256 || rules.length) return;
+        if (points.length >= 256 && !splineShape(shape.value) || rules.length) return;
         plane.focus({ preventScroll:true });
         const location = sketchPoint(event,true);
         addSketchPoint(location,projectionSnap);
@@ -4332,9 +4413,14 @@ function startViewer() {
     });
     window.addEventListener("blur", () => { if (geometryDrag) stopGeometryDrag(false); });
     function addSketchPoint(next,projection = null) {
-        if (points.length >= 256 || rules.length || lockedOutline() || related(drawings[activeDrawing])) return;
+        if (points.length >= 256 && !splineShape(shape.value) || rules.length || lockedOutline() ||
+            related(drawings[activeDrawing])) return;
         next = lockedEndpoint(next);
         if (next.some(value => Math.abs(value) > 110)) return;
+        if (splineShape(shape.value)) {
+            if (activeDrawing < 0) addSplineKnot(next,projection);
+            return;
+        }
         if (shape.value === "Open path" && points.length >= 3 && next.every((value,i) => value === points[0][i])) {
             switchDrawing(-1,"Open path",true);
             return;
@@ -4373,6 +4459,37 @@ function startViewer() {
         if (activeDrawing < 0 && shape.value === "Line" && points.length === 2 && startDrawing()) return;
         if (activeDrawing < 0 && (shape.value === "Open path" && points.length >= 2 ||
             limit && points.length === limit) && switchDrawing(-1,shape.value,false,true)) return;
+        drawSketch();
+    }
+    function addSplineKnot(next,projection) {
+        const knots = splineKnots();
+        if (knots.length && Math.hypot(...subtract(next,knots.at(-1))) < 1e-7) return;
+        if (knots.length >= 3 && Math.hypot(...subtract(next,knots[0])) < 1e-7) {
+            const before = points.slice();
+            points.splice(0,points.length,...splineControls(knots,true));
+            shape.value = "Closed spline";
+            if (!startDrawing("Spline")) {
+                shape.value = "Spline";
+                points.splice(0,points.length,...before);
+                drawSketch();
+            }
+            return;
+        }
+        if (points.length >= 256) {
+            status.textContent = "Spline point limit reached. Press Enter or click the first point to finish.";
+            return;
+        }
+        if (drawings.length >= 64) {
+            status.textContent = "A sketch can contain up to 64 drawings.";
+            return;
+        }
+        redoPoints.length = 0;
+        topologyRedo.length = 0;
+        drawingMove = null;
+        if (projection && Math.hypot(...subtract(next,projection.candidate)) < 1e-7)
+            drawingProjectionPins = [...drawingProjectionPins,{ Vertex:points.length,Id:projection.Id,T:projection.T }];
+        points.splice(0,points.length,...splineControls([...knots,next]));
+        resetPlacement();
         drawSketch();
     }
     const vertexInput = () => ["vertex-x","vertex-y"].map(id => readLength(byId(id)));
@@ -4420,8 +4537,9 @@ function startViewer() {
             applyDrawingPositions(drawingMove.after);
             drawingMove.undone = false;
         } else if (redoPoints.length && !rules.length) {
-            const { point,locks,pins } = redoPoints.pop();
-            points.push(point);
+            const { point,locks,pins,spline } = redoPoints.pop();
+            if (spline) points.splice(0,points.length,...spline);
+            else points.push(point);
             drawingLocks = locks;
             drawingProjectionPins = pins ?? [];
         } else if (stepSketchTopology(topologyRedo,topologyUndo)) return;
@@ -4440,7 +4558,10 @@ function startViewer() {
             return;
         }
         drawingMove = null;
-        redoPoints.push({ point:points.pop(), locks:drawingLocks,pins:drawingProjectionPins });
+        if (splineShape(shape.value)) {
+            redoPoints.push({ spline:points.slice(),locks:drawingLocks,pins:drawingProjectionPins });
+            points.splice(0,points.length,...splineControls(splineKnots().slice(0,-1)));
+        } else redoPoints.push({ point:points.pop(), locks:drawingLocks,pins:drawingProjectionPins });
         drawingProjectionPins = drawingProjectionPins.filter(pin => pin.Vertex < points.length);
         if (drawingLocks) {
             const Values = segmentDimensions(drawingLocks.Tool) ? drawingLocks.Values.slice(0,Math.max(0,points.length-1)) : [];
@@ -4524,8 +4645,10 @@ function startViewer() {
             action = () => byId("sketch-trim").click();
         } else if (key === "l" && !command) {
             action = () => document.querySelector('[data-shape="Line"]').click();
+        } else if (key === "s" && !command) {
+            action = () => document.querySelector('[data-shape="Spline"]').click();
         } else if (key === "enter" && !event.target.closest?.("button")) {
-            action = shape.value === "Open path" && points.length ? () => startDrawing() :
+            action = ["Open path","Spline"].includes(shape.value) && points.length ? () => startDrawing() :
                 () => byId("finish-sketch").click();
         } else if (key === "escape") {
             action = sketchModify ? () => { setSketchModify(null); sketchHint(); } : cancelSketchDrawing;

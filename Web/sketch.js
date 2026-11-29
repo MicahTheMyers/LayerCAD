@@ -139,12 +139,28 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
             });
         }
         if (Kind === "Tangent") {
-            const [a,b] = edge(A), curve = find(B).points, tip = point(B);
-            const joinAt = point(A);
-            join(joinAt,tip);
-            row([a,b,...curve],() => {
-                const center = sketchCurveCenter(curve);
-                return ((b[0]-a[0])*(tip[0]-center[0])+(b[1]-a[1])*(tip[1]-center[1]))/length([a,b]);
+            const tangent = ref => {
+                const drawing = find(ref), anchor = point(ref);
+                if (ref.Edge !== undefined) return { points:edge(ref),vector:() => vector(edge(ref)) };
+                if (drawing.shape === "Spline") {
+                    const handle = drawing.points[ref.Point+1];
+                    return { points:[anchor,handle],vector:() => vector([anchor,handle]) };
+                }
+                return { points:drawing.points,vector:() => {
+                    const [x,y] = vector([sketchCurveCenter(drawing.points),anchor]);
+                    return [-y,x];
+                } };
+            };
+            const a = tangent(A), b = tangent(B);
+            const direction = dot(a.vector(),b.vector()) < 0 ? -1 : 1;
+            const arcToLine = A.Edge !== undefined && find(B).shape === "Arc" ? a :
+                B.Edge !== undefined && find(A).shape === "Arc" ? b : null;
+            join(point(A),point(B));
+            row([...a.points,...b.points],() => {
+                const first = a.vector(), second = b.vector();
+                if (Math.hypot(...first) < 1e-7 || Math.hypot(...second) < 1e-7) return NaN;
+                if (arcToLine) return cross(first,second)/Math.hypot(...arcToLine.vector());
+                return Math.atan2(direction*cross(first,second),direction*dot(first,second));
             });
         }
     }
@@ -308,6 +324,21 @@ function analyzeSketchFreedom(drawings,relations,includeGeometry = false) {
             return { open,vertices,path:vertices.map(vertex => vertex.position) };
         }
         const path = shapeProfile(shape,points);
+        if (splineShape(shape)) {
+            const vertices = [], handles = [];
+            for (let i = 0; i < points.length; i += 2) {
+                const anchor = points[i], handle = points[i+1];
+                vertices.push({ position:anchor,movable:pointFree(anchor),control:i });
+                if (!open || i+2 < points.length)
+                    handles.push({ position:handle,movable:pointFree(handle),control:i+1,anchor });
+                if (!open || i > 0) {
+                    const [reflect] = measure([anchor,handle],() => [anchor.map((value,k) => 2*value-handle[k])]);
+                    handles.push({ ...reflect,control:i+1,reflected:true,anchor });
+                }
+            }
+            return { open,vertices,handles,path,movable:vertices.some(point => point.movable) ||
+                points.some((point,i) => i%2 && pointFree(point)) };
+        }
         if (["Circle","Three-point circle","Arc"].includes(shape)) {
             const arc = shape === "Arc";
             const circle = measure(points,() => {
@@ -331,6 +362,14 @@ function sketchDegreesOfFreedom(drawings,relations) {
 
 function sketchDragPosition(drawing,handle) {
     const { shape,points } = drawing;
+    if (splineShape(shape)) {
+        if (handle.vertex !== undefined) {
+            const control = points[handle.vertex];
+            return handle.reflected ? control.map((value,i) => 2*points[handle.vertex-1][i]-value) : control;
+        }
+        const steps = splineSteps(shape,points);
+        return splineAt(points,Math.floor(handle.edge/steps),(handle.edge%steps+handle.fraction)/steps);
+    }
     const curve = ["Circle","Three-point circle","Arc"].includes(shape);
     if (curve && handle.vertex === 0 && shape !== "Arc") return sketchCurveCenter(points);
     if (handle.anchor) {
@@ -390,6 +429,10 @@ function projectSketchDrag(drawings,relations,key,handle,target,valid) {
     const controls = scope.flatMap(drawing => drawing.points);
     const columns = new Map(controls.map((point,i) => [point,2*i]));
     const rows = sketchConstraintRows(scope,relevant);
+    if (splineShape(driver.shape) && handle.vertex%2 === 1) {
+        const anchor = driver.points[handle.vertex-1], position = anchor.slice();
+        for (const axis of [0,1]) rows.push({ points:[anchor],value:() => anchor[axis]-position[axis] });
+    }
     const tolerance = 1e-8;
     const snapshot = () => controls.map(point => point.slice());
     const restore = state => controls.forEach((point,i) => { [point[0],point[1]] = state[i]; });
@@ -451,7 +494,11 @@ function projectSketchDrag(drawings,relations,key,handle,target,valid) {
     let accepted = originals, best = Math.hypot(...move);
     const deadline = performance.now()+24;
     // A free edge of a standalone straight segment translates as a unit.
-    if (!rows.length && handle.edge !== undefined && ["Line","Open path"].includes(driver.shape) && driver.points.length === 2) {
+    if (!rows.length && splineShape(driver.shape) && handle.vertex !== undefined && handle.vertex%2 === 0) {
+        for (const point of driver.points.slice(handle.vertex,handle.vertex+2))
+            move.forEach((value,i) => { point[i] += value; });
+        if (valid(scope)) accepted = snapshot();
+    } else if (!rows.length && handle.edge !== undefined && ["Line","Open path"].includes(driver.shape) && driver.points.length === 2) {
         driver.points.forEach(point => move.forEach((value,i) => { point[i] += value; }));
         if (valid(scope)) accepted = snapshot();
     } else for (let iteration = 0; iteration < 12 && best > 1e-5; iteration++) {
@@ -550,8 +597,40 @@ function findSketchConflict(drawings,relations,attempted,accepts) {
     return { items:[...retained],complete };
 }
 
+const splineShape = shape => shape === "Spline" || shape === "Closed spline";
+
+// Store each knot with its outgoing handle. Its incoming handle is the reflection across the knot.
+function splineControls(knots,closed = false) {
+    return knots.flatMap((point,i) => {
+        const previous = knots[i-1] ?? (closed ? knots.at(-1) : point);
+        const next = knots[i+1] ?? (closed ? knots[0] : point);
+        const end = !closed && (i === 0 || i === knots.length-1);
+        return [point,point.map((value,axis) => value+(next[axis]-previous[axis])/(end ? 3 : 6))];
+    });
+}
+
+function splineSteps(shape,points) {
+    const closed = shape === "Closed spline", spans = points.length/2-(closed ? 0 : 1);
+    return Math.min(24,Math.floor((closed ? 256 : 255)/spans));
+}
+
+function splineAt(points,span,t) {
+    const first = span*2, next = (first+2)%points.length;
+    const a = points[first], b = points[first+1], d = points[next], h = points[next+1];
+    const s = 1-t;
+    return a.map((value,i) => s**3*value+3*s*s*t*b[i]+3*s*t*t*(2*d[i]-h[i])+t**3*d[i]);
+}
+
 function shapeProfile(shape, points) {
     if (shape === "Polygon") return points;
+    if (splineShape(shape)) {
+        const closed = shape === "Closed spline";
+        if (points.length%2 || points.length < (closed ? 6 : 4))
+            throw new Error(closed ? "Place at least three points to close the spline." : "Place at least two spline points.");
+        const spans = points.length/2-(closed ? 0 : 1), steps = splineSteps(shape,points);
+        return Array.from({ length:spans*steps+Number(!closed) },(_,i) =>
+            i === spans*steps ? points.at(-2) : splineAt(points,Math.floor(i/steps),(i%steps)/steps));
+    }
     if (["Arc","Three-point circle","Three-point rectangle","Slot"].includes(shape)) {
         if (points.length !== 3) throw new Error("Place three points to define the shape.");
         const [a,b,c] = points;
@@ -711,7 +790,7 @@ function stitchSketchPath(points, drawings, start, protectedDrawing = () => fals
             const candidates = [];
             drawings.forEach((drawing,index) => {
                 if (!drawing.open || used.has(index) || drawing.rules.length || drawing.locks ||
-                    drawing.shape === "Arc" || protectedDrawing(drawing)) return;
+                    drawing.shape === "Arc" || splineShape(drawing.shape) || protectedDrawing(drawing)) return;
                 const next = drawing.outline.map(({X,Y}) => [X,Y]);
                 if (match(end,next[0])) candidates.push({ index, points:next });
                 if (match(end,next.at(-1))) candidates.push({ index, points:next.slice().reverse() });
@@ -759,10 +838,15 @@ function closedSketchLoops(paths) {
         start.outgoing.push(forward);
         end.outgoing.push(reverse);
     }
-    for (const { key,outline,shape } of paths) {
+    for (const { key,outline,shape,points:controls } of paths) {
         if (outline.length < 2) continue;
         const points = outline.map(({X,Y}) => [X,Y]);
         if (shape === "Arc") connect(points,key,0,true);
+        else if (shape === "Spline") {
+            const steps = splineSteps(shape,controls);
+            for (let i = 0; i+1 < points.length; i += steps)
+                connect(points.slice(i,i+steps+1),key,i/steps,true);
+        }
         else for (let i = 0; i+1 < points.length; i++) connect(points.slice(i,i+2),key,i,false);
     }
     // Remove dangling paths before tracing faces, so a spur cannot spoil an otherwise closed loop.
@@ -879,4 +963,4 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
 
 if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,
     analyzeSketchFreedom,sketchDegreesOfFreedom,sketchDragPosition,sketchDragAnchor,projectSketchDrag,
-    findSketchConflict,stitchSketchPath,closedSketchLoops,trimSketchSegment};
+    splineControls,findSketchConflict,stitchSketchPath,closedSketchLoops,trimSketchSegment};

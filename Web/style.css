@@ -217,6 +217,11 @@ main { border: 0; }
 #sketch-mobility .free-lines { stroke: #4bdcff; stroke-width: 2; stroke-dasharray: 5 3; }
 #sketch-mobility .fixed-points { fill: #a9bccf; stroke: #111c29; stroke-width: 1; vector-effect: non-scaling-stroke; }
 #sketch-mobility .free-points { fill: #4bdcff; stroke: #111c29; stroke-width: 1; vector-effect: non-scaling-stroke; }
+#spline-handles { pointer-events: none; }
+#spline-handles path { vector-effect: non-scaling-stroke; stroke-width: 1.2; }
+#spline-handles .guides { fill: none; stroke: #a79be5; stroke-dasharray: 3 3; }
+#spline-handles .fixed { fill: #a9bccf; stroke: #111c29; }
+#spline-handles .movable { fill: #b9a4ff; stroke: #111c29; }
 #sketch-mobility-key { display: flex; position: absolute; bottom: 12px; left: 12px; gap: 10px; padding: 5px 8px; background: #131f30; border-radius: 4px; pointer-events: none; }
 #sketch-mobility-key span { color: #a9bccf; }
 #sketch-mobility-key span:first-child { color: #4bdcff; }

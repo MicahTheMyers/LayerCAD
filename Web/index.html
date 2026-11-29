@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-58">
+<link rel="stylesheet" href="style.css?v=workspace-59">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -54,7 +54,7 @@
         <option value="clear">Clear constraints</option>
       </select>
       <button id="constraint-coincident" type="button" aria-pressed="false">Coincident Points</button>
-      <button id="constraint-tangent" type="button" aria-pressed="false">Tangent Line and Arc</button>
+      <button id="constraint-tangent" type="button" aria-pressed="false">Tangent</button>
       <button id="constraint-equal" type="button" aria-pressed="false">Equal Size</button>
       <button id="constraint-parallel" type="button" aria-pressed="false">Parallel</button>
       <button id="constraint-perpendicular" type="button" aria-pressed="false">Perpendicular</button>
@@ -65,6 +65,7 @@
     <button id="cancel-sketch" type="button">Cancel sketch</button>
     <button id="finish-sketch" type="button">Finish sketch</button>
   </div><div class="ribbon-group"><details><summary>Sketch tools ▾</summary><div class="tool-popover">
+    <button type="button" data-shape="Spline" title="Spline (S)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19C9 19 7 5 14 5C18 5 17 12 21 12M3 19h5M14 5h5"/><circle cx="3" cy="19" r="1.5"/><circle cx="14" cy="5" r="1.5"/><circle cx="21" cy="12" r="1.5"/></svg><span>Spline</span></button>
     <button type="button" data-shape="Ellipse">Ellipse</button>
     <button type="button" data-shape="Hexagon">Hexagon</button>
     <button type="button" data-shape="Arc">Three-point arc</button>
@@ -74,7 +75,7 @@
     <button type="button" id="sketch-break" aria-pressed="false">Break</button>
     <button type="button" id="sketch-offset" aria-pressed="false">Offset</button>
     <button type="button" id="project-geometry" aria-pressed="false">Project Geometry</button>
-  </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Line</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option></select></nav>
+  </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Line</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option><option>Spline</option><option>Closed spline</option></select></nav>
 <main>
   <div id="workspace">
   <aside id="parts-panel"><h2><span>Parts</span><button id="toggle-parts" type="button" aria-label="Collapse Parts" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button></h2><div id="parts"></div>
@@ -150,6 +151,7 @@
       <polyline id="sketch-preview" fill="none" stroke="#83cbff" stroke-width=".7" pointer-events="none"/>
       <g id="vertices"></g>
       <g id="sketch-mobility" aria-hidden="true"><path class="fixed-lines"/><path class="free-lines"/><path class="fixed-points"/><path class="free-points"/></g>
+      <g id="spline-handles" aria-hidden="true"><path class="guides"/><path class="fixed"/><path class="movable"/></g>
       <g id="sketch-dimensions"></g>
       <g id="drawing-centers"></g>
       <polyline id="sketch-modify-preview"/>
@@ -227,6 +229,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-17" defer></script><script src="viewer.js?v=workspace-58" defer></script>
+<script src="sketch.js?v=editor-18" defer></script><script src="viewer.js?v=workspace-59" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
