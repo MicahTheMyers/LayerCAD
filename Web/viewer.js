@@ -545,7 +545,7 @@ function startViewer() {
         }
         const part = project.Parts[selected];
         byId("edit-sketch").disabled = !editor.hidden || part?.Kind !== "Sketch" ||
-            !(part.Profile?.length || part.OpenPaths?.length);
+            !(part.Profile?.length || part.OpenPaths?.length || part.ConstructionGeometry?.length);
         byId("extrude-part").disabled = !editor.hidden;
         updateExtrudeTarget();
         byId("move-part").disabled = !editor.hidden || !part;
@@ -2292,6 +2292,9 @@ function startViewer() {
     const redoPoints = [];
     const drawings = [];
     let activeDrawing = -1;
+    let constructionMode = false;
+    const constructionButton = byId("sketch-construction");
+    const drawingAsGuide = () => activeDrawing < 0 ? constructionMode : !!drawings[activeDrawing]?.construction;
     const drawingCenters = byId("drawing-centers");
     const sketchPointRadius = 1.4;
     const sketchOrigin = byId("sketch-origin");
@@ -2701,7 +2704,7 @@ function startViewer() {
             throw new Error("Place at least two distinct consecutive points for the open path.");
         if (!open) extrudeProfile(outline,1);
         return { key:drawings[activeDrawing]?.key ?? crypto.randomUUID(),
-            open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
+            open, construction:drawingAsGuide(), points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
             originalProfile: drawings[activeDrawing]?.originalProfile, dimensions:drawings[activeDrawing]?.dimensions,
             axisAligned:drawings[activeDrawing]?.axisAligned, loopSource:drawings[activeDrawing]?.loopSource,
             locks:drawingLocks,projectionPins:drawingProjectionPins };
@@ -2754,7 +2757,7 @@ function startViewer() {
             if (outline.some(point => point.some(value => !Number.isFinite(value) || Math.abs(value) > 5000)))
                 throw new Error("The linked copy must stay within 5,000 mm of the sketch origin.");
             const keepShape = isSketchCurve(source) || splineShape(source.shape) || straightPath(source.shape);
-            return { ...drawing,open:source.open,shape:keepShape ? source.shape : "Polygon",
+            return { ...drawing,open:source.open,construction:source.construction,shape:keepShape ? source.shape : "Polygon",
                 points:keepShape ? source.points.map(transform) : outline,outline:outline.map(([X,Y]) => ({X,Y})),
                 rules:[],locks:null,dimensions:undefined,axisAligned:false,projectionPins:[] };
         });
@@ -2762,7 +2765,7 @@ function startViewer() {
     function extendSketchProfile(path, drawings) {
         if (!booleanEngine) return null;
         for (const [index,drawing] of drawings.entries()) {
-            if (drawing.open || drawing.instance || isLinkedSource(drawing,drawings) || drawing.rules.length || drawing.locks ||
+            if (drawing.open || drawing.construction || drawing.instance || isLinkedSource(drawing,drawings) || drawing.rules.length || drawing.locks ||
                 related(drawing,true)) continue;
             const outline = drawing.outline.map(({X,Y}) => [X,Y]);
             for (const arc of sketchProfileArcs(outline,path.at(-1),path[0])) {
@@ -2778,14 +2781,14 @@ function startViewer() {
     }
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
-        if (drawing.instance || isLinkedSource(drawing,next) || drawing.rules.length || drawing.locks ||
+        if (drawing.construction || drawing.instance || isLinkedSource(drawing,next) || drawing.rules.length || drawing.locks ||
             isSketchCurve(drawing) || splineShape(drawing.shape) ||
             drawing.loopSource || related(drawing,true)) return next;
         let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
         let used = new Set([index]), open = drawing.open;
         if (open) {
             const path = stitchSketchPath(joined,next,index,other =>
-                other.instance || isLinkedSource(other,next) || other.loopSource || related(other,true));
+                other.construction || other.instance || isLinkedSource(other,next) || other.loopSource || related(other,true));
             ({ points:joined, used } = path);
             open = !path.closed;
             if (open) {
@@ -2803,7 +2806,7 @@ function startViewer() {
             // Restart after each join so a bridge can connect several profiles.
             for (let i = 0; i < next.length; i++) {
                 const other = next[i];
-                if (used.has(i) || other.instance || isLinkedSource(other,next) || other.open || isSketchCurve(other) || splineShape(other.shape) ||
+                if (used.has(i) || other.construction || other.instance || isLinkedSource(other,next) || other.open || isSketchCurve(other) || splineShape(other.shape) ||
                     other.rules.length || other.locks || related(other,true)) continue;
                 const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
                 if (!merged || merged.length > 256) continue;
@@ -2849,13 +2852,44 @@ function startViewer() {
         redoPoints.length = 0;
         drawSketch();
     }
+    constructionButton.onclick = () => {
+        if (geometryDrag || drawingDrag || sketchSelectionDrag) return;
+        const targets = sketchSelectionMode ? drawings.filter(item => sketchSelection.has(item.key)) :
+            activeDrawing >= 0 ? [drawings[activeDrawing]] : [];
+        if (!targets.length) {
+            const pointCount = shapePointCount();
+            if (pointCount && points.length === pointCount && !startDrawing()) return;
+            if (sketchSelectionMode) setSketchSelectionMode(null);
+            if (sketchModify) setSketchModify(null);
+            constructionMode = !constructionMode;
+            drawSketch();
+            status.textContent = constructionMode ? "New drawings are construction guides. Press X to draw regular geometry." :
+                "New drawings are regular sketch geometry.";
+            plane.focus({ preventScroll:true });
+            return;
+        }
+        const keys = new Set(targets.filter(item => !item.instance).map(item => item.key));
+        if (targets.some(item => item.instance && !keys.has(item.instance.Source))) {
+            status.textContent = "Select the original drawing to change its linked copies.";
+            return;
+        }
+        const construction = !targets.every(item => item.construction);
+        try {
+            const before = allDrawings();
+            const next = regenerateLinkedDrawings(before.map(item =>
+                keys.has(item.key) ? { ...item,construction } : item));
+            commitRelationEdit(before,next,relations);
+            status.textContent = construction ? "Converted selection to construction geometry." : "Converted selection to regular geometry.";
+            plane.focus({ preventScroll:true });
+        } catch (error) { status.textContent = error.message; }
+    };
     function splitDrawings(next, index) {
         const cutter = next[index];
-        if (!cutter?.open || !straightPath(cutter.shape)) return next;
+        if (!cutter?.open || cutter.construction || !straightPath(cutter.shape)) return next;
         const path = cutter.points;
         let split = false;
         const result = next.flatMap((drawing,i) => {
-            if (i === index || drawing.open) return [drawing];
+            if (i === index || drawing.open || drawing.construction) return [drawing];
             const regions = splitSketchProfile(drawing.outline.map(({X,Y}) => [X,Y]),path);
             if (regions.length < 2) return [drawing];
             if (drawing.instance || isLinkedSource(drawing,next))
@@ -3049,8 +3083,9 @@ function startViewer() {
     let sketchCopyEdit = null, sketchCopyMode = null, sketchMirrorAxes = [];
     const linkedCopyName = type => ({ Mirror:"Mirror",Linear:"Linear pattern",Circular:"Circular pattern" })[type];
     function sketchDrawingName(drawing,index) {
-        return drawing.instance ? linkedCopyName(drawing.instance.Type) + " copy " + drawing.instance.Index :
+        const name = drawing.instance ? linkedCopyName(drawing.instance.Type) + " copy " + drawing.instance.Index :
             `${index+1}. ${drawing.shape}`;
+        return name + (drawing.construction ? " (Construction)" : "");
     }
     function syncSketchCopyForm() {
         const mirror = sketchCopyMode === "Mirror", linear = !mirror && sketchCopyFields.Type.value === "Linear";
@@ -3685,7 +3720,8 @@ function startViewer() {
         extrudeProfile(points,1);
         const next = drawings.slice();
         const originalProfile = drawings[a].originalProfile ?? drawings[b].originalProfile;
-        next[a] = { open:false, points, outline: points.map(([X,Y])=>({X,Y})), shape:"Polygon", rules:[], originalProfile };
+        next[a] = { open:false, construction:drawings[a].construction,
+            points, outline: points.map(([X,Y])=>({X,Y})), shape:"Polygon", rules:[], originalProfile };
         next.splice(b,1);
         return next;
     }
@@ -3711,8 +3747,9 @@ function startViewer() {
             }
         }
         if (!nearest) return null;
+        const construction = !!drawings[nearest.index].construction;
         return { ...nearest, ...trimSketchSegment(drawings.map(drawing => ({
-            ...drawing, points:drawing.outline.map(({X,Y})=>[X,Y])
+            ...drawing, points:!!drawing.construction === construction ? drawing.outline.map(({X,Y})=>[X,Y]) : []
         })),nearest.index,nearest.edge,nearest.t) };
     }
     function sketchProfileAt(event) {
@@ -3720,7 +3757,7 @@ function startViewer() {
         const x = local.x-110, y = 110-local.y;
         for (let i = drawings.length-1; i >= 0; i--) {
             const drawing = drawings[i];
-            if (drawing.open || i === firstCombineProfile) continue;
+            if (drawing.open || drawing.construction || i === firstCombineProfile) continue;
             let inside = false;
             drawing.outline.forEach((a,j) => {
                 const b = drawing.outline[(j+1)%drawing.outline.length];
@@ -3771,7 +3808,7 @@ function startViewer() {
                 const pieces = breakSketchSegment({ ...drawing,points },hit.edge,hit.t);
                 if (pieces.some(path => path.length > 256)) throw new Error("The resulting path has too many vertices.");
                 const next = drawings.slice();
-                next.splice(hit.index,1,...pieces.map(path => ({ open:true,points:path,shape:"Open path",
+                next.splice(hit.index,1,...pieces.map(path => ({ open:true,points:path,shape:"Open path",construction:drawing.construction,
                     outline:path.map(([X,Y])=>({X,Y})),rules:[] })));
                 replaceSketchDrawings(next,"Sketch edge split at the selected point.");
                 return;
@@ -3783,7 +3820,8 @@ function startViewer() {
             if (hit.pieces.some(points => points.length > 256)) throw new Error("The trimmed path exceeds 256 vertices.");
             const next = drawings.slice();
             next.splice(hit.index,1,...hit.pieces.map(points => ({
-                open:true, points, outline:points.map(([X,Y])=>({X,Y})), shape:"Open path", rules:[]
+                open:true, construction:drawings[hit.index].construction,
+                points, outline:points.map(([X,Y])=>({X,Y})), shape:"Open path", rules:[]
             })));
             const joined = closeSketchPaths(next);
             replaceSketchDrawings(joined,joined === next ? "Trimmed sketch segment." : "Trimmed segment and closed the connected outline.");
@@ -4051,6 +4089,10 @@ function startViewer() {
         drawSketchCopyList();
         drawSketchDimensions(profile,open);
         drawDrivingDimensions();
+        const selectedGuides = sketchSelectionMode && sketchSelection.size;
+        constructionButton.setAttribute("aria-pressed",selectedGuides ?
+            drawings.every(drawing => !sketchSelection.has(drawing.key) || drawing.construction) : drawingAsGuide());
+        for (const element of [outline,preview]) element.classList.toggle("construction",drawingAsGuide());
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
         const drawingGroup = byId("sketch-drawings");
@@ -4061,6 +4103,7 @@ function startViewer() {
             const element = document.createElementNS("http://www.w3.org/2000/svg", drawing.open ? "polyline" : "polygon");
             element.setAttribute("points",svgPoints(drawing.outline.map(({X,Y}) => [X,Y])));
             element.classList.toggle("linked-copy",!!drawing.instance);
+            element.classList.toggle("construction",!!drawing.construction);
             element.classList.toggle("sketch-selected",!!sketchSelectionMode && sketchSelection.has(drawing.key));
             drawingGroup.append(element);
             if (!drawing.instance) addDrawingCenter(drawing.outline.map(({X,Y}) => [X,Y]),drawing.open,index);
@@ -4135,13 +4178,15 @@ function startViewer() {
         const paths = [[],[],[],[]];
         const splinePaths = [[],[],[]];
         const svg = ([x,y]) => `${110+x},${110-y}`;
-        for (const { path,vertices,handles,open,movable } of geometry) {
-            const count = path.length-(open ? 1 : 0);
-            if (movable !== undefined) paths[Number(movable)].push(`M ${path.map(svg).join(" ")}${open ? "" : " Z"}`);
-            else for (let i = 0; i < count; i++) {
-                const next = (i+1)%path.length;
-                const free = vertices[i].movable || vertices[next].movable;
-                paths[Number(free)].push(`M ${svg(path[i])} L ${svg(path[next])}`);
+        for (const { path,vertices,handles,open,movable,index } of geometry) {
+            if (!(index === activeDrawing ? drawingAsGuide() : drawings[index]?.construction)) {
+                const count = path.length-(open ? 1 : 0);
+                if (movable !== undefined) paths[Number(movable)].push(`M ${path.map(svg).join(" ")}${open ? "" : " Z"}`);
+                else for (let i = 0; i < count; i++) {
+                    const next = (i+1)%path.length;
+                    const free = vertices[i].movable || vertices[next].movable;
+                    paths[Number(free)].push(`M ${svg(path[i])} L ${svg(path[next])}`);
+                }
             }
             for (const { position:[x,y],movable } of vertices) {
                 const cx = 110+x, cy = 110-y, r = movable ? 1.6 : 1.25;
@@ -4455,6 +4500,7 @@ function startViewer() {
     function beginSketch(sketchPlane = "XY", face = null) {
         ++loadSequence;
         editing = -1;
+        constructionMode = false;
         rules = [];
         drawingLocks = null;
         sketchProjections = [];
@@ -4513,11 +4559,21 @@ function startViewer() {
             const drawing = restore(source.Outline,true,source.Constraints,undefined,source.Locks,source.Controls);
             entries.push({ index:-1,loopIndex,drawing:{ ...drawing,loopSource:true } });
         }
+        for (const [guideIndex,guide] of (part.ConstructionGeometry ?? []).entries()) {
+            if (!Array.isArray(guide?.Outline) || guide.Outline.length < (guide.Open ? 2 : 3)) continue;
+            const drawing = restore(guide.Outline,guide.Open === true,guide.Constraints,guide.Dimensions,guide.Locks,guide.Controls);
+            entries.push({ index:-1,guideIndex,drawing:{ ...drawing,construction:true } });
+        }
         return { entries,storedLoops };
+    }
+    function saveSketchSource(drawing) {
+        return { Outline:drawing.outline, Controls:saveSketchControls(drawing), Locks:drawing.locks ?? undefined,
+            Constraints:drawing.rules.length ? drawing.rules : undefined };
     }
     function rebuildLinkedSketchGeometry(part,upstream,moves) {
         const hasCopies = part.SketchControls?.some(controls => controls?.Instance) ||
-            part.LoopSources?.some(source => source.Controls?.Instance);
+            part.LoopSources?.some(source => source.Controls?.Instance) ||
+            part.ConstructionGeometry?.some(guide => guide.Controls?.Instance);
         if (!part.SketchProjections?.length && !hasCopies) return part;
         const SketchProjections = part.SketchProjections?.length &&
             projectReferences(part.SketchProjections,upstream,part,moves);
@@ -4534,9 +4590,14 @@ function startViewer() {
         const solved = regenerateLinkedDrawings(resolveRelations(seeds,explicit,null,SketchProjections || []));
         const profiles = sketchProfiles(part).slice(), paths = (part.OpenPaths ?? []).slice();
         const controls = part.SketchControls?.slice() ?? [], sources = part.LoopSources?.slice() ?? [];
+        const guides = part.ConstructionGeometry?.slice() ?? [];
         for (const [i,drawing] of solved.entries()) {
             if (drawing === items[i]) continue;
-            const { index,loopIndex } = entries[i];
+            const { index,loopIndex,guideIndex } = entries[i];
+            if (guideIndex !== undefined) {
+                guides[guideIndex] = { ...guides[guideIndex],Outline:drawing.outline,Controls:saveSketchControls(drawing) };
+                continue;
+            }
             if (loopIndex !== undefined) {
                 sources[loopIndex] = { ...sources[loopIndex],Outline:drawing.outline,Controls:saveSketchControls(drawing) };
                 continue;
@@ -4546,7 +4607,7 @@ function startViewer() {
             controls[index] = saveSketchControls(drawing);
         }
         if (part.LoopProfiles?.length) {
-            const loops = new Map(closedSketchLoops(solved.filter(drawing => drawing.open))
+            const loops = new Map(closedSketchLoops(solved.filter(drawing => drawing.open && !drawing.construction))
                 .map(loop => [JSON.stringify(loop.signature),loop.points]));
             for (const { Profile,Signature } of part.LoopProfiles) {
                 const points = loops.get(JSON.stringify(Signature));
@@ -4557,11 +4618,12 @@ function startViewer() {
         return { ...part,SketchProjections:SketchProjections || undefined,
             Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
             OpenPaths:paths.length ? paths : undefined,SketchControls:controls.length ? controls : undefined,
-            LoopSources:sources.length ? sources : undefined };
+            LoopSources:sources.length ? sources : undefined,ConstructionGeometry:guides.length ? guides : undefined };
     }
     byId("edit-sketch").onclick = () => {
         ++loadSequence;
         editing = selected;
+        constructionMode = false;
         faceSketch = null;
         pickingFace = false;
         const part = project.Parts[selected];
@@ -5248,6 +5310,8 @@ function startViewer() {
                 setSketchSelectionMode(null);
                 sketchHint();
             };
+        } else if (key === "x" && !command && !event.altKey) {
+            action = () => constructionButton.click();
         } else if (key === "d" && !command && !event.altKey) {
             action = () => dimensionTool.click();
         } else if (key === "t" && !command) {
@@ -5272,6 +5336,20 @@ function startViewer() {
     });
     byId("finish-sketch").onclick = () => finishSketch(false);
     byId("extrude").onclick = () => finishSketch(true);
+    function checkConvertedSketchProfiles(previous,guides) {
+        const keys = new Set(guides.map(drawing => drawing.key));
+        const converted = new Set(guides.map(drawing => drawing.originalProfile).filter(Number.isInteger));
+        for (const loop of previous.LoopProfiles ?? [])
+            if (loop.Keys.some(key => keys.has(key))) converted.add(loop.Profile);
+        if (!converted.size) return;
+        const linkedBody = previous.SketchId && project.Parts.some(part => part.Kind === "Extrusion" &&
+            part.SketchId === previous.SketchId && converted.has(part.SketchProfileIndex ?? 0));
+        const linkedFeature = project.FeatureHistory?.Steps.some(({ Type,Args }) =>
+            ["extrude","batch-extrude"].includes(Type) && Args.Sources.some(source =>
+                source.Sketch === previous.WebFeatureId && (source.Profile < 0 || converted.has(source.Profile))));
+        if (linkedBody || linkedFeature)
+            throw new Error("A linked extrusion uses a profile you converted to construction. Keep that profile as regular geometry.");
+    }
     function finishSketch(extrude) {
         if (sketchSelectionDrag) stopSketchSelectionDrag();
         if (geometryDrag) stopGeometryDrag(true);
@@ -5296,24 +5374,23 @@ function startViewer() {
                 }
                 return;
             }
-            const closed = drawingsToSave.filter(drawing => !drawing.open).map(drawing =>
-                drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
-            const allPaths = drawingsToSave.filter(drawing => drawing.open).map(drawing =>
-                drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
+            const keyed = drawingsToSave.map(drawing => drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
+            const guides = keyed.filter(drawing => drawing.construction);
+            const closed = keyed.filter(drawing => !drawing.open && !drawing.construction);
+            const allPaths = keyed.filter(drawing => drawing.open && !drawing.construction);
+            if (previous && guides.length) checkConvertedSketchProfiles(previous,guides);
             const priorLoops = new Map((previous?.LoopProfiles ?? []).map(({Profile,Signature}) => [JSON.stringify(Signature),Profile]));
             const loops = closedSketchLoops(allPaths);
             const loopProfiles = loops.map(({ keys,signature },i) => ({ Profile:closed.length+i,Keys:keys,Signature:signature }));
             const loopKeys = new Set(loopProfiles.flatMap(loop => loop.Keys));
-            const loopSources = allPaths.filter(drawing => loopKeys.has(drawing.key)).map(drawing => ({
-                Outline:drawing.outline, Controls:saveSketchControls(drawing), Locks:drawing.locks ?? undefined,
-                Constraints:drawing.rules.length ? drawing.rules : undefined
-            }));
+            const loopSources = allPaths.filter(drawing => loopKeys.has(drawing.key)).map(saveSketchSource);
             const paths = allPaths.filter(drawing => !loopKeys.has(drawing.key));
             for (const { points,signature } of loops) closed.push({
                 outline:points.map(([X,Y]) => ({X,Y})), rules:[], originalProfile:priorLoops.get(JSON.stringify(signature))
             });
             if (closed.length+paths.length > 64) throw new Error("A sketch can contain up to 64 profiles and open paths.");
-            if (extrude && !closed.length) throw new Error("Extrude requires a closed profile.");
+            if (extrude && !closed.length) throw new Error(guides.length ?
+                "Extrude requires a closed profile drawn as regular geometry." : "Extrude requires a closed profile.");
             const profiles = closed.map(drawing => drawing.outline);
             const constraints = [...closed,...paths].map(drawing => drawing.rules.length ? drawing.rules : null);
             const dimensions = closed.map(drawing => drawing.dimensions ?? null);
@@ -5340,7 +5417,10 @@ function startViewer() {
                 SketchRelations:relations.length ? relations : undefined,
                 SketchProjections:sketchProjections.length ? sketchProjections : undefined,
                 LoopProfiles:loopProfiles.length ? loopProfiles : undefined,
-                LoopSources:loopSources.length ? loopSources : undefined };
+                LoopSources:loopSources.length ? loopSources : undefined,
+                ConstructionGeometry:guides.length ? guides.map(drawing => ({
+                    ...saveSketchSource(drawing),Open:drawing.open,Dimensions:drawing.dimensions
+                })) : undefined };
             if (previous?.SketchId) {
                 for (let i = 0; i < list.length; i++) {
                     const item = list[i];
