@@ -2,6 +2,22 @@
 
 const triangleLimit = 250000;
 let geometryEngine;
+let booleanEngine;
+const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
+const isSketchRegion = (part,index) => index >= 0 && !!sketchProfiles(part)[index] &&
+    (!part.SketchRegions || !!part.SketchRegions[index]);
+const sketchRegionIndices = part => sketchProfiles(part).flatMap((_,i) =>
+    !part.SketchRegions || part.SketchRegions[i] ? [i] : []);
+
+function sketchRings(part,index) {
+    const profiles = sketchProfiles(part);
+    return [index,...(part.SketchRegions?.[index]?.Holes ?? [])].map(i => profiles[i].map(({X,Y}) => [X,Y]));
+}
+
+function extrudeSketchRings(rings,height) {
+    if (!booleanEngine) throw new Error("The solid modeling engine must load to build a profile with holes.");
+    return booleanEngine.extrudeSketchRings(rings,height);
+}
 
 
 function parseStl(buffer) {
@@ -94,8 +110,18 @@ function parseProject(project) {
             continue;
         }
         if (part.Kind === "Sketch") {
-            for (const profile of [part.Profile, ...(part.AdditionalProfiles ?? [])].filter(Boolean)) {
+            for (const [index,profile] of sketchProfiles(part).entries()) {
                 const start = sketchTriangles.length;
+                if (part.SketchRegions && !part.SketchRegions[index]) {
+                    drawings.push([start,start]);
+                    continue;
+                }
+                if (part.SketchRegions?.[index]?.Holes?.length) {
+                    const caps = extrudeSketchRings(sketchRings(part,index),1).filter(face => face.every(point => point[2] === 1));
+                    sketchTriangles.push(...caps.map(face => face.map(([x,y]) => modelPoint(part,[x,y,.008]))));
+                    drawings.push([start,sketchTriangles.length]);
+                    continue;
+                }
                 const caps = extrude(profile.map(({X,Y}) => [X,Y]), 1).slice(0, 2 * (profile.length - 2));
                 for (let i = 1; i < caps.length; i += 2)
                     sketchTriangles.push(caps[i].map(([x,y]) => modelPoint(part, [x,y,0.008])));
@@ -391,8 +417,7 @@ function startViewer() {
         }).join(",") ?? null;
     }
     const save = document.querySelector("#save");
-    let booleanEngine;
-    import("./boolean.mjs?v=11").then(module => {
+    const booleanReady = import("./boolean.mjs?v=12").then(module => {
         booleanEngine = module;
         if (selectionReadout?.objectIndex !== undefined) setSelectionReadout();
         refreshParts();
@@ -530,8 +555,9 @@ function startViewer() {
                 section.append(row);
                 const count = sketchProfiles(part).length;
                 const paths = part.OpenPaths?.length ?? 0;
-                if (count + paths < 2) return;
+                if (sketchRegionIndices(part).length+paths < 2) return;
                 for (let drawing = 0; drawing < count + paths; drawing++) {
+                    if (drawing < count && !isSketchRegion(part,drawing)) continue;
                     const item = document.createElement("button");
                     item.className = "drawing-row";
                     item.textContent = drawing < count ? `Profile ${drawing + 1}` : `Path ${drawing - count + 1}`;
@@ -693,8 +719,9 @@ function startViewer() {
             let result = [...parts];
             for (const { Sketch,Profile,Link } of args.Sources) {
                 const index = featureIndex(result,Sketch);
-                const profiles = sketchProfiles(result[index]);
-                if (!profiles.length || Profile >= profiles.length) throw new Error("The selected sketch profile is missing.");
+                const regions = sketchRegionIndices(result[index]);
+                if (!regions.length || Profile >= 0 && !regions.includes(Profile))
+                    throw new Error("The selected sketch region is missing or is now a hole.");
                 if (!result[index].SketchId) result[index] = { ...result[index],SketchId:Link };
                 const body = args.Body ? featureIndex(result,args.Body) : -1;
                 result = extrudeSketch(result,index,args.Distance,args.Operation,body,Profile);
@@ -731,7 +758,7 @@ function startViewer() {
                     return { source,part:{ ...faceExtrusionSource(face,body),SketchId:step.Id },profile:0 };
                 }
                 const sketch = parts[featureIndex(parts,source.Sketch)];
-                if (!sketchProfiles(sketch)[source.Profile]) throw new Error("A selected sketch profile is missing.");
+                if (!isSketchRegion(sketch,source.Profile)) throw new Error("A selected sketch region is missing or is now a hole.");
                 return { source,part:sketch,profile:source.Profile };
             });
             if (operation !== "add")
@@ -1025,7 +1052,6 @@ function startViewer() {
         return mesh.map(([a,b,c]) => ({ A: point(a), B: point(reverse ? c : b), C: point(reverse ? b : c) }));
     }
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
-    const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
     function sweepSketchReference(part,index) {
         return { Target:part.WebFeatureId,Index:index,Key:part.SketchControls?.[index]?.Key,
             Loop:part.LoopProfiles?.find(item => item.Profile === index)?.Signature };
@@ -1092,17 +1118,20 @@ function startViewer() {
         const profiles = sketchProfiles(source);
         const link = source.SketchId ?? crypto.randomUUID();
         const prisms = profiles.flatMap((Profile, index) => {
-            if (profileIndex >= 0 && index !== profileIndex) return [];
+            if (!isSketchRegion(source,index) || profileIndex >= 0 && index !== profileIndex) return [];
             const prism = { Kind: "Extrusion", Name: `Extrusion ${parts.length + index + 1}`,
                 X: source.X, Y: source.Y, Z: source.Z, Width: 0, Depth: 0, Height: Math.abs(distance),
                 Profile, SketchId: link, SketchProfileIndex: index, Plane: source.Plane, FaceFrame: source.FaceFrame };
+            if (source.SketchRegions?.[index]?.Holes?.length)
+                return { ...meshBody(prism.Name,transformMesh(extrusionTriangles(source,index,distance),point => point)),
+                    SketchId:link,SketchProfileIndex:index };
             if (distance > 0) return prism;
             const [X,Y,Z] = modelPoint(source, [0,0,distance]);
             return meshBody(prism.Name, transformMesh(solidMesh({ ...prism, X,Y,Z }), point => point));
         });
         if (operation === "add") {
             parts[sketchIndex] = { ...source, SketchId: link, Hidden: source.Hidden ||
-                (!source.OpenPaths?.length && (profileIndex < 0 || profiles.length === 1)) };
+                (!source.OpenPaths?.length && (profileIndex < 0 || sketchRegionIndices(source).length === 1)) };
             if (bodyIndex >= 0) {
                 if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
                 const body = parts[bodyIndex];
@@ -1890,27 +1919,28 @@ function startViewer() {
     function buildExtrudeSource() {
         if (extrudeFace) return { part: extrudeFace, profileIndex: 0 };
         const part = project.Parts[selected];
-        const count = sketchProfiles(part).length;
-        const profileIndex = selectedDrawing < 0 && count === 1 ? 0 : selectedDrawing;
-        return canExtrude(part) && profileIndex >= 0 && profileIndex < count ? { part, profileIndex } : null;
+        const indices = sketchRegionIndices(part);
+        const profileIndex = selectedDrawing < 0 && indices.length === 1 ? indices[0] : selectedDrawing;
+        return canExtrude(part) && indices.includes(profileIndex) ? { part, profileIndex } : null;
     }
     function batchExtrudeSources() {
         if (selectedElements.size) return [...selectedElements.values()].flatMap(({ index,profile,detail }) => {
             const part = project.Parts[index];
             if (detail?.kind === "Face")
                 return [{ part:faceExtrusionSource(detail.face,part),profileIndex:0,body:part }];
-            return sketchProfiles(part)[profile] ? [{ part,profileIndex:profile }] : [];
+            return isSketchRegion(part,profile) ? [{ part,profileIndex:profile }] : [];
         });
         if (selectedParts.size < 2) return [];
         return [...selectedParts].flatMap(index => {
             const part = project.Parts[index];
             return part?.Kind === "Sketch" && !part.Hidden ?
-                sketchProfiles(part).map((_,profileIndex) => ({ part,profileIndex })) : [];
+                sketchRegionIndices(part).map(profileIndex => ({ part,profileIndex })) : [];
         });
     }
     function extrusionTriangles(part,profileIndex,distance) {
-        const profile = sketchProfiles(part)[profileIndex].map(({X,Y}) => [X,Y]);
-        return extrudeProfile(profile,Math.abs(distance)).map(triangle =>
+        const rings = sketchRings(part,profileIndex), height = Math.abs(distance);
+        const triangles = rings.length === 1 ? extrudeProfile(rings[0],height) : extrudeSketchRings(rings,height);
+        return triangles.map(triangle =>
             triangle.map(([x,y,z]) => modelPoint(part,[x,y,z+Math.min(0,distance)])));
     }
     function updateExtrudePreview() {
@@ -2292,6 +2322,7 @@ function startViewer() {
     const redoPoints = [];
     const drawings = [];
     let activeDrawing = -1;
+    let nestedSketchHoles = true;
     let constructionMode = false;
     const constructionButton = byId("sketch-construction");
     const drawingAsGuide = () => activeDrawing < 0 ? constructionMode : !!drawings[activeDrawing]?.construction;
@@ -2716,6 +2747,18 @@ function startViewer() {
         else if (points.length) result.push(currentDrawing(closePolyline));
         if (result.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
         return regenerateLinkedDrawings(result);
+    }
+    function preparedSketchDrawings(next) {
+        if (activeDrawing >= 0 || !points.length) return next;
+        const split = splitDrawings(next,next.length-1);
+        return split === next ? joinSketchDrawing(next,next.length-1) : split;
+    }
+    function sketchProfileBoundaries(items) {
+        const regular = items.filter(drawing => !drawing.construction);
+        const closed = regular.filter(drawing => !drawing.open);
+        const allPaths = regular.filter(drawing => drawing.open);
+        const loops = closedSketchLoops(allPaths);
+        return { closed,allPaths,loops };
     }
     function isLinkedSource(drawing,items) {
         return !!drawing.key && items.some(item =>
@@ -4467,7 +4510,109 @@ function startViewer() {
             activeDrawing >= 0 && splineShape(shape.value);
         renderPlacement();
         updateSelectionTools();
+        scheduleProfileInspector();
         scheduleConstraintStatus();
+    }
+    const profileInspectorButton = byId("sketch-profile-inspector"), profileInspectorPanel = byId("sketch-profile-panel");
+    const profileRegions = byId("sketch-inspected-regions"), profileMarkers = byId("sketch-profile-markers");
+    const profileIssues = byId("sketch-profile-issues"), nestedHolesControl = byId("sketch-nested-holes");
+    let profileInspectorFrame = 0;
+    profileInspectorButton.onclick = () => showProfileInspector(profileInspectorPanel.hidden);
+    nestedHolesControl.onchange = () => {
+        nestedSketchHoles = nestedHolesControl.checked;
+        scheduleProfileInspector();
+    };
+    function showProfileInspector(active) {
+        profileInspectorButton.setAttribute("aria-pressed",active);
+        profileInspectorPanel.hidden = !active;
+        editor.classList.toggle("inspecting-profiles",active);
+        nestedHolesControl.checked = nestedSketchHoles;
+        if (active) scheduleProfileInspector();
+        else {
+            profileRegions.replaceChildren();
+            profileMarkers.replaceChildren();
+            profileIssues.replaceChildren();
+        }
+    }
+    function scheduleProfileInspector() {
+        if (profileInspectorPanel.hidden || profileInspectorFrame) return;
+        profileInspectorFrame = requestAnimationFrame(() => {
+            profileInspectorFrame = 0;
+            if (!profileInspectorPanel.hidden) paintProfileInspector();
+        });
+    }
+    function paintProfileInspector() {
+        let raw = drawings, prepared = drawings, incomplete = false;
+        try {
+            raw = allDrawings();
+            prepared = preparedSketchDrawings(raw);
+        } catch {
+            incomplete = true;
+            if (points.length >= 2 && !drawingAsGuide()) {
+                let outline = points;
+                try {
+                    if (shape.value !== "Line" && shape.value !== "Open path") outline = shapeProfile(shape.value,points);
+                } catch { /* Incomplete controls can still show open endpoints. */ }
+                const draft = { shape:shape.value,points,outline:outline.map(([X,Y]) => ({X,Y})),
+                    open:openSketchTool(shape.value) || points.length < (shapePointCount() || 3) };
+                raw = activeDrawing < 0 ? [...drawings,draft] : drawings.map((item,i) => i === activeDrawing ? draft : item);
+                prepared = drawings.filter((_,i) => i !== activeDrawing);
+            }
+        }
+        const { closed,loops } = sketchProfileBoundaries(prepared);
+        const boundaries = [...closed.map(drawing => drawing.outline),...loops.map(loop => loop.points.map(([X,Y]) => ({X,Y})))];
+        const regions = nestedSketchHoles ? sketchNestedRegions(boundaries) : boundaries.map(() => ({ Holes:[] }));
+        const issues = sketchProfileProblems(raw);
+        const svg = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+        const toPath = outline => "M "+svgPoints(outline.map(({X,Y}) => [X,Y]))+" Z";
+        profileRegions.replaceChildren(...regions.map((region,i) => {
+            const path = svg("path");
+            path.classList.add(region ? "region" : "hole");
+            path.setAttribute("d",[i,...(region?.Holes ?? [])].map(index => toPath(boundaries[index])).join(" "));
+            return path;
+        }));
+        const fills = regions.filter(Boolean).length, holes = regions.length-fills;
+        byId("sketch-profile-summary").textContent = `${fills} extrudable ${fills === 1 ? "region" : "regions"} · ${holes} ${holes === 1 ? "hole" : "holes"}` +
+            (issues.length ? ` · ${issues.length}${issues.length === 100 ? "+" : ""} ${issues.length === 1 ? "issue" : "issues"}` : "") +
+            (incomplete ? " · Active drawing needs attention" : "");
+        const markers = [], rows = [];
+        for (const { kind,points } of issues) {
+            const group = svg("g");
+            group.dataset.kind = kind;
+            if (points.length > 1) {
+                const line = svg("path");
+                line.setAttribute("d","M "+svgPoints(points));
+                group.append(line);
+            }
+            for (const [x,y] of points) {
+                const marker = svg("circle");
+                marker.setAttribute("cx",110+x);
+                marker.setAttribute("cy",110-y);
+                marker.setAttribute("r",1.65);
+                group.append(marker);
+            }
+            const label = kind === "Gap" ? points.length === 2 ?
+                `Gap · ${shownLength(Math.hypot(...sketchDelta(...points)),4)} ${units}` : "Open endpoint" :
+                kind === "Overlap" ? "Overlapping edges" : kind === "Crossing" ? "Crossing edges" : "Self-intersection";
+            const row = document.createElement("li"), button = document.createElement("button");
+            button.textContent = `${label} · ${points[0].map(value => shownLength(value,2)).join(", ")}`;
+            button.type = "button";
+            button.onclick = () => {
+                markers.forEach(marker => marker.classList.toggle("focused",marker === group));
+                const location = points.length === 2 ? sketchMix(points[0],points[1],.5) : points[0];
+                const frame = sketchFrame();
+                cameraPan = subtract(modelPoint(frame,[...location,0]),modelPoint(frame,[0,0,0]));
+                yaw = roll = 0;
+                pitch = Math.PI/2;
+                zoom = Math.max(zoom,2.4);
+                redraw();
+            };
+            row.append(button);
+            rows.push(row);
+            markers.push(group);
+        }
+        profileMarkers.replaceChildren(...markers);
+        profileIssues.replaceChildren(...rows);
     }
     function scheduleConstraintStatus() {
         if (constraintStatusFrame) return;
@@ -4790,6 +4935,7 @@ function startViewer() {
                 `M ${110+a.X} ${110-a.Y} L ${110+b.X} ${110-b.Y}`).join(" "));
         }
         editor.hidden = !active;
+        showProfileInspector(false);
         resetPlacement();
         inlineDimension.hidden = true;
         setSketchSelectionMode(null,false);
@@ -4827,6 +4973,7 @@ function startViewer() {
         ++loadSequence;
         editing = -1;
         constructionMode = false;
+        nestedSketchHoles = true;
         rules = [];
         drawingLocks = null;
         sketchProjections = [];
@@ -4944,6 +5091,7 @@ function startViewer() {
         return { ...part,SketchProjections:SketchProjections || undefined,
             Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
             OpenPaths:paths.length ? paths : undefined,SketchControls:controls.length ? controls : undefined,
+            SketchRegions:part.SketchRegions ? sketchNestedRegions(profiles) : undefined,
             LoopSources:sources.length ? sources : undefined,ConstructionGeometry:guides.length ? guides : undefined };
     }
     byId("edit-sketch").onclick = () => {
@@ -4953,6 +5101,7 @@ function startViewer() {
         faceSketch = null;
         pickingFace = false;
         const part = project.Parts[selected];
+        nestedSketchHoles = Array.isArray(part.SketchRegions);
         byId("plane-choice").value = part.Plane ?? "XY";
         writeLength(byId("plane-offset"),part.Plane === "XZ" ? -part.Y : part.Plane === "YZ" ? part.X : part.Z);
         byId("plane-choice").disabled = byId("plane-offset").disabled = true;
@@ -5683,10 +5832,7 @@ function startViewer() {
         if (geometryDrag) stopGeometryDrag(true);
         try {
             const height = readLength(byId("height"));
-            const next = allDrawings();
-            const split = activeDrawing < 0 && points.length ? splitDrawings(next,next.length-1) : next;
-            const drawingsToSave = split === next && activeDrawing < 0 && points.length ?
-                joinSketchDrawing(next,next.length-1) : split;
+            const drawingsToSave = preparedSketchDrawings(allDrawings());
             const previous = project.Parts[editing];
             if (!drawingsToSave.length) {
                 if (!previous || extrude) throw new Error("Draw at least one profile or open path.");
@@ -5704,11 +5850,9 @@ function startViewer() {
             }
             const keyed = drawingsToSave.map(drawing => drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
             const guides = keyed.filter(drawing => drawing.construction);
-            const closed = keyed.filter(drawing => !drawing.open && !drawing.construction);
-            const allPaths = keyed.filter(drawing => drawing.open && !drawing.construction);
+            const { closed,allPaths,loops } = sketchProfileBoundaries(keyed);
             if (previous && guides.length) checkConvertedSketchProfiles(previous,guides);
             const priorLoops = new Map((previous?.LoopProfiles ?? []).map(({Profile,Signature}) => [JSON.stringify(Signature),Profile]));
-            const loops = closedSketchLoops(allPaths);
             const loopProfiles = loops.map(({ keys,signature },i) => ({ Profile:closed.length+i,Keys:keys,Signature:signature }));
             const loopKeys = new Set(loopProfiles.flatMap(loop => loop.Keys));
             const loopSources = allPaths.filter(drawing => loopKeys.has(drawing.key)).map(saveSketchSource);
@@ -5750,6 +5894,7 @@ function startViewer() {
                 Dimensions:dimensions.some(Boolean) ? dimensions : undefined,
                 LockedDimensions:locks.some(Boolean) ? locks : undefined,
                 SketchControls:controls.some(Boolean) ? controls : undefined,
+                SketchRegions:nestedSketchHoles ? sketchNestedRegions(profiles) : undefined,
                 SketchRelations:relations.length ? relations : undefined,
                 SketchProjections:sketchProjections.length ? sketchProjections : undefined,
                 LoopProfiles:loopProfiles.length ? loopProfiles : undefined,
@@ -5983,7 +6128,7 @@ function startViewer() {
             const sizeLimit = projectFile ? 64 : 256;
             if (file.size > sizeLimit * 1024 * 1024) throw new Error(`Choose a file up to ${sizeLimit} MB.`);
             const opened = projectFile ? JSON.parse(await file.text()) : null;
-            if (projectFile) await engineReady;
+            if (projectFile) await Promise.all([engineReady,booleanReady]);
             const result = projectFile ? parseProject(opened) : parseStl(await file.arrayBuffer());
             if (sequence !== loadSequence) return;
             if (!projectFile && !result.triangles.length) throw new Error("This file has no triangles.");

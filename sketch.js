@@ -1126,6 +1126,111 @@ function closedSketchLoops(paths) {
     return loops;
 }
 
+function sketchNestedRegions(outlines) {
+    const polygons = outlines.map(outline => outline.map(({X,Y}) => [X,Y]));
+    const parent = polygons.map(() => -1);
+    const bounds = polygons.map(points => [0,1].map(axis => [
+        Math.min(...points.map(point => point[axis])),Math.max(...points.map(point => point[axis]))
+    ]));
+    const area = polygons.map(points => Math.abs(points.reduce((sum,point,i) =>
+        sum+sketchCross2(point,points[(i+1)%points.length]),0)));
+    const ascending = polygons.map((_,i) => i).sort((a,b) => area[a]-area[b]);
+    const edges = points => points.map((point,i) => [point,points[(i+1)%points.length]]);
+    const segments = polygons.map(edges);
+    const inside = ([x,y],outer) => outer.reduce((hit,[[a,b],[c,d]]) =>
+        (b>y) !== (d>y) && x < a+(y-b)*(c-a)/(d-b) ? !hit : hit,false);
+    for (const [i,polygon] of polygons.entries()) {
+        for (const j of ascending) {
+            const outer = segments[j];
+            if (area[j] <= area[i] ||
+                !bounds[i].every(([lo,hi],axis) => lo > bounds[j][axis][0]+1e-7 && hi < bounds[j][axis][1]-1e-7) ||
+                !polygon.every(point => inside(point,outer))) continue;
+            if (!segments[i].some(([a,b]) => outer.some(([c,d]) => {
+                if ([0,1].some(axis => Math.max(a[axis],b[axis])+1e-7 < Math.min(c[axis],d[axis]) ||
+                    Math.max(c[axis],d[axis])+1e-7 < Math.min(a[axis],b[axis]))) return false;
+                const hit = sketchLineIntersection(a,b,c,d);
+                if (hit) return hit.every(t => t >= -1e-7 && t <= 1+1e-7);
+                const delta = sketchDelta(a,b), length = Math.hypot(...delta);
+                return [c,d].every(point => Math.abs(sketchCross2(delta,sketchDelta(a,point))) <= length*1e-7);
+            }))) {
+                parent[i] = j;
+                break;
+            }
+        }
+    }
+    const depth = index => parent[index] < 0 ? 0 : 1+depth(parent[index]);
+    return polygons.map((_,i) => depth(i)%2 ? null : {
+        Holes:parent.flatMap((outer,j) => outer === i ? [j] : [])
+    });
+}
+
+function sketchProfileProblems(drawings,limit = 100) {
+    const tolerance = 1e-7, segments = [], ends = [], knots = [];
+    const issues = [], seen = new Set();
+    for (const [index,drawing] of drawings.entries()) {
+        if (drawing.construction || drawing.outline.length < 2) continue;
+        const points = drawing.outline.map(({X,Y}) => [X,Y]);
+        const count = points.length-Number(drawing.open);
+        for (let side = 0; side < count; side++) {
+            const a = points[side], b = points[(side+1)%points.length];
+            segments.push({ a,b,index,side,count,open:drawing.open,min:Math.min(a[0],b[0]),max:Math.max(a[0],b[0]),
+                low:Math.min(a[1],b[1]),high:Math.max(a[1],b[1]) });
+        }
+        if (!drawing.open) continue;
+        ends.push({ point:points[0],index },{ point:points.at(-1),index });
+        const positions = drawing.shape === "Arc" ? [points[0],points.at(-1)] :
+            drawing.shape === "Spline" ? drawing.points.filter((_,i) => i%2 === 0) : points;
+        knots.push(...positions.map(point => ({ point,index })));
+    }
+    function report(kind,points) {
+        const key = kind+":"+points.flat().map(value => Math.round(value*1e5)).join(",");
+        if (issues.length >= limit || seen.has(key)) return;
+        issues.push({ kind,points });
+        seen.add(key);
+    }
+    const distance = (a,b) => Math.hypot(...sketchDelta(a,b));
+    const dangling = ends.filter(end => !knots.some(knot => knot.index !== end.index && distance(knot.point,end.point) <= tolerance) &&
+        ends.filter(other => other.index === end.index && distance(other.point,end.point) <= tolerance).length === 1);
+    const paired = new Set();
+    for (const [i,{ point }] of dangling.entries()) {
+        if (paired.has(i)) continue;
+        let closest = 2, match = -1;
+        for (let j = i+1; j < dangling.length; j++) {
+            const gap = distance(point,dangling[j].point);
+            if (gap < closest && !paired.has(j)) { closest = gap; match = j; }
+        }
+        if (match >= 0) paired.add(match);
+        report("Gap",match >= 0 ? [point,dangling[match].point] : [point]);
+    }
+    segments.sort((a,b) => a.min-b.min);
+    for (let i = 0; i < segments.length && issues.length < limit; i++) {
+        const first = segments[i], { a,b } = first;
+        const delta = sketchDelta(a,b), length = Math.hypot(...delta);
+        if (length < tolerance) continue;
+        for (let j = i+1; j < segments.length && segments[j].min <= first.max+tolerance && issues.length < limit; j++) {
+            const second = segments[j], { a:c,b:d } = second;
+            if (first.low > second.high+tolerance || second.low > first.high+tolerance) continue;
+            const same = first.index === second.index;
+            const difference = Math.abs(first.side-second.side);
+            const neighbors = same && (difference === 1 || !first.open && difference === first.count-1);
+            const collinear = [c,d].every(point => Math.abs(sketchCross2(delta,sketchDelta(a,point))) <= length*tolerance);
+            if (collinear) {
+                const axis = Math.abs(delta[0]) > Math.abs(delta[1]) ? 0 : 1;
+                const [u,v] = [c,d].map(point => (point[axis]-a[axis])/delta[axis]).sort((l,r) => l-r);
+                const lo = Math.max(0,u), hi = Math.min(1,v);
+                if ((hi-lo)*length > tolerance) report("Overlap",[sketchMix(a,b,lo),sketchMix(a,b,hi)]);
+                continue;
+            }
+            if (neighbors) continue;
+            const hit = sketchLineIntersection(a,b,c,d);
+            if (!hit?.every(t => t >= -tolerance && t <= 1+tolerance)) continue;
+            if (same || hit.every(t => t > tolerance && t < 1-tolerance))
+                report(same ? "Self-intersection" : "Crossing",[sketchMix(a,b,hit[0])]);
+        }
+    }
+    return issues;
+}
+
 function trimSketchSegment(drawings, drawingIndex, edge, position) {
     const drawing = drawings[drawingIndex], loop = drawing.points;
     const count = loop.length - (drawing.open ? 1 : 0);
