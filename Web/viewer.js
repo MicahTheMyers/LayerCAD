@@ -3882,7 +3882,7 @@ function startViewer() {
     const identitySketchIndices = count => new Map(Array.from({length:count},(_,i) => [i,i]));
     const sketchPointsMatch = (a,b) => Math.hypot(...sketchDelta(a,b)) < 1e-7;
 
-    function prepareSketchEdits(plans,addRelations,conflictMessage,transfer) {
+    function prepareSketchEdits(plans,addRelations,conflictMessage,transfer,items = drawings) {
         const mappedEdges = (map,i) => {
             const value = map.get(i);
             return value === undefined ? [] : Array.isArray(value) ? value : [value];
@@ -3891,7 +3891,7 @@ function startViewer() {
         let discarded = 0;
         for (const { index,source,pieces } of plans) {
             if (source.instance) throw new Error("Edit the original drawing to update its linked copies.");
-            if (pieces.length !== 1 && drawings.some(item => item.instance?.Source === source.key))
+            if (pieces.length !== 1 && items.some(item => item.instance?.Source === source.key))
                 throw new Error("Remove the linked copies before splitting or removing their original.");
             byKey.set(source.key,pieces);
             byIndex.set(index,pieces);
@@ -3961,7 +3961,7 @@ function startViewer() {
                 (source.locks?.Values.filter(Boolean).length ?? 0)-keptLocks.size +
                 (source.projectionPins?.length ?? 0)-keptPins.size;
         }
-        const next = drawings.flatMap((drawing,i) => byIndex.has(i) ? byIndex.get(i).map(piece => piece.drawing) : [drawing]);
+        const next = items.flatMap((drawing,i) => byIndex.has(i) ? byIndex.get(i).map(piece => piece.drawing) : [drawing]);
         function remap(ref) {
             const pieces = byKey.get(ref.Drawing);
             if (!pieces) return [ref];
@@ -4218,17 +4218,28 @@ function startViewer() {
     }
     function stepSketchTopology(from,to) {
         if (!from.length) return false;
-        to.push(snapshot());
+        const current = snapshot();
+        if (from === topologyRedo && from.at(-1).consumesDraft) current.draft = captureRepairDraft();
         const previous = from.pop();
+        if (previous.draft) current.consumesDraft = true;
+        to.push(current);
         drawings.splice(0,drawings.length,...previous.drawings);
         relations = previous.relations;
         sketchProjections = previous.projections ?? [];
-        setSketchModify(sketchModify);
+        setSketchModify(previous.draft ? null : sketchModify);
         if (sketchSelectionMode) {
             ensureDrawingKeys();
             sketchSelection = previous.selection;
         }
-        activateDrawing(-1);
+        const draft = previous.draft;
+        activateDrawing(draft?.index ?? -1,draft?.tool ?? shape.value);
+        if (draft) {
+            points.splice(0,points.length,...draft.points);
+            rules = draft.rules;
+            drawingLocks = draft.locks;
+            drawingProjectionPins = draft.pins;
+            drawSketch();
+        }
         return true;
     }
     function cancelSketchDrawing() {
@@ -4540,8 +4551,8 @@ function startViewer() {
     const profileIssues = byId("sketch-profile-issues"), nestedHolesControl = byId("sketch-nested-holes");
     const repairPreview = byId("sketch-repair-preview"), repairControls = byId("sketch-repair-controls");
     const repairMessage = byId("sketch-repair-message"), repairApply = byId("sketch-repair-apply");
-    let repairFirst = null, repairPlan = null;
-    const profileRepairModes = ["join-endpoints","remove-duplicate","resolve-overlap"];
+    let repairFirst = null, repairPlan = null, intersectionDraft = null;
+    const profileRepairModes = ["join-endpoints","remove-duplicate","resolve-overlap","split-intersection"];
     const isProfileRepair = mode => profileRepairModes.includes(mode);
     let profileInspectorFrame = 0;
     profileInspectorButton.onclick = () => showProfileInspector(profileInspectorPanel.hidden);
@@ -4563,7 +4574,7 @@ function startViewer() {
         }
     }
     function clearProfileRepair() {
-        repairFirst = repairPlan = null;
+        repairFirst = repairPlan = intersectionDraft = null;
         const mode = sketchModify;
         const active = isProfileRepair(mode);
         repairControls.hidden = !active;
@@ -4574,13 +4585,34 @@ function startViewer() {
         repairMessage.textContent = mode === "join-endpoints" ?
             "Pick the first endpoint, then the endpoint to join to it." :
             mode === "resolve-overlap" ? "Click a partial overlap in the sketch or choose it in the issue list." :
-                "Click where two full edges coincide.";
+                mode === "split-intersection" ? "Click a crossing in the sketch or choose it in the issue list." :
+                    "Click where two full edges coincide.";
+    }
+    function captureRepairDraft() {
+        return { index:activeDrawing,tool:shape.value,points:points.slice(),
+            rules,locks:drawingLocks,pins:drawingProjectionPins };
     }
     for (const mode of profileRepairModes) byId("sketch-"+mode).onclick = () => {
         if (sketchModify === mode) { setSketchModify(null); return; }
-        if (!startDrawing()) { status.textContent = "Finish or cancel the current drawing before repairing profiles."; return; }
+        let draft = null;
+        if (!startDrawing()) {
+            if (mode !== "split-intersection" || shape.value !== "Polygon" || points.length < 4) {
+                status.textContent = "Finish or cancel the current drawing before repairing profiles.";
+                return;
+            }
+            draft = captureRepairDraft();
+        }
         ensureDrawingKeys();
         setSketchModify(mode);
+        if (draft) {
+            const old = drawings[draft.index], drawing = {
+                ...old,key:old?.key ?? crypto.randomUUID(),shape:"Polygon",open:false,construction:drawingAsGuide(),
+                points:draft.points,outline:draft.points.map(([X,Y]) => ({X,Y})),
+                rules:draft.rules,locks:draft.locks,projectionPins:draft.pins
+            };
+            intersectionDraft = { draft,drawing };
+            status.textContent = "Pick a crossing to repair the unfinished outline.";
+        }
         plane.focus({ preventScroll:true });
         scheduleProfileInspector();
     };
@@ -4590,14 +4622,18 @@ function startViewer() {
     };
     repairApply.onclick = () => {
         if (!repairPlan || !isProfileRepair(sketchModify)) return;
-        const { base,baseRelations,baseProjections,result,description } = repairPlan;
-        if (points.length || base.length !== drawings.length || baseRelations !== relations ||
+        const { base,baseRelations,baseProjections,result,description,draft } = repairPlan;
+        const validDraft = draft && activeDrawing === draft.index && shape.value === draft.tool &&
+            draft.rules === rules && draft.locks === drawingLocks && draft.pins === drawingProjectionPins &&
+            draft.points.length === points.length && draft.points.every((point,i) => point === points[i]);
+        if ((draft ? !validDraft : points.length) || base.length !== drawings.length || baseRelations !== relations ||
             baseProjections !== sketchProjections || base.some((item,i) => !item.instance && item !== drawings[i])) {
             clearProfileRepair();
             repairMessage.textContent = "The sketch changed. Pick the repair again to refresh its preview.";
             return;
         }
         commitRelationEdit(drawings,result.drawings,result.relations);
+        if (draft) topologyUndo.at(-1).draft = draft;
         clearProfileRepair();
         repairMessage.textContent = description;
         status.textContent = description;
@@ -4634,7 +4670,8 @@ function startViewer() {
         repairPreview.append(dot);
     }
     function readyProfileRepair(result,description,instruction) {
-        repairPlan = { base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections,result,description };
+        repairPlan = { base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections,
+            result,description,draft:intersectionDraft?.draft };
         repairApply.disabled = false;
         repairMessage.textContent = instruction;
     }
@@ -4819,8 +4856,10 @@ function startViewer() {
             { index:keep.index,source:keep.source,pieces:overlapPieces(keep.source,null,keep,openBoundary) },
             { index:cut.index,source:cut.source,pieces:overlapPieces(cut.source,cut,null,false) }
         ];
+        return preparePartitionRepair(plans,[keep,cut],points,{ overlap:true });
+    }
+    function preparePartitionRepair(plans,changes,points,{ overlap = false,connectCurves = () => [],items = drawings } = {}) {
         const pieces = plans.flatMap(plan => plan.pieces);
-        const changes = [keep,cut];
         const local = (a,b,point) => {
             const [x,y] = sketchDelta(a,b), [u,v] = sketchDelta(a,point), length = Math.hypot(x,y);
             const along = x*u+y*v;
@@ -4828,14 +4867,14 @@ function startViewer() {
         };
         const pointRefs = point => pieces.flatMap(({drawing}) => drawing.points.flatMap((p,Point) =>
             sketchPointsMatch(p,point) ? [{ Drawing:drawing.key,Point }] : []));
-        const edgeRefs = ({a,b},point) => pieces.flatMap(({drawing}) => drawing.points.slice(0,
+        const edgeRefs = ({a,b},point) => pieces.flatMap(({drawing}) => isSketchStraight(drawing) ? drawing.points.slice(0,
             drawing.points.length-Number(drawing.open)).flatMap((p,Edge) => {
             const end = (Edge+1)%drawing.points.length, q = drawing.points[end];
             if (!local(a,b,p) || !local(a,b,q)) return [];
             const Point = point === undefined ? undefined : sketchPointsMatch(point,p) ? Edge :
                 sketchPointsMatch(point,q) ? end : -1;
             return Point === -1 ? [] : [{ Drawing:drawing.key,Edge,Point }];
-        }));
+        }) : []);
         const selected = (key,edge) => changes.find(change => change.source.key === key && change.edge === edge);
         function lengthRecords(change,base) {
             const ends = [change.a,change.b].map(pointRefs);
@@ -4845,10 +4884,11 @@ function startViewer() {
         const transfer = {
             remap(ref,mapped) {
                 const change = selected(ref.Drawing,ref.Edge);
-                const source = changes.find(item => item.source.key === ref.Drawing)?.source;
+                const source = plans.find(item => item.source.key === ref.Drawing)?.source;
                 const point = source?.points[ref.Point ?? ref.ProfilePoint];
                 if (change) return [...mapped,...edgeRefs(change,point)];
-                if (ref.Edge === undefined && point && local(...points,point)) return [...mapped,...pointRefs(point)];
+                if (ref.Edge === undefined && point && (overlap ? local(...points,point) :
+                    points.some(marker => sketchPointsMatch(marker,point)))) return [...mapped,...pointRefs(point)];
                 return mapped;
             },
             rewrite(relation) {
@@ -4860,6 +4900,14 @@ function startViewer() {
                 const target = ref => pieces.find(piece => piece.drawing.key === ref.Drawing).drawing;
                 source.locks?.Values.forEach((Value,i) => {
                     if (!Value || keptLocks.has(i)) return;
+                    if (source.locks.Tool === "Circle") {
+                        const first = plans.find(plan => plan.source === source)?.pieces[0]?.drawing;
+                        if (first?.shape === "Arc") {
+                            keptLocks.add(i);
+                            carried.push({ Kind:"Diameter",A:{ Drawing:first.key },Value });
+                        }
+                        return;
+                    }
                     let span = segmentDimensions(source.locks.Tool) ? selected(source.key,i) : null;
                     if (!span && source.locks.Tool === "Rectangle" && source.axisAligned) {
                         const values = source.points.map(point => point[i]);
@@ -4894,7 +4942,7 @@ function startViewer() {
             }
         };
         function connections(existing) {
-            const added = carried.slice();
+            const added = [...carried,...connectCurves(plans)];
             function tie(Kind,refs) {
                 const [A,...others] = refs;
                 for (const B of others) {
@@ -4904,11 +4952,25 @@ function startViewer() {
                     if (!duplicate && !sameRelationReference(A,B)) added.push({ Kind,A,B });
                 }
             }
-            for (const point of points) tie("Coincident",pointRefs(point));
+            for (const point of points) tie("Coincident",pointRefs(point).filter(ref => {
+                const item = pieces.find(piece => piece.drawing.key === ref.Drawing).drawing;
+                return item.shape === "Arc" ? ref.Point < 2 : item.shape === "Spline" ? ref.Point%2 === 0 : true;
+            }));
             for (const change of changes) tie("Parallel",edgeRefs(change));
             return added;
         }
-        return prepareSketchEdits(plans,connections,null,transfer);
+        return prepareSketchEdits(plans,connections,null,transfer,items);
+    }
+    function paintRepairRegions(items) {
+        const { closed,loops } = sketchProfileBoundaries(items);
+        const outlines = [...closed.map(item => item.outline),...loops.map(loop => loop.points.map(([X,Y]) => ({X,Y})))];
+        const regions = nestedSketchHoles ? sketchNestedRegions(outlines) : outlines.map(() => ({ Holes:[] }));
+        for (const [i,region] of regions.entries()) if (region) {
+            const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+            path.classList.add("region");
+            path.setAttribute("d",[i,...region.Holes].map(j => "M "+svgPoints(outlines[j].map(({X,Y}) => [X,Y]))+" Z").join(" "));
+            repairPreview.append(path);
+        }
     }
     function previewPartialOverlap(hit) {
         const overlap = partialOverlapAt(hit);
@@ -4927,18 +4989,7 @@ function startViewer() {
         }
         if (!best) throw failure;
         repairPreview.replaceChildren();
-        const boundaries = sketchProfileBoundaries(best.drawings);
-        const outlines = [...boundaries.closed.map(item => item.outline),...boundaries.loops.map(loop =>
-            loop.points.map(([X,Y]) => ({X,Y})))];
-        if (outlines.length) {
-            const regions = nestedSketchHoles ? sketchNestedRegions(outlines) : outlines.map(() => ({ Holes:[] }));
-            for (const [i,region] of regions.entries()) if (region) {
-                const path = document.createElementNS("http://www.w3.org/2000/svg","path");
-                path.classList.add("region");
-                path.setAttribute("d",[i,...region.Holes].map(j => "M "+svgPoints(outlines[j].map(({X,Y}) => [X,Y]))+" Z").join(" "));
-                repairPreview.append(path);
-            }
-        }
+        paintRepairRegions(best.drawings);
         for (const change of overlap.edges) repairStroke([change.a,change.b]);
         repairStroke(overlap.points,"removed");
         overlap.points.forEach(repairDot);
@@ -4947,12 +4998,157 @@ function startViewer() {
             "Apply Repair to remove one copy of the dashed segment and keep the green geometry."+
             (incompatible ? ` This will remove ${incompatible}.` : ""));
     }
+    function profileIntersectionAt(event,items) {
+        const matrix = sketchSurface.getScreenCTM(), screen = ([x,y]) => {
+            const point = new DOMPoint(x+110,110-y).matrixTransform(matrix);
+            return [point.x,point.y];
+        };
+        const radius = event.pointerType === "touch" ? 21 : 14;
+        const pointer = [event.clientX,event.clientY], segments = [];
+        for (const [index,drawing] of items.entries()) {
+            if (drawing.instance || drawing.construction || !(cornerShape(drawing) ||
+                isSketchCurve(drawing) || splineShape(drawing.shape))) continue;
+            const source = cornerShape(drawing) ? straightEditSource(drawing) : drawing;
+            const curve = sketchEditCurve(source), projected = curve.outline.map(screen);
+            for (let side = 0; side < curve.count; side++) {
+                const a = projected[side], b = projected[(side+1)%projected.length];
+                if (distanceFromSegment(pointer,a,b) > radius) continue;
+                segments.push({ index,source,curve,side });
+            }
+        }
+        let nearest = null;
+        for (let i = 0; i < segments.length; i++) for (let j = i+1; j < segments.length; j++) {
+            const pair = [segments[i],segments[j]];
+            const [first,second] = pair;
+            const sides = Math.abs(first.side-second.side);
+            if (first.index === second.index &&
+                (sides === 1 || !first.source.open && sides === first.curve.count-1)) continue;
+            const samples = pair.flatMap(({ side,curve }) => [curve.outline[side],curve.outline[(side+1)%curve.outline.length]]);
+            const hit = sketchLineIntersection(...samples);
+            if (!hit || hit.some(t => t < -1e-7 || t > 1+1e-7)) continue;
+            const stations = refineSketchIntersection(first.curve,second.curve,
+                first.curve.station(first.side,hit[0]),second.curve.station(second.side,hit[1]));
+            if (!stations || stations.some((t,i) => t < -1e-7 || t > pair[i].curve.end+1e-7)) continue;
+            const point = first.curve.at(stations[0]);
+            const distance = Math.hypot(...sketchDelta(screen(point),pointer));
+            if (distance > radius && !event.profileIssue) continue;
+            const sidesAtPoint = pair.map((item,i) => {
+                const { curve,source } = item;
+                const t = Math.max(0,Math.min(curve.end,stations[i]));
+                const station = !source.open && Math.abs(t-curve.end) < 1e-7 ? 0 : t;
+                return { ...item,station };
+            });
+            const hasNodes = sidesAtPoint.every(({ source,curve,side,station }) =>
+                [side,(side+1)%curve.outline.length].some(sample =>
+                    sketchTopologyNode(source,sample) !== null && sketchPointsMatch(curve.outline[sample],curve.at(station))));
+            if (hasNodes) continue;
+            if (nearest && sketchPointsMatch(nearest.point,point)) {
+                for (const item of sidesAtPoint) if (!nearest.hits.some(other =>
+                    other.index === item.index && Math.abs(other.station-item.station) < 1e-7)) nearest.hits.push(item);
+            } else if (!nearest || distance < nearest.distance) nearest = { point,distance,hits:sidesAtPoint };
+        }
+        return nearest;
+    }
+    function splitStraightBoundary(source,stops) {
+        const n = source.points.length, count = n-Number(source.open);
+        const at = station => {
+            const edge = Math.floor(station);
+            return sketchMix(source.points[edge%n],source.points[(edge+1)%n],station-edge);
+        };
+        return stops.slice(1).map((to,i) => {
+            const from = stops[i], stations = [from];
+            for (let j = Math.floor(from)+1; j < to-1e-8; j++) stations.push(j);
+            stations.push(to);
+            const pointMap = new Map(), edgeMap = new Map();
+            for (const [i,station] of stations.entries()) {
+                if (Number.isInteger(station) && !pointMap.has(station%n)) pointMap.set(station%n,i);
+                if (!i) continue;
+                const edge = Math.floor((station+stations[i-1])/2)%count;
+                edgeMap.set(edge,[...(edgeMap.get(edge) ?? []),i-1]);
+            }
+            return { shape:stations.length === 2 ? "Line" : "Open path",points:stations.map(at),pointMap,edgeMap };
+        });
+    }
+    function prepareIntersectionRepair(intersection,items) {
+        const groups = new Map(), changes = [];
+        for (const hit of intersection.hits) {
+            if (!groups.has(hit.index)) groups.set(hit.index,[]);
+            groups.get(hit.index).push(hit);
+        }
+        const previous = project.Parts[editing];
+        const plans = [...groups].map(([index,hits]) => {
+            const { source,curve } = hits[0], straight = isSketchStraight(source);
+            const round = ["Circle","Three-point circle"].includes(source.shape);
+            const stations = hits.map(({ station }) => !round && Math.abs(station-Math.round(station)) < 1e-8 ?
+                Math.round(station) : station).sort((a,b) => a-b);
+            const cuts = stations.filter((t,i) => (i === 0 || t > stations[i-1]+1e-8) &&
+                (!source.open || t > 1e-8 && t < curve.end-1e-8));
+            const stops = source.open ? [0,...cuts,curve.end] : [...cuts,cuts[0]+curve.end];
+            if (round && stops.length === 2) stops.splice(1,0,(stops[0]+stops[1])/2);
+            if (straight) for (const { station } of hits) {
+                if (Math.abs(station-Math.round(station)) < 1e-8) continue;
+                const edge = Math.floor(station), n = source.points.length;
+                changes.push({ source,edge,a:source.points[edge],b:source.points[(edge+1)%n] });
+            }
+            const pieces = straight ? splitStraightBoundary(source,stops) :
+                sketchCurvePieces(source,curve,stops.slice(1).map((to,i) => [stops[i],to]));
+            if (pieces.length !== 1 && previous?.WebFeatureId && project.FeatureHistory?.Steps.some(step =>
+                step.Type === "sweep" && [step.Args.Profile,step.Args.Rail].some(ref =>
+                    ref.Target === previous.WebFeatureId && ref.Key === source.key)))
+                throw new Error("A linked sweep uses this drawing. Split a copy to keep that sweep intact.");
+            return { index,source,pieces };
+        });
+        function connectCurves(plans) {
+            const additions = [];
+            for (const { source,pieces } of plans) {
+                const items = pieces.map(piece => piece.drawing);
+                if (isSketchStraight(source) || !items.length) continue;
+                if (items[0].shape === "Arc") for (const item of items.slice(1)) {
+                    const A = { Drawing:items[0].key }, B = { Drawing:item.key };
+                    additions.push({ Kind:"Concentric",A,B },{ Kind:"Equal",A,B });
+                }
+                const neighbors = source.open ? items.slice(1) : [...items.slice(1),items[0]];
+                for (const [i,next] of neighbors.entries()) {
+                    const prior = items[i], arc = prior.shape === "Arc";
+                    const A = { Drawing:prior.key,Point:arc ? 1 : prior.points.length-2 };
+                    const B = { Drawing:next.key,Point:0 };
+                    if (!sameRelationReference(A,B) && sketchPointsMatch(prior.points[A.Point],next.points[B.Point]))
+                        additions.push({ Kind:arc ? "Coincident" : "Tangent",A,B });
+                }
+            }
+            return additions;
+        }
+        return preparePartitionRepair(plans,changes,[intersection.point],{ connectCurves,items });
+    }
+    function previewIntersection(event) {
+        let items = drawings;
+        if (intersectionDraft) {
+            const { draft,drawing } = intersectionDraft;
+            items = draft.index < 0 ? [...drawings,drawing] : drawings.map((item,i) => i === draft.index ? drawing : item);
+        }
+        const intersection = profileIntersectionAt(event,items);
+        if (!intersection) throw new Error("Pick a crossing of lines, arcs, circles, or splines.");
+        if (intersectionDraft && !intersection.hits.some(hit => hit.source.key === intersectionDraft.drawing.key))
+            throw new Error("Pick a crossing on the unfinished outline.");
+        const result = prepareIntersectionRepair(intersection,items);
+        repairPreview.replaceChildren();
+        paintRepairRegions(result.drawings);
+        const altered = new Set(intersection.hits.map(hit => hit.source.key));
+        for (const drawing of result.drawings) if (altered.has(drawing.key) || !drawings.some(item => item.key === drawing.key))
+            repairStroke(drawing.outline.map(({X,Y}) => [X,Y]));
+        repairDot(intersection.point);
+        const incompatible = result.discarded ? `${result.discarded} incompatible constraint${result.discarded === 1 ? "" : "s"}` : "";
+        readyProfileRepair(result,"Split the crossing at its intersection."+(incompatible ? ` Removed ${incompatible}.` : ""),
+            "Apply Repair to split the highlighted edges at the green point."+
+            (incompatible ? ` This will remove ${incompatible}.` : ""));
+    }
     function pickProfileRepair(event) {
         repairPlan = null;
         repairApply.disabled = true;
         repairPreview.replaceChildren();
         try {
-            if (points.length) throw new Error("Finish or cancel the current drawing before repairing profiles.");
+            if (points.length && !intersectionDraft) throw new Error("Finish or cancel the current drawing before repairing profiles.");
+            if (sketchModify === "split-intersection") { previewIntersection(event); return; }
             if (sketchModify === "join-endpoints") {
                 const ref = repairEndpointAt(event);
                 if (!ref) throw new Error("Pick an endpoint of a line, open path, arc, or spline.");
@@ -5045,7 +5241,7 @@ function startViewer() {
                 const matrix = sketchSurface.getScreenCTM();
                 const at = ([x,y]) => {
                     const p = new DOMPoint(110+x,110-y).matrixTransform(matrix);
-                    return { clientX:p.x,clientY:p.y };
+                    return { clientX:p.x,clientY:p.y,profileIssue:true };
                 };
                 if (points.length === 2 && sketchModify === "join-endpoints" && kind === "Gap") {
                     clearProfileRepair();
@@ -5053,6 +5249,8 @@ function startViewer() {
                     pickProfileRepair(at(points[1]));
                 } else if (points.length === 2 && ["remove-duplicate","resolve-overlap"].includes(sketchModify) && kind === "Overlap") {
                     pickProfileRepair(at(sketchMix(points[0],points[1],.5)));
+                } else if (sketchModify === "split-intersection" && ["Crossing","Self-intersection"].includes(kind)) {
+                    pickProfileRepair(at(points[0]));
                 }
                 markers.forEach(marker => marker.classList.toggle("focused",marker === group));
                 const location = points.length === 2 ? sketchMix(points[0],points[1],.5) : points[0];

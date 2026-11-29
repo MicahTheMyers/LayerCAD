@@ -852,20 +852,28 @@ function trimmedSketchCurve(drawing,{ curve,cuts },edge,fraction) {
     const steps = Math.max(1,Math.ceil((end-start)/curve.end*curve.count));
     const removed = Array.from({length:steps+1},(_,i) => curve.at(wrap(start+(end-start)*i/steps)));
     const retain = closed ? [[end,start+curve.end]] : [[0,start],[end,curve.end]];
+    return { removed,pieces:sketchCurvePieces(drawing,curve,retain) };
+}
+
+function sketchCurvePieces(drawing,curve,retain) {
     const pieces = [];
     for (const [from,to] of retain) {
         if (to-from <= 1e-8) continue;
-        if (drawing.shape === "Arc") {
+        if (["Arc","Circle","Three-point circle"].includes(drawing.shape)) {
             const pointMap = new Map();
-            if (from < 1e-8) pointMap.set(0,0);
-            if (to > 1-1e-8) pointMap.set(1,1);
-            const via = drawing.points[2];
-            const station = curve.station(curve.outline.findIndex(point => point === via ||
-                Math.hypot(...sketchDelta(point,via)) < 1e-8),0);
-            const preserveVia = station > from+1e-8 && station < to-1e-8;
-            if (preserveVia) pointMap.set(2,2);
+            let via = curve.at((from+to)/2);
+            if (drawing.shape === "Arc") {
+                if (from < 1e-8) pointMap.set(0,0);
+                if (to > 1-1e-8) pointMap.set(1,1);
+                const station = curve.station(curve.outline.findIndex(point =>
+                    Math.hypot(...sketchDelta(point,drawing.points[2])) < 1e-8),0);
+                if (station > from+1e-8 && station < to-1e-8) {
+                    pointMap.set(2,2);
+                    via = drawing.points[2];
+                }
+            }
             pieces.push({ shape:"Arc",points:[curve.at(from),curve.at(to),
-                preserveVia ? via : curve.at((from+to)/2)],pointMap });
+                via],pointMap });
             continue;
         }
         // Whole spans can share their original knot handles. A cut changes the handle scale on one side only.
@@ -881,7 +889,7 @@ function trimmedSketchCurve(drawing,{ curve,cuts },edge,fraction) {
             };
             const lo = Math.max(0,from-span), hi = Math.min(1,to-span);
             if (lo < 1e-8 && hi > 1-1e-8) {
-                if (!fullRun) {
+                if (!fullRun || fullRun.points.length >= 256) {
                     fullRun = { shape:"Spline",points:[a,b],pointMap:new Map([[index,0],[index+1,1]]) };
                     pieces.push(fullRun);
                 }
@@ -898,7 +906,7 @@ function trimmedSketchCurve(drawing,{ curve,cuts },edge,fraction) {
             pieces.push({ shape:"Spline",points:[p,q,s,s.map((value,i) => 2*value-r[i])],pointMap });
         }
     }
-    return { removed,pieces };
+    return pieces;
 }
 
 function sketchCornerPoints(vertex,previous,next,size,rounded) {
@@ -1164,6 +1172,15 @@ function sketchNestedRegions(outlines) {
     });
 }
 
+function sketchTopologyNode(drawing,sample) {
+    if (drawing.shape === "Arc") return sample === 0 ? 0 : sample === drawing.outline.length-1 ? 1 : null;
+    if (splineShape(drawing.shape)) {
+        const step = splineSteps(drawing.shape,drawing.points);
+        return sample%step === 0 ? 2*sample/step : null;
+    }
+    return ["Circle","Three-point circle","Ellipse","Slot"].includes(drawing.shape) ? null : sample;
+}
+
 function sketchProfileProblems(drawings,limit = 100) {
     const tolerance = 1e-7, segments = [], ends = [], knots = [];
     const issues = [], seen = new Set();
@@ -1225,8 +1242,12 @@ function sketchProfileProblems(drawings,limit = 100) {
             if (neighbors) continue;
             const hit = sketchLineIntersection(a,b,c,d);
             if (!hit?.every(t => t >= -tolerance && t <= 1+tolerance)) continue;
-            if (same || hit.every(t => t > tolerance && t < 1-tolerance))
-                report(same ? "Self-intersection" : "Crossing",[sketchMix(a,b,hit[0])]);
+            const connected = [first,second].every(({ index,side },i) => {
+                if (hit[i] > tolerance && hit[i] < 1-tolerance) return false;
+                const drawing = drawings[index], sample = (side+Number(hit[i] > .5))%drawing.outline.length;
+                return sketchTopologyNode(drawing,sample) !== null;
+            });
+            if (!connected) report(same ? "Self-intersection" : "Crossing",[sketchMix(a,b,hit[0])]);
         }
     }
     return issues;
