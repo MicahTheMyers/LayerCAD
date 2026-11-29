@@ -244,6 +244,7 @@ main { border: 0; }
 #sketch-repair-preview :is(path,circle) { vector-effect: non-scaling-stroke; stroke-width: 2.5; }
 #sketch-repair-preview path { fill: none; stroke: #76f5c5; }
 #sketch-repair-preview .removed { stroke: #ff857d; stroke-dasharray: 5 3; }
+#sketch-repair-preview .region { fill: #76f5c524; stroke-width: 1.2; fill-rule: evenodd; }
 #sketch-repair-preview circle { fill: #183b37; stroke: #76f5c5; }
 #sketch-relation-markers { pointer-events: none; }
 #sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
