@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-59">
+<link rel="stylesheet" href="style.css?v=workspace-60">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -75,6 +75,8 @@
     <button type="button" id="sketch-break" aria-pressed="false">Break</button>
     <button type="button" id="sketch-offset" aria-pressed="false">Offset</button>
     <button type="button" id="project-geometry" aria-pressed="false">Project Geometry</button>
+    <button type="button" id="sketch-mirror">Mirror</button>
+    <button type="button" id="sketch-pattern">Pattern</button>
   </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Line</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option><option>Spline</option><option>Closed spline</option></select></nav>
 <main>
   <div id="workspace">
@@ -146,6 +148,7 @@
       <path id="face-guide" fill="none" stroke="#9eb7d1" stroke-width=".6" stroke-dasharray="2 1"/>
       <g id="sketch-projections" aria-hidden="true"></g>
       <g id="sketch-drawings"></g>
+      <path id="sketch-mirror-preview" aria-hidden="true"/>
       <circle id="sketch-origin" cx="110" cy="110" r="1.1" fill="#122438" stroke="#83cbff" stroke-width=".5"/><text x="112" y="114" fill="#83cbff" font-size="2.8">Origin</text>
       <polygon id="outline"/>
       <polyline id="sketch-preview" fill="none" stroke="#83cbff" stroke-width=".7" pointer-events="none"/>
@@ -184,11 +187,32 @@
     <button id="add-sketch-drawing" type="button">Start another drawing</button>
     <p id="sketch-conflict-summary" hidden></p>
     <ul id="sketch-projection-list" aria-label="Projected geometry" hidden></ul>
+    <ul id="sketch-copy-list" aria-label="Linked sketch copies" hidden></ul>
     <ul id="sketch-relations" aria-label="Sketch constraints" hidden></ul>
   </aside>
   </div>
   <p id="status" role="status">Open a model or start a new sketch.</p>
 </main>
+<dialog id="sketch-copy-dialog" aria-labelledby="sketch-copy-title">
+  <form id="sketch-copy-form">
+    <strong id="sketch-copy-title" class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys"></strong>
+    <label>Original <select name="Source" required></select></label>
+    <label id="sketch-copy-axis">Mirror line <select name="Axis"></select></label>
+    <label id="sketch-copy-pattern">Pattern <select name="Type"><option value="Linear">Linear</option><option value="Circular">Circular</option></select></label>
+    <label id="sketch-copy-count">Copies <input name="Count" type="number" min="1" max="63" step="1" value="2"></label>
+    <div id="sketch-copy-linear">
+      <label><span>Step X</span><input name="X" type="number" step="any"></label>
+      <label><span>Step Y</span><input name="Y" type="number" step="any"></label>
+    </div>
+    <div id="sketch-copy-circular">
+      <label><span>Center X</span><input name="CenterX" type="number" step="any"></label>
+      <label><span>Center Y</span><input name="CenterY" type="number" step="any"></label>
+      <label>Angle per copy (°) <input name="Angle" type="number" step="any" value="90"></label>
+    </div>
+    <p id="sketch-copy-error" role="alert"></p>
+    <div class="history-actions"><button id="sketch-copy-cancel" type="button">Cancel</button><button type="submit">Apply</button></div>
+  </form>
+</dialog>
 <dialog id="feature-dialog" aria-labelledby="feature-title">
   <form id="feature-form">
     <strong id="feature-title" class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys"></strong>
@@ -229,6 +253,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-18" defer></script><script src="viewer.js?v=workspace-59" defer></script>
+<script src="sketch.js?v=editor-18" defer></script><script src="viewer.js?v=workspace-60" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
