@@ -215,6 +215,26 @@ main { border: 0; }
 #sketch-corner-options:not([hidden]) { display: flex; align-items: center; gap: 4px; padding-inline: 4px; }
 #sketch-corner-size { width: 62px; padding: 4px; color: inherit; background: #101a29; border: 1px solid #526981; border-radius: 4px; }
 #sketch-edit-preview { stroke: #9cf7cc; stroke-width: 2.5; fill: none; pointer-events: none; vector-effect: non-scaling-stroke; }
+#sketch-inspected-regions, #sketch-profile-markers { pointer-events: none; }
+#sketch.inspecting-profiles :is(#sketch-drawings polygon:not(.sketch-selected),#outline) { fill: none; }
+#sketch.inspecting-profiles #sketch-mobility :is(.free-lines,.fixed-lines) { visibility: hidden; }
+#sketch-inspected-regions .region { fill: #30d6af3d; stroke: #53e7c6; fill-rule: evenodd; }
+#sketch-inspected-regions .hole { fill: #0b162246; stroke: #ffc480; stroke-dasharray: 4 3; }
+#sketch-inspected-regions path, #sketch-profile-markers :is(path,circle) { vector-effect: non-scaling-stroke; stroke-width: 2; }
+#sketch-profile-markers g { stroke: #ffb46c; fill: #202938; }
+#sketch-profile-markers g[data-kind="Overlap"] { stroke: #eac570; }
+#sketch-profile-markers g:is([data-kind="Self-intersection"],[data-kind="Crossing"]) { stroke: #ff7577; }
+#sketch-profile-markers :is(.focused path,.focused circle) { stroke: white; stroke-width: 3; }
+#sketch-profile-panel { position: absolute; top: 8px; left: 8px; display: grid; gap: 7px;
+  max-width: min(245px,calc(100% - 85px)); max-height: 42%; overflow: auto; padding: 9px;
+  background: #172435f5; border: 1px solid #465c74; border-radius: 6px; font-size: 12px;
+}
+#sketch-profile-legend { display: flex; flex-wrap: wrap; gap: 8px; }
+#sketch-profile-legend span:first-child { color: #53e7c6; }
+#sketch-profile-legend span:last-child { color: #ffc480; }
+#sketch-profile-panel label { display: flex; gap: 5px; align-items: center; }
+#sketch-profile-issues { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; }
+#sketch-profile-issues button { width: 100%; text-align: left; min-height: 26px; }
 #sketch-relation-markers { pointer-events: none; }
 #sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
 #sketch-relation-markers .selected { stroke: #ffc282; stroke-width: 3; }

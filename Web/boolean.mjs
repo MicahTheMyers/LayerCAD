@@ -4,6 +4,19 @@ const runtime = await Module();
 runtime.setup();
 const { CrossSection, Manifold, Mesh } = runtime;
 
+export function extrudeSketchRings(rings,height) {
+    const profile = new CrossSection(rings,"EvenOdd");
+    let solid;
+    try {
+        solid = profile.extrude(height);
+        if (solid.status() !== "NoError" || solid.isEmpty()) throw new Error("The profile and its holes do not form a solid.");
+        return read(solid).map(({A,B,C}) => [A,B,C].map(({X,Y,Z}) => [X,Y,Z]));
+    } finally {
+        solid?.delete();
+        profile.delete();
+    }
+}
+
 export function joinSketchProfiles(first, second, automatic = false, allowEnclosing = false) {
     let a, b, union;
     try {
