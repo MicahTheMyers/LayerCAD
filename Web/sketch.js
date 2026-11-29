@@ -740,6 +740,185 @@ function breakSketchSegment(drawing,edge,t) {
     return [[...right,...left]];
 }
 
+const sketchMix = (a,b,t) => a.map((value,i) => value+(b[i]-value)*t);
+const sketchCross2 = ([x,y],[u,v]) => x*v-y*u;
+
+// A sampled edge locates the intersection. Refinement uses the original curve on each side.
+function sketchEditCurve(drawing) {
+    const outline = drawing.outline.map(({X,Y}) => [X,Y]);
+    const count = outline.length-Number(drawing.open);
+    if (splineShape(drawing.shape)) {
+        const spans = drawing.points.length/2-Number(drawing.open);
+        const steps = splineSteps(drawing.shape,drawing.points);
+        return { outline,count,end:spans,station:(i,t) => (i+t)/steps, at:t => {
+            const span = Math.max(0,Math.min(spans-1,Math.floor(t)));
+            return splineAt(drawing.points,span,t-span);
+        } };
+    }
+    if (["Arc","Circle","Three-point circle"].includes(drawing.shape)) {
+        const center = sketchCurveCenter(drawing.points), radius = Math.hypot(...sketchDelta(center,outline[0]));
+        const angle = point => Math.atan2(point[1]-center[1],point[0]-center[0]);
+        const start = angle(outline[0]), stations = [0];
+        for (let i = 0; i < count; i++) {
+            const delta = angle(outline[(i+1)%outline.length])-angle(outline[i]);
+            stations.push(stations[i]+Math.atan2(Math.sin(delta),Math.cos(delta)));
+        }
+        const sweep = stations.at(-1);
+        return { outline,count,end:1,station:(i,t) => ((1-t)*stations[i]+t*stations[i+1])/sweep,
+            at:t => [center[0]+radius*Math.cos(start+t*sweep),center[1]+radius*Math.sin(start+t*sweep)] };
+    }
+    return { outline,count,end:count,station:(i,t) => i+t,at:t => {
+        const i = Math.max(0,Math.min(count-1,Math.floor(t)));
+        return sketchMix(outline[i],outline[(i+1)%outline.length],t-i);
+    } };
+}
+
+function sketchLineIntersection(a,b,c,d) {
+    const u = sketchDelta(a,b), v = sketchDelta(c,d), offset = sketchDelta(a,c);
+    const determinant = sketchCross2(u,v);
+    if (Math.abs(determinant) <= 1e-12*Math.hypot(...u)*Math.hypot(...v)) return null;
+    return [sketchCross2(offset,v)/determinant,sketchCross2(offset,u)/determinant];
+}
+
+function refineSketchIntersection(first,second,t,u) {
+    const derivative = (curve,x) => sketchDelta(curve.at(x-1e-5),curve.at(x+1e-5)).map(v => v/2e-5);
+    for (let i = 0; i < 12; i++) {
+        const a = first.at(t), b = second.at(u);
+        if (Math.hypot(...sketchDelta(a,b)) < 1e-9) return [t,u];
+        const da = derivative(first,t), db = derivative(second,u);
+        const hit = sketchLineIntersection(a,a.map((v,i) => v+da[i]),b,b.map((v,i) => v+db[i]));
+        if (!hit || hit.some(value => !Number.isFinite(value) || Math.abs(value) > 1)) return null;
+        t += hit[0];
+        u += hit[1];
+    }
+    return null;
+}
+
+function sketchCurveCuts(drawing,others) {
+    const first = sketchEditCurve(drawing), cuts = drawing.open ? [0,first.end] : [];
+    const pad = 1e-7;
+    for (const other of others) {
+        const second = sketchEditCurve(other);
+        for (let j = 0; j < second.count; j++) {
+            const c = second.outline[j], d = second.outline[(j+1)%second.outline.length];
+            for (let i = 0; i < first.count; i++) {
+                const a = first.outline[i], b = first.outline[(i+1)%first.outline.length];
+                if ([0,1].some(k => Math.max(a[k],b[k])+pad < Math.min(c[k],d[k]) ||
+                    Math.max(c[k],d[k])+pad < Math.min(a[k],b[k]))) continue;
+                const hit = sketchLineIntersection(a,b,c,d);
+                if (!hit || hit.some(value => value < -pad || value > 1+pad)) continue;
+                const exact = refineSketchIntersection(first,second,first.station(i,hit[0]),second.station(j,hit[1]));
+                if (!exact) continue;
+                const [t,u] = exact;
+                const station = !drawing.open && (Math.abs(t) < pad || Math.abs(t-first.end) < pad) ? 0 : t;
+                if (station >= 0 && station < first.end && u >= -pad && u <= second.end+pad &&
+                    !cuts.some(cut => Math.abs(cut-station) < pad)) cuts.push(station);
+            }
+        }
+    }
+    return { curve:first,cuts:cuts.sort((a,b) => a-b) };
+}
+
+function extendSketchEnd(drawing,endpoint,targets) {
+    const a = drawing.points[endpoint], neighbor = drawing.points[endpoint === 0 ? 1 : endpoint-1];
+    const direction = sketchDelta(neighbor,a), ray = { at:t => a.map((value,i) => value+direction[i]*t) };
+    let best = Infinity;
+    for (const target of targets) {
+        const curve = sketchEditCurve(target);
+        for (let i = 0; i < curve.count; i++) {
+            const c = curve.outline[i], d = curve.outline[(i+1)%curve.outline.length];
+            const hit = sketchLineIntersection(a,ray.at(1),c,d);
+            if (!hit || hit[0] <= 1e-7 || hit[1] < -1e-7 || hit[1] > 1+1e-7) continue;
+            const exact = refineSketchIntersection(ray,curve,hit[0],curve.station(i,hit[1]));
+            if (exact && exact[0] > 1e-7 && exact[1] >= -1e-7 && exact[1] <= curve.end+1e-7)
+                best = Math.min(best,exact[0]);
+        }
+    }
+    return Number.isFinite(best) ? ray.at(best) : null;
+}
+
+function trimmedSketchCurve(drawing,{ curve,cuts },edge,fraction) {
+    const hit = curve.station(edge,fraction);
+    const closed = !drawing.open;
+    const breaks = cuts;
+    if (breaks.length < 2) {
+        if (closed && breaks.length) return null;
+        return { removed:drawing.open ? curve.outline : [...curve.outline,curve.outline[0]],pieces:[] };
+    }
+    const index = breaks.findIndex(cut => cut > hit+1e-9);
+    const start = index === 0 ? breaks.at(-1)-curve.end : index < 0 ? breaks.at(-2+Number(closed)) : breaks[index-1];
+    const end = index === 0 ? breaks[0] : index < 0 ? (closed ? breaks[0]+curve.end : breaks.at(-1)) : breaks[index];
+    const wrap = t => closed ? ((t%curve.end)+curve.end)%curve.end : t;
+    const steps = Math.max(1,Math.ceil((end-start)/curve.end*curve.count));
+    const removed = Array.from({length:steps+1},(_,i) => curve.at(wrap(start+(end-start)*i/steps)));
+    const retain = closed ? [[end,start+curve.end]] : [[0,start],[end,curve.end]];
+    const pieces = [];
+    for (const [from,to] of retain) {
+        if (to-from <= 1e-8) continue;
+        if (drawing.shape === "Arc") {
+            const pointMap = new Map();
+            if (from < 1e-8) pointMap.set(0,0);
+            if (to > 1-1e-8) pointMap.set(1,1);
+            const via = drawing.points[2];
+            const station = curve.station(curve.outline.findIndex(point => point === via ||
+                Math.hypot(...sketchDelta(point,via)) < 1e-8),0);
+            const preserveVia = station > from+1e-8 && station < to-1e-8;
+            if (preserveVia) pointMap.set(2,2);
+            pieces.push({ shape:"Arc",points:[curve.at(from),curve.at(to),
+                preserveVia ? via : curve.at((from+to)/2)],pointMap });
+            continue;
+        }
+        // Whole spans can share their original knot handles. A cut changes the handle scale on one side only.
+        let fullRun = null;
+        for (let span = Math.floor(from+1e-9); span < to-1e-9; span++) {
+            const index = (span%curve.end)*2, next = (index+2)%drawing.points.length;
+            const [a,b] = drawing.points.slice(index,index+2), [d,h] = drawing.points.slice(next,next+2);
+            const c = d.map((value,i) => 2*value-h[i]);
+            const split = ([a,b,c,d],t) => {
+                const e = sketchMix(a,b,t), f = sketchMix(b,c,t), g = sketchMix(c,d,t);
+                const j = sketchMix(e,f,t), k = sketchMix(f,g,t), m = sketchMix(j,k,t);
+                return [[a,e,j,m],[m,k,g,d]];
+            };
+            const lo = Math.max(0,from-span), hi = Math.min(1,to-span);
+            if (lo < 1e-8 && hi > 1-1e-8) {
+                if (!fullRun) {
+                    fullRun = { shape:"Spline",points:[a,b],pointMap:new Map([[index,0],[index+1,1]]) };
+                    pieces.push(fullRun);
+                }
+                fullRun.pointMap.set(next,fullRun.points.length);
+                fullRun.pointMap.set(next+1,fullRun.points.length+1);
+                fullRun.points.push(d,h);
+                continue;
+            }
+            fullRun = null;
+            const [p,q,r,s] = split(split([a,b,c,d],hi)[0],lo/hi)[1];
+            const pointMap = new Map();
+            if (lo < 1e-8) { pointMap.set(index,0); pointMap.set(index+1,1); }
+            if (hi > 1-1e-8) { pointMap.set(next,2); pointMap.set(next+1,3); }
+            pieces.push({ shape:"Spline",points:[p,q,s,s.map((value,i) => 2*value-r[i])],pointMap });
+        }
+    }
+    return { removed,pieces };
+}
+
+function sketchCornerPoints(vertex,previous,next,size,rounded) {
+    const unit = point => {
+        const delta = sketchDelta(vertex,point), length = Math.hypot(...delta);
+        return [delta.map(value => value/length),length];
+    };
+    const [u,l1] = unit(previous), [v,l2] = unit(next);
+    const angle = Math.abs(sketchScalarAngle(u,v));
+    if (!(angle > 1e-5 && Math.PI-angle > 1e-5)) throw new Error("Pick a corner between two non-collinear edges.");
+    const setback = rounded ? size/Math.tan(angle/2) : size;
+    if (!(size >= .01 && setback < Math.min(l1,l2)-1e-6))
+        throw new Error("The corner size must fit on both adjacent edges.");
+    const a = vertex.map((value,i) => value+u[i]*setback), b = vertex.map((value,i) => value+v[i]*setback);
+    if (!rounded) return [a,b];
+    const direction = u.map((value,i) => value+v[i]);
+    const offset = size*(1/Math.sin(angle/2)-1)/Math.hypot(...direction);
+    return [a,b,vertex.map((value,i) => value+direction[i]*offset)];
+}
+
 function sketchProfileArcs(profile, start, end) {
     const length = profile.length;
     function station(point) {
