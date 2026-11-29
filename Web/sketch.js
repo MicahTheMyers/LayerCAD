@@ -1171,9 +1171,10 @@ function sketchProfileProblems(drawings,limit = 100) {
         if (drawing.construction || drawing.outline.length < 2) continue;
         const points = drawing.outline.map(({X,Y}) => [X,Y]);
         const count = points.length-Number(drawing.open);
+        const closed = !drawing.open || Math.hypot(...sketchDelta(points[0],points.at(-1))) <= tolerance;
         for (let side = 0; side < count; side++) {
             const a = points[side], b = points[(side+1)%points.length];
-            segments.push({ a,b,index,side,count,open:drawing.open,min:Math.min(a[0],b[0]),max:Math.max(a[0],b[0]),
+            segments.push({ a,b,index,side,count,closed,min:Math.min(a[0],b[0]),max:Math.max(a[0],b[0]),
                 low:Math.min(a[1],b[1]),high:Math.max(a[1],b[1]) });
         }
         if (!drawing.open) continue;
@@ -1212,7 +1213,7 @@ function sketchProfileProblems(drawings,limit = 100) {
             if (first.low > second.high+tolerance || second.low > first.high+tolerance) continue;
             const same = first.index === second.index;
             const difference = Math.abs(first.side-second.side);
-            const neighbors = same && (difference === 1 || !first.open && difference === first.count-1);
+            const neighbors = same && (difference === 1 || first.closed && difference === first.count-1);
             const collinear = [c,d].every(point => Math.abs(sketchCross2(delta,sketchDelta(a,point))) <= length*tolerance);
             if (collinear) {
                 const axis = Math.abs(delta[0]) > Math.abs(delta[1]) ? 0 : 1;

@@ -3882,8 +3882,12 @@ function startViewer() {
     const identitySketchIndices = count => new Map(Array.from({length:count},(_,i) => [i,i]));
     const sketchPointsMatch = (a,b) => Math.hypot(...sketchDelta(a,b)) < 1e-7;
 
-    function prepareSketchEdits(plans,addRelations,conflictMessage) {
-        const byKey = new Map(), byIndex = new Map(), previous = project.Parts[editing];
+    function prepareSketchEdits(plans,addRelations,conflictMessage,transfer) {
+        const mappedEdges = (map,i) => {
+            const value = map.get(i);
+            return value === undefined ? [] : Array.isArray(value) ? value : [value];
+        };
+        const byKey = new Map(), byIndex = new Map(), retained = [], previous = project.Parts[editing];
         let discarded = 0;
         for (const { index,source,pieces } of plans) {
             if (source.instance) throw new Error("Edit the original drawing to update its linked copies.");
@@ -3902,13 +3906,15 @@ function startViewer() {
                 const edge = j => [points[j],points[(j+1)%points.length]];
                 const rules = source.rules.flatMap((rule,i) => {
                     const kind = Number(rule.Kind);
-                    const Vertex = (kind === 2 ? pointMap : edgeMap).get(rule.Vertex);
-                    if (Vertex === undefined || (kind === 2 ? !sketchPointsMatch(points[Vertex],[0,0]) :
-                        Math.abs(edge(Vertex)[0][1-kind]-edge(Vertex)[1][1-kind]) > 1e-7)) return [];
-                    keptRules.add(i);
-                    return [{ ...rule,Vertex }];
+                    const vertices = kind === 2 ? [pointMap.get(rule.Vertex)] : mappedEdges(edgeMap,rule.Vertex);
+                    return vertices.flatMap(Vertex => {
+                        if (Vertex === undefined || (kind === 2 ? !sketchPointsMatch(points[Vertex],[0,0]) :
+                            Math.abs(edge(Vertex)[0][1-kind]-edge(Vertex)[1][1-kind]) > 1e-7)) return [];
+                        keptRules.add(i);
+                        return [{ ...rule,Vertex }];
+                    });
                 });
-                if (source.axisAligned) for (const [oldEdge,Vertex] of edgeMap) {
+                if (source.axisAligned) for (const oldEdge of edgeMap.keys()) for (const Vertex of mappedEdges(edgeMap,oldEdge)) {
                     const Kind = oldEdge%2;
                     if (!rules.some(rule => rule.Vertex === Vertex && Number(rule.Kind) === Kind))
                         rules.push({ Vertex,Kind });
@@ -3924,8 +3930,9 @@ function startViewer() {
                     if (segmentDimensions(source.locks.Tool)) {
                         const Values = [];
                         source.locks.Values.forEach((value,j) => {
-                            const mapped = edgeMap.get(j);
-                            if (!value || mapped === undefined || Math.abs(Math.hypot(...sketchDelta(...edge(mapped)))-value) > 1e-7) return;
+                            const mapped = mappedEdges(edgeMap,j).find(index => value &&
+                                Math.abs(Math.hypot(...sketchDelta(...edge(index)))-value) <= 1e-7);
+                            if (mapped === undefined) return;
                             Values[mapped] = value;
                             keptLocks.add(j);
                         });
@@ -3946,6 +3953,10 @@ function startViewer() {
                     originalProfile:open ? undefined : profileOrigin,profileOrigin:open ? profileOrigin : undefined,
                     dimensions:open ? undefined : source.dimensions });
             }
+            retained.push({ source,keptRules,keptLocks,keptPins });
+        }
+        for (const { source,keptRules,keptLocks,keptPins } of retained) {
+            transfer?.recover(source,keptRules,keptLocks,keptPins);
             discarded += source.rules.length-keptRules.size +
                 (source.locks?.Values.filter(Boolean).length ?? 0)-keptLocks.size +
                 (source.projectionPins?.length ?? 0)-keptPins.size;
@@ -3954,19 +3965,20 @@ function startViewer() {
         function remap(ref) {
             const pieces = byKey.get(ref.Drawing);
             if (!pieces) return [ref];
-            return pieces.flatMap(piece => {
+            const mapped = pieces.flatMap(piece => {
                 const mapped = { ...ref,Drawing:piece.drawing.key };
-                if (ref.Edge !== undefined) mapped.Edge = piece.edgeMap.get(ref.Edge);
                 if (ref.Point !== undefined) mapped.Point = piece.pointMap.get(ref.Point);
                 if (ref.ProfilePoint !== undefined) {
                     mapped.Point = piece.pointMap.get(ref.ProfilePoint);
                     delete mapped.ProfilePoint;
                 }
-                if (ref.Edge !== undefined && mapped.Edge === undefined ||
-                    (ref.Point !== undefined || ref.ProfilePoint !== undefined) && mapped.Point === undefined ||
+                if ((ref.Point !== undefined || ref.ProfilePoint !== undefined) && mapped.Point === undefined ||
                     ref.Center && piece.drawing.shape !== "Arc") return [];
-                return [mapped];
+                return ref.Edge === undefined ? [mapped] : mappedEdges(piece.edgeMap,ref.Edge)
+                    .filter(Edge => mapped.Point === undefined || [Edge,(Edge+1)%piece.drawing.points.length].includes(mapped.Point))
+                    .map(Edge => ({ ...mapped,Edge }));
             });
+            return transfer?.remap(ref,mapped) ?? mapped;
         }
         for (const [i,drawing] of next.entries()) {
             const axis = drawing.instance?.Axis;
@@ -3981,6 +3993,7 @@ function startViewer() {
             let candidates = [relation];
             for (const field of fields) candidates = candidates.flatMap(item =>
                 remap(item[field]).map(ref => ({ ...item,[field]:ref })));
+            if (transfer) candidates.push(...transfer.rewrite(relation,remap));
             const valid = candidates.find(item => {
                 if (!readSketchRelations([item],next).length) return false;
                 const keys = new Set(sketchRelationReferences(item).map(ref => ref.Drawing));
@@ -3991,7 +4004,7 @@ function startViewer() {
             return valid ? [valid] : [];
         });
         if (conflictMessage && discarded) throw new Error(conflictMessage);
-        const additions = addRelations();
+        const additions = addRelations(nextRelations);
         if (nextRelations.length+additions.length > 128 || next.length > 64)
             throw new Error("This edit would exceed the sketch's drawing or constraint limit.");
         return { drawings:regenerateLinkedDrawings(next),relations:[...nextRelations,...additions],discarded };
@@ -4528,7 +4541,8 @@ function startViewer() {
     const repairPreview = byId("sketch-repair-preview"), repairControls = byId("sketch-repair-controls");
     const repairMessage = byId("sketch-repair-message"), repairApply = byId("sketch-repair-apply");
     let repairFirst = null, repairPlan = null;
-    const isProfileRepair = mode => mode === "join-endpoints" || mode === "remove-duplicate";
+    const profileRepairModes = ["join-endpoints","remove-duplicate","resolve-overlap"];
+    const isProfileRepair = mode => profileRepairModes.includes(mode);
     let profileInspectorFrame = 0;
     profileInspectorButton.onclick = () => showProfileInspector(profileInspectorPanel.hidden);
     nestedHolesControl.onchange = () => {
@@ -4555,13 +4569,14 @@ function startViewer() {
         repairControls.hidden = !active;
         repairApply.disabled = true;
         repairPreview.replaceChildren();
-        for (const key of ["join-endpoints","remove-duplicate"])
+        for (const key of profileRepairModes)
             byId("sketch-"+key).setAttribute("aria-pressed",mode === key);
         repairMessage.textContent = mode === "join-endpoints" ?
             "Pick the first endpoint, then the endpoint to join to it." :
-            "Click where two full edges coincide.";
+            mode === "resolve-overlap" ? "Click a partial overlap in the sketch or choose it in the issue list." :
+                "Click where two full edges coincide.";
     }
-    for (const mode of ["join-endpoints","remove-duplicate"]) byId("sketch-"+mode).onclick = () => {
+    for (const mode of profileRepairModes) byId("sketch-"+mode).onclick = () => {
         if (sketchModify === mode) { setSketchModify(null); return; }
         if (!startDrawing()) { status.textContent = "Finish or cancel the current drawing before repairing profiles."; return; }
         ensureDrawingKeys();
@@ -4719,6 +4734,219 @@ function startViewer() {
         }
         throw failure;
     }
+    function partialOverlapAt(hit) {
+        const source = straightEditSource(drawings[hit.index]);
+        const a = source.points[hit.edge], b = source.points[(hit.edge+1)%source.points.length];
+        const delta = sketchDelta(a,b), length = Math.hypot(...delta), tolerance = 1e-7;
+        if (!(length > tolerance)) return null;
+        const station = (origin,[x,y],point) => {
+            const [u,v] = sketchDelta(origin,point);
+            return (u*x+v*y)/(x*x+y*y);
+        };
+        for (const [index,drawing] of drawings.entries()) {
+            if (drawing.construction || !cornerShape(drawing)) continue;
+            const other = index === hit.index ? source : straightEditSource(drawing);
+            for (let edge = 0; edge < other.points.length-Number(other.open); edge++) {
+                if (index === hit.index && edge === hit.edge) continue;
+                const c = other.points[edge], d = other.points[(edge+1)%other.points.length];
+                if (![c,d].every(p => Math.abs(sketchCross2(delta,sketchDelta(a,p))) <= length*tolerance)) continue;
+                const [start,end] = [c,d].map(p => station(a,delta,p)).sort((l,r) => l-r);
+                const lo = Math.max(0,start), hi = Math.min(1,end);
+                const slop = tolerance/length;
+                if ((hi-lo)*length <= tolerance || hit.t < lo-slop || hit.t > hi+slop ||
+                    Math.abs(start) < slop && Math.abs(end-1) < slop) continue;
+                const points = [sketchMix(a,b,lo),sketchMix(a,b,hi)];
+                const direction = sketchDelta(c,d);
+                return { points, edges:[
+                    { index:hit.index, source, edge:hit.edge, a,b, interval:[lo,hi] },
+                    { index, source:other, edge, a:c,b:d, interval:points.map(p => station(c,direction,p)).sort((l,r) => l-r) }
+                ] };
+            }
+        }
+        return null;
+    }
+    function overlapPieces(source,cut,keep,openBoundary) {
+        const n = source.points.length;
+        let edges = [];
+        for (let edge = 0; edge < n-Number(source.open); edge++) {
+            const isCut = cut?.edge === edge, isKeep = keep?.edge === edge, end = (edge+1)%n;
+            const [a,b] = [source.points[edge],source.points[end]];
+            const stations = [0,...(isCut ? cut.interval : isKeep ? keep.interval : []).filter(t =>
+                !sketchPointsMatch(sketchMix(a,b,t),a) && !sketchPointsMatch(sketchMix(a,b,t),b)),1];
+            for (let i = 0; i < stations.length-1; i++) {
+                const [lo,hi] = stations.slice(i,i+2), mid = (lo+hi)/2;
+                const removed = isCut && mid > cut.interval[0] && mid < cut.interval[1];
+                edges.push({ edge, a:sketchMix(a,b,lo),b:sketchMix(a,b,hi), from:i === 0 ? edge : null,
+                    to:i === stations.length-2 ? end : null, removed });
+            }
+        }
+        if (!source.open && (cut || openBoundary)) {
+            const pivot = cut ? edges.findIndex(item => item.removed)+1 : edges.findIndex(item =>
+                item.edge === keep.edge && sketchPointsMatch(item.a,sketchMix(keep.a,keep.b,keep.interval[0])));
+            if (pivot > 0) edges = edges.slice(pivot).concat(edges.slice(0,pivot));
+        }
+        const open = source.open || !!cut || openBoundary;
+        const pieces = [];
+        let path;
+        for (const edge of edges) {
+            if (edge.removed) { path = null; continue; }
+            if (!path) {
+                path = { shape:"Open path",open,points:[edge.a],pointMap:new Map(),edgeMap:new Map() };
+                pieces.push(path);
+            }
+            const i = path.points.length-1;
+            if (edge.from !== null && !path.pointMap.has(edge.from)) path.pointMap.set(edge.from,i);
+            const indices = path.edgeMap.get(edge.edge) ?? [];
+            indices.push(i);
+            path.edgeMap.set(edge.edge,indices);
+            path.points.push(edge.b);
+            if (edge.to !== null && !path.pointMap.has(edge.to)) path.pointMap.set(edge.to,i+1);
+        }
+        for (const piece of pieces) {
+            if (!open) {
+                piece.points.pop();
+                piece.shape = "Polygon";
+            } else if (piece.points.length === 2) piece.shape = "Line";
+        }
+        return pieces;
+    }
+    function planPartialOverlap(keep,cut,points) {
+        const same = keep.index === cut.index, openBoundary = !same && !keep.source.open && !cut.source.open;
+        const previous = project.Parts[editing];
+        if (previous) checkSketchProfileDependencies(previous,openBoundary ? [cut.source,keep.source] : [cut.source],
+            "This overlap is part of a linked extrusion. Repair an unused copy to keep the linked profile intact.");
+        const plans = same ? [{ index:cut.index,source:cut.source,pieces:overlapPieces(cut.source,cut,keep,false) }] : [
+            { index:keep.index,source:keep.source,pieces:overlapPieces(keep.source,null,keep,openBoundary) },
+            { index:cut.index,source:cut.source,pieces:overlapPieces(cut.source,cut,null,false) }
+        ];
+        const pieces = plans.flatMap(plan => plan.pieces);
+        const changes = [keep,cut];
+        const local = (a,b,point) => {
+            const [x,y] = sketchDelta(a,b), [u,v] = sketchDelta(a,point), length = Math.hypot(x,y);
+            const along = x*u+y*v;
+            return Math.abs(x*v-y*u) <= length*1e-7 && along >= -length*1e-7 && along <= length*(length+1e-7);
+        };
+        const pointRefs = point => pieces.flatMap(({drawing}) => drawing.points.flatMap((p,Point) =>
+            sketchPointsMatch(p,point) ? [{ Drawing:drawing.key,Point }] : []));
+        const edgeRefs = ({a,b},point) => pieces.flatMap(({drawing}) => drawing.points.slice(0,
+            drawing.points.length-Number(drawing.open)).flatMap((p,Edge) => {
+            const end = (Edge+1)%drawing.points.length, q = drawing.points[end];
+            if (!local(a,b,p) || !local(a,b,q)) return [];
+            const Point = point === undefined ? undefined : sketchPointsMatch(point,p) ? Edge :
+                sketchPointsMatch(point,q) ? end : -1;
+            return Point === -1 ? [] : [{ Drawing:drawing.key,Edge,Point }];
+        }));
+        const selected = (key,edge) => changes.find(change => change.source.key === key && change.edge === edge);
+        function lengthRecords(change,base) {
+            const ends = [change.a,change.b].map(pointRefs);
+            return ends[0].flatMap(A => ends[1].map(B => ({ ...base,Kind:"Distance",A,B })));
+        }
+        const carried = [];
+        const transfer = {
+            remap(ref,mapped) {
+                const change = selected(ref.Drawing,ref.Edge);
+                const source = changes.find(item => item.source.key === ref.Drawing)?.source;
+                const point = source?.points[ref.Point ?? ref.ProfilePoint];
+                if (change) return [...mapped,...edgeRefs(change,point)];
+                if (ref.Edge === undefined && point && local(...points,point)) return [...mapped,...pointRefs(point)];
+                return mapped;
+            },
+            rewrite(relation) {
+                if (relation.Kind !== "Length") return [];
+                const change = selected(relation.A.Drawing,relation.A.Edge);
+                return change ? lengthRecords(change,relation) : [];
+            },
+            recover(source,keptRules,keptLocks,keptPins) {
+                const target = ref => pieces.find(piece => piece.drawing.key === ref.Drawing).drawing;
+                source.locks?.Values.forEach((Value,i) => {
+                    if (!Value || keptLocks.has(i)) return;
+                    let span = segmentDimensions(source.locks.Tool) ? selected(source.key,i) : null;
+                    if (!span && source.locks.Tool === "Rectangle" && source.axisAligned) {
+                        const values = source.points.map(point => point[i]);
+                        const lo = Math.min(...values), hi = Math.max(...values);
+                        const a = source.points.find(point => point[i] === lo);
+                        const b = source.points.find(point => point[i] === hi && point[1-i] === a[1-i]);
+                        if (b && Math.abs(hi-lo-Value) <= 1e-7) span = { a,b };
+                    }
+                    const record = span && lengthRecords(span,{ Value })[0];
+                    if (record) { keptLocks.add(i); carried.push(record); }
+                });
+                source.rules.forEach((rule,i) => {
+                    if (keptRules.has(i)) return;
+                    const origin = Number(rule.Kind) === 2;
+                    const change = selected(source.key,rule.Vertex);
+                    const refs = origin ? pointRefs(source.points[rule.Vertex]) : change ? edgeRefs(change) : [];
+                    for (const ref of refs) {
+                        const item = target(ref), Vertex = origin ? ref.Point : ref.Edge;
+                        if (!item.rules.some(existing => existing.Vertex === Vertex && Number(existing.Kind) === Number(rule.Kind)))
+                            item.rules.push({ ...rule,Vertex });
+                        keptRules.add(i);
+                    }
+                });
+                source.projectionPins?.forEach((pin,i) => {
+                    if (keptPins.has(i)) return;
+                    const ref = pointRefs(source.points[pin.Vertex])[0];
+                    if (!ref) return;
+                    const item = target(ref);
+                    item.projectionPins.push({ ...pin,Vertex:ref.Point });
+                    keptPins.add(i);
+                });
+            }
+        };
+        function connections(existing) {
+            const added = carried.slice();
+            function tie(Kind,refs) {
+                const [A,...others] = refs;
+                for (const B of others) {
+                    const duplicate = [...existing,...added].some(relation => relation.Kind === Kind &&
+                        (sameRelationReference(A,relation.A) && sameRelationReference(B,relation.B) ||
+                            sameRelationReference(A,relation.B) && sameRelationReference(B,relation.A)));
+                    if (!duplicate && !sameRelationReference(A,B)) added.push({ Kind,A,B });
+                }
+            }
+            for (const point of points) tie("Coincident",pointRefs(point));
+            for (const change of changes) tie("Parallel",edgeRefs(change));
+            return added;
+        }
+        return prepareSketchEdits(plans,connections,null,transfer);
+    }
+    function previewPartialOverlap(hit) {
+        const overlap = partialOverlapAt(hit);
+        if (!overlap) throw new Error("Pick a partial overlap between straight edges.");
+        const [a,b] = overlap.edges;
+        const favorB = a.source.open !== b.source.open ? !b.source.open :
+            Math.hypot(...sketchDelta(b.a,b.b)) > Math.hypot(...sketchDelta(a.a,a.b))+1e-7;
+        const directions = favorB ? [[b,a],[a,b]] : [[a,b],[b,a]];
+        let best, failure;
+        for (const [keep,cut] of directions) {
+            try {
+                const result = planPartialOverlap(keep,cut,overlap.points);
+                if (!best || result.discarded < best.discarded) best = result;
+                if (!best.discarded) break;
+            } catch (error) { failure = error; }
+        }
+        if (!best) throw failure;
+        repairPreview.replaceChildren();
+        const boundaries = sketchProfileBoundaries(best.drawings);
+        const outlines = [...boundaries.closed.map(item => item.outline),...boundaries.loops.map(loop =>
+            loop.points.map(([X,Y]) => ({X,Y})))];
+        if (outlines.length) {
+            const regions = nestedSketchHoles ? sketchNestedRegions(outlines) : outlines.map(() => ({ Holes:[] }));
+            for (const [i,region] of regions.entries()) if (region) {
+                const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+                path.classList.add("region");
+                path.setAttribute("d",[i,...region.Holes].map(j => "M "+svgPoints(outlines[j].map(({X,Y}) => [X,Y]))+" Z").join(" "));
+                repairPreview.append(path);
+            }
+        }
+        for (const change of overlap.edges) repairStroke([change.a,change.b]);
+        repairStroke(overlap.points,"removed");
+        overlap.points.forEach(repairDot);
+        const incompatible = best.discarded ? `${best.discarded} incompatible constraint${best.discarded === 1 ? "" : "s"}` : "";
+        readyProfileRepair(best,"Resolved the partial overlap."+(incompatible ? ` Removed ${incompatible}.` : ""),
+            "Apply Repair to remove one copy of the dashed segment and keep the green geometry."+
+            (incompatible ? ` This will remove ${incompatible}.` : ""));
+    }
     function pickProfileRepair(event) {
         repairPlan = null;
         repairApply.disabled = true;
@@ -4737,9 +4965,12 @@ function startViewer() {
                 repairMessage.textContent = "Pick the second endpoint.";
                 return;
             }
-            const hit = sketchEdgeHit(event,item => !item.construction);
-            if (!hit) throw new Error("Click a duplicate edge in the viewport.");
-            previewDuplicateRemoval(hit);
+            const partial = sketchModify === "resolve-overlap";
+            const hit = sketchEdgeHit(event,item => !item.construction && (!partial || cornerShape(item)));
+            if (!hit) throw new Error(partial ? "Click an overlapping straight edge in the viewport." :
+                "Click a duplicate edge in the viewport.");
+            if (partial) previewPartialOverlap(hit);
+            else previewDuplicateRemoval(hit);
         } catch (error) {
             const first = repairFirst && drawings.find(item => item.key === repairFirst.Drawing)?.points[repairFirst.Point];
             if (first) repairDot(first);
@@ -4820,7 +5051,7 @@ function startViewer() {
                     clearProfileRepair();
                     pickProfileRepair(at(points[0]));
                     pickProfileRepair(at(points[1]));
-                } else if (points.length === 2 && sketchModify === "remove-duplicate" && kind === "Overlap") {
+                } else if (points.length === 2 && ["remove-duplicate","resolve-overlap"].includes(sketchModify) && kind === "Overlap") {
                     pickProfileRepair(at(sketchMix(points[0],points[1],.5)));
                 }
                 markers.forEach(marker => marker.classList.toggle("focused",marker === group));
