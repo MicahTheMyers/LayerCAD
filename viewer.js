@@ -2242,6 +2242,8 @@ function startViewer() {
     const topologyUndo = [], topologyRedo = [];
     let sketchModify = null, firstCombineProfile = -1;
     let drawingDrag = null, drawingMove = null;
+    let geometryDrag = null, geometryDragFrame = 0, mobilityGeometry = [];
+    const canceledGeometryPointers = new Set();
     let rules = [];
     let drawingLocks = null;
     let relations = [], relationPicks = [], relationHover = null;
@@ -2342,7 +2344,7 @@ function startViewer() {
         !related(drawings[activeDrawing]) && (!drawingLocks || points.length > (drawings[activeDrawing]?.points.length ?? 0));
     function placementLabels() {
         if (editor.hidden || !points.length || rules.length || lockedOutline() || related(drawings[activeDrawing]) ||
-            sketchModify || calibration || drawingDrag)
+            sketchModify || calibration || drawingDrag || geometryDrag?.moving)
             return [];
         if (shapePointCount() && points.length >= shapePointCount()) return [];
         return placementNames(shape.value);
@@ -3035,6 +3037,11 @@ function startViewer() {
         return true;
     }
     function cancelSketchDrawing() {
+        if (geometryDrag) {
+            stopGeometryDrag(false);
+            status.textContent = "Sketch drag canceled.";
+            return;
+        }
         if (drawingDrag) {
             const { id, before, moving } = drawingDrag;
             drawingDrag = null;
@@ -3185,6 +3192,7 @@ function startViewer() {
         const marker = event.target.closest("[data-drawing]");
         if (!marker || !event.isPrimary || event.button !== 0 || calibration || sketchModify ||
             panEnabled || spaceHeld || event.pointerId === dropdownDismissalPointer) return;
+        if (canStartGeometryDrag(event) && geometryHandleAt(event)) return;
         event.stopPropagation();
         event.preventDefault();
         const index = Number(marker.dataset.drawing);
@@ -3220,7 +3228,7 @@ function startViewer() {
         sketchOrigin.classList.toggle("snapped",snapped);
     });
     drawingCenters.addEventListener("pointerup",event => {
-        if (calibration) return;
+        if (calibration || geometryDrag?.id === event.pointerId || canceledGeometryPointers.has(event.pointerId)) return;
         event.stopPropagation();
         if (event.pointerId !== drawingDrag?.id) return;
         const { before,moving } = drawingDrag;
@@ -3295,27 +3303,30 @@ function startViewer() {
     }
     function scheduleConstraintStatus() {
         if (constraintStatusFrame) return;
-        constraintStatusFrame = requestAnimationFrame(() => {
-            constraintStatusFrame = 0;
-            if (editor.hidden) return;
-            const current = drawings.filter((_,i) => i !== activeDrawing);
-            let analysis = null, label = "No sketch geometry";
-            const count = shapePointCount() || (straightPath(shape.value) ? 2 : 3);
-            const drawingInProgress = points.length && points.length < count;
-            if (points.length && !drawingInProgress) current.push({ ...drawings[activeDrawing],points,shape:shape.value,
-                open:straightPath(shape.value) || shape.value === "Arc",locks:drawingLocks,rules });
-            if (current.length) {
-                try { analysis = analyzeSketchFreedom(current,relations,true); }
-                catch { analysis = null; }
-                const degrees = analysis?.degrees;
-                label = degrees === undefined ? "Constraint status unavailable" : degrees === 0 ? "Fully constrained" :
-                    `${degrees} ${degrees === 1 ? "degree" : "degrees"} of freedom`;
-            }
-            if (drawingInProgress) label = "Drawing in progress";
-            paintSketchMobility(analysis?.geometry ?? []);
-            constraintStatus.toggleAttribute("data-fully-constrained",!drawingInProgress && analysis?.degrees === 0);
-            if (constraintStatus.textContent !== label) constraintStatus.textContent = label;
-        });
+        constraintStatusFrame = requestAnimationFrame(updateConstraintStatus);
+    }
+    function updateConstraintStatus() {
+        constraintStatusFrame = 0;
+        if (editor.hidden) return;
+        const indexed = drawings.map((drawing,index) => ({ drawing,index })).filter(entry => entry.index !== activeDrawing);
+        let analysis = null, label = "No sketch geometry";
+        const count = shapePointCount() || (straightPath(shape.value) ? 2 : 3);
+        const drawingInProgress = points.length && points.length < count;
+        if (points.length && !drawingInProgress) indexed.push({ index:activeDrawing < 0 ? drawings.length : activeDrawing,
+            drawing:{ ...drawings[activeDrawing],points,shape:shape.value,open:straightPath(shape.value) ||
+                shape.value === "Arc",locks:drawingLocks,rules } });
+        if (indexed.length) {
+            try { analysis = analyzeSketchFreedom(indexed.map(entry => entry.drawing),relations,true); }
+            catch { analysis = null; }
+            const degrees = analysis?.degrees;
+            label = degrees === undefined ? "Constraint status unavailable" : degrees === 0 ? "Fully constrained" :
+                `${degrees} ${degrees === 1 ? "degree" : "degrees"} of freedom`;
+        }
+        if (drawingInProgress) label = "Drawing in progress";
+        mobilityGeometry = analysis?.geometry.map((item,i) => ({ ...item,index:indexed[i].index })) ?? [];
+        paintSketchMobility(mobilityGeometry);
+        constraintStatus.toggleAttribute("data-fully-constrained",!drawingInProgress && analysis?.degrees === 0);
+        if (constraintStatus.textContent !== label) constraintStatus.textContent = label;
     }
     function paintSketchMobility(geometry) {
         const paths = [[],[],[],[]];
@@ -3496,6 +3507,7 @@ function startViewer() {
         } catch (error) { status.textContent = error.message; }
     };
     function showSketch(active) {
+        if (!active && geometryDrag) stopGeometryDrag(false);
         selectedElements.clear();
         multiSelectEnabled = false;
         byId("multi-select").setAttribute("aria-pressed",false);
@@ -3726,7 +3738,145 @@ function startViewer() {
         const step = units === "in" ? 1.27 : 1;
         return local.map(value => Math.round(value/step)*step);
     }
+    function canStartGeometryDrag(event) {
+        const completing = activeDrawing < 0 && points.length && points.length !== shapePointCount();
+        return event.isPrimary && event.button === 0 && !editor.hidden && !completing && !sketchModify &&
+            !calibration && !drawingDrag && !panEnabled && !spaceHeld && !pointers.size &&
+            event.pointerId !== dropdownDismissalPointer;
+    }
+    function geometryHandleAt(event) {
+        if (constraintStatusFrame) {
+            cancelAnimationFrame(constraintStatusFrame);
+            updateConstraintStatus();
+        }
+        const matrix = sketchSurface.getScreenCTM();
+        const screen = ([x,y]) => [matrix.a*(x+110)+matrix.c*(110-y)+matrix.e,
+            matrix.b*(x+110)+matrix.d*(110-y)+matrix.f];
+        const pointer = [event.clientX,event.clientY], touch = event.pointerType === "touch";
+        let nearest, best = touch ? 15 : 9;
+        for (const { index,vertices } of mobilityGeometry) vertices.forEach(({ position,movable },vertex) => {
+            const distance = Math.hypot(...subtract(pointer,screen(position)));
+            if (distance < best) {
+                best = distance;
+                nearest = { index,vertex,movable };
+            }
+        });
+        if (nearest) return nearest.movable ? nearest : null;
+        best = touch ? 13 : 7;
+        for (const { index,open,path,vertices,movable } of mobilityGeometry) {
+            for (let edge = 0; edge < path.length-(open ? 1 : 0); edge++) {
+                const next = (edge+1)%path.length;
+                if (!(movable ?? (vertices[edge].movable || vertices[next].movable))) continue;
+                const a = screen(path[edge]), b = screen(path[next]);
+                const delta = subtract(b,a), length = delta[0]**2+delta[1]**2;
+                if (!length) continue;
+                const offset = subtract(pointer,a);
+                const fraction = Math.max(0,Math.min(1,(offset[0]*delta[0]+offset[1]*delta[1])/length));
+                const distance = Math.hypot(...offset.map((value,i) => value-delta[i]*fraction));
+                if (distance >= best) continue;
+                best = distance;
+                const contact = path[edge].map((value,i) => value+(path[next][i]-value)*fraction);
+                nearest = { index,edge,fraction,contact };
+            }
+        }
+        return nearest;
+    }
+    function geometryPointer(event) {
+        const inverse = sketchSurface.getScreenCTM().inverse();
+        const point = new DOMPoint(event.clientX,event.clientY).matrixTransform(inverse);
+        return [point.x-110,110-point.y];
+    }
+    plane.addEventListener("pointerdown",event => {
+        if (geometryDrag) stopGeometryDrag(false);
+        canceledGeometryPointers.delete(event.pointerId);
+        if (!canStartGeometryDrag(event)) return;
+        const handle = geometryHandleAt(event);
+        if (!handle) return;
+        try {
+            const before = allDrawings(), drawing = before[handle.index];
+            if (handle.contact) handle.anchor = sketchDragAnchor(drawing,handle.contact);
+            const origin = sketchDragPosition(drawing,handle), pointer = geometryPointer(event);
+            if (![...origin,...pointer].every(Number.isFinite)) return;
+            geometryDrag = { id:event.pointerId, handle,key:drawing.key, origin,pointer,before,
+                start:[event.clientX,event.clientY], latest:before, moving:false, target:null,
+                fromCenter:!!event.target.closest("[data-drawing]"),
+                editor:{ drawings:drawings.slice(), index:activeDrawing, points:points.slice(), tool:shape.value,
+                    rules,locks:drawingLocks } };
+            plane.focus({ preventScroll:true });
+        } catch { /* An unfinished profile can still use its normal drawing controls. */ }
+    });
+    function paintGeometryDrag() {
+        geometryDragFrame = 0;
+        const drag = geometryDrag;
+        if (!drag?.target) return;
+        const target = drag.target;
+        drag.target = null;
+        try {
+            let next = drag.before;
+            if (Math.hypot(...subtract(target,drag.origin)) > 1e-7) {
+                next = projectSketchDrag(drag.latest,relations,drag.key,drag.handle,target,items => {
+                    try { for (const item of items) regenerateDrawing(item); return true; }
+                    catch { return false; }
+                });
+                if (next === drag.latest) return;
+                next = next.map((item,i) => item === drag.latest[i] ? item : regenerateDrawing(item));
+            }
+            drag.latest = next;
+            drawings.splice(0,drawings.length,...next);
+            activeDrawing = drag.handle.index;
+            const drawing = next[activeDrawing];
+            shape.value = drawing.shape;
+            rules = drawing.rules;
+            drawingLocks = drawing.locks;
+            points.splice(0,points.length,...drawing.points);
+            drawSketch();
+        } catch { /* Keep the last valid geometry while the pointer is beyond its allowed motion. */ }
+    }
+    function setGeometryDragTarget(event) {
+        const drag = geometryDrag;
+        const pointer = geometryPointer(event);
+        if (pointer.every(Number.isFinite)) drag.target = drag.origin.map((value,i) => value+pointer[i]-drag.pointer[i]);
+    }
+    function stopGeometryDrag(commit) {
+        const drag = geometryDrag;
+        if (!drag) return false;
+        if (geometryDragFrame) {
+            cancelAnimationFrame(geometryDragFrame);
+            geometryDragFrame = 0;
+        }
+        if (commit && drag.moving) paintGeometryDrag();
+        if (!commit) canceledGeometryPointers.add(drag.id);
+        geometryDrag = null;
+        plane.classList.remove("dragging-geometry");
+        if (!drag.moving) return false;
+        const pointer = pointers.get(drag.id);
+        if (pointer) pointer.moved = true;
+        if (commit && drag.latest !== drag.before) {
+            commitRelationEdit(drag.before,drag.latest,relations);
+            status.textContent = "Sketch geometry moved.";
+        } else {
+            const state = drag.editor;
+            drawings.splice(0,drawings.length,...state.drawings);
+            activeDrawing = state.index;
+            shape.value = state.tool;
+            rules = state.rules;
+            drawingLocks = state.locks;
+            points.splice(0,points.length,...state.points);
+            drawSketch();
+        }
+        return true;
+    }
     plane.addEventListener("pointermove", event => {
+        if (geometryDrag?.id === event.pointerId) {
+            if (!(event.buttons & 1)) return;
+            const drag = geometryDrag;
+            if (!drag.moving && Math.hypot(event.clientX-drag.start[0],event.clientY-drag.start[1]) < 4) return;
+            drag.moving = true;
+            plane.classList.add("dragging-geometry");
+            setGeometryDragTarget(event);
+            if (!geometryDragFrame) geometryDragFrame = requestAnimationFrame(paintGeometryDrag);
+            return;
+        }
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
         if (sketchModify) {
             if (relationButtons[sketchModify]) {
@@ -3750,7 +3900,7 @@ function startViewer() {
     });
     function renderPlacement() {
         updatePlacementFields();
-        if (!placementPointer || sketchModify || calibration || lockedOutline()) return;
+        if (!placementPointer || sketchModify || calibration || lockedOutline() || geometryDrag?.moving) return;
         const next = lockedEndpoint(placementPointer), fixed = shapePointCount();
         if (!points.length) return;
         if (fixed && points.length >= fixed) return;
@@ -3779,6 +3929,12 @@ function startViewer() {
         drawSketch();
     });
     plane.addEventListener("pointerup", event => {
+        if (canceledGeometryPointers.delete(event.pointerId)) return;
+        if (geometryDrag?.id === event.pointerId) {
+            const fromCenter = geometryDrag.fromCenter;
+            if (geometryDrag.moving) setGeometryDragTarget(event);
+            if (stopGeometryDrag(true) || fromCenter) return;
+        }
         if (!event.isPrimary || event.button !== 0 || pointers.get(event.pointerId)?.moved ||
             event.pointerId === dropdownDismissalPointer) return;
         if (sketchModify) { applySketchModify(event); return; }
@@ -3809,6 +3965,11 @@ function startViewer() {
         plane.focus({ preventScroll:true });
         addSketchPoint(sketchPoint(event,true));
     });
+    for (const type of ["pointercancel","lostpointercapture"]) plane.addEventListener(type,event => {
+        if (geometryDrag?.id === event.pointerId && (type === "pointercancel" ||
+            geometryDrag.moving && !plane.hasPointerCapture(event.pointerId))) stopGeometryDrag(false);
+    });
+    window.addEventListener("blur", () => { if (geometryDrag) stopGeometryDrag(false); });
     function addSketchPoint(next) {
         if (points.length >= 256 || rules.length || lockedOutline() || related(drawings[activeDrawing])) return;
         next = lockedEndpoint(next);
@@ -3925,6 +4086,11 @@ function startViewer() {
     document.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
         const key = event.key.toLowerCase(), command = event.ctrlKey || event.metaKey;
+        if (geometryDrag && (key === "escape" || command && key === "z")) {
+            event.preventDefault();
+            cancelSketchDrawing();
+            return;
+        }
         const editable = event.target.closest?.("input, textarea, select, [contenteditable]");
         const dimensionField = placementFields.indexOf(event.target);
         const labels = placementLabels();
@@ -4010,6 +4176,7 @@ function startViewer() {
     byId("finish-sketch").onclick = () => finishSketch(false);
     byId("extrude").onclick = () => finishSketch(true);
     function finishSketch(extrude) {
+        if (geometryDrag) stopGeometryDrag(true);
         try {
             const height = readLength(byId("height"));
             const next = allDrawings();
@@ -4940,7 +5107,8 @@ function startViewer() {
             const selectByDrag = surface === canvas && editor.hidden && !primaryPan && !measurement &&
                 !pickingFace && extrudePanel.hidden && !featureDialog.open && event.button === 0 &&
                 (event.pointerType !== "touch" || selectionMode === "lasso");
-            const navigate = primaryPan || event.button === 1 || event.pointerType === "touch" && !selectByDrag;
+            const navigate = primaryPan || event.button === 1 ||
+                event.pointerType === "touch" && !selectByDrag && geometryDrag?.id !== event.pointerId;
             if (primaryPan || event.button === 1) event.preventDefault();
             const start = [event.clientX,event.clientY];
             pointers.set(event.pointerId, { start, last: start, orbit: navigate, moved: primaryPan, primaryPan,
