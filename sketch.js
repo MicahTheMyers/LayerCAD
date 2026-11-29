@@ -88,7 +88,17 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
     function join(a,b) {
         for (const axis of [0,1]) row([a,b],() => a[axis]-b[axis]);
     }
-    for (const { Kind,A,B,Axis,Position } of relations) {
+    function vertexRule(points,{ Vertex,Kind }) {
+        const a = points[Vertex], b = points[(Vertex+1)%points.length];
+        if (Number(Kind) === 2) {
+            for (const axis of [0,1]) row([a],() => a[axis]);
+        } else {
+            const axis = Number(Kind) === 0 ? 1 : 0;
+            row([a,b],() => a[axis]-b[axis]);
+        }
+    }
+    for (const { Kind,A,B,Axis,Position,Rule } of relations) {
+        if (Kind === "VertexRule") vertexRule(find(A).points,Rule);
         if (Kind === "Coincident") join(point(A),point(B));
         if (Kind === "Fix") {
             const a = point(A);
@@ -144,15 +154,7 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
             const a = points[i], b = points[(i+1)%4], axis = i%2 === 0 ? 1 : 0;
             row([a,b],() => a[axis]-b[axis]);
         }
-        for (const { Vertex,Kind } of rules) {
-            const a = points[Vertex], b = points[(Vertex+1)%points.length];
-            if (Number(Kind) === 2) {
-                for (const axis of [0,1]) row([a],() => a[axis]);
-            } else {
-                const axis = Number(Kind) === 0 ? 1 : 0;
-                row([a,b],() => a[axis]-b[axis]);
-            }
-        }
+        for (const rule of rules) vertexRule(points,rule);
         locks?.Values.forEach((value,axis) => {
             if (!value) return;
             if (["Line","Open path","Polygon"].includes(locks.Tool)) {
@@ -227,7 +229,7 @@ function solveSketchRelations(drawings,relations,pin = null) {
     return next;
 }
 
-function sketchDegreesOfFreedom(drawings,relations) {
+function analyzeSketchFreedom(drawings,relations,includeGeometry = false) {
     drawings = drawings.map(drawing => ({ ...drawing,points:drawing.points.map(point => point.slice()) }));
     const columns = new Map();
     let degrees = 0;
@@ -239,6 +241,22 @@ function sketchDegreesOfFreedom(drawings,relations) {
     }
     const pivots = new Map();
     const threshold = 1e-6;
+    function reduce(row) {
+        for (;;) {
+            let first, pivot;
+            for (const [index,value] of row) {
+                const entry = pivots.get(index);
+                if (Math.abs(value) >= threshold && entry && (!pivot || entry.order < pivot.order)) {
+                    first = index;
+                    pivot = entry;
+                }
+            }
+            if (!pivot) return row;
+            const factor = row.get(first);
+            for (const [column,value] of pivot.row) row.set(column,(row.get(column) ?? 0)-factor*value);
+            row.delete(first);
+        }
+    }
     for (const { value,points } of sketchConstraintRows(drawings,relations)) {
         const row = new Map();
         let magnitude = 0;
@@ -250,23 +268,116 @@ function sketchDegreesOfFreedom(drawings,relations) {
         }
         if (!magnitude) continue;
         for (const [index,coefficient] of row) row.set(index,coefficient/magnitude);
-        // Eliminate earlier independent rows, then choose the strongest remaining coefficient as pivot.
-        for (const [index,basis] of pivots) {
-            const factor = row.get(index) ?? 0;
-            if (Math.abs(factor) >= threshold)
-                for (const [column,value] of basis) row.set(column,(row.get(column) ?? 0)-factor*value);
-            row.delete(index);
-        }
+        reduce(row);
         let pivot, coefficient = threshold;
         for (const [index,value] of row) if (Math.abs(value) > Math.abs(coefficient)) {
             pivot = index;
             coefficient = value;
         }
-        if (pivot !== undefined) pivots.set(pivot,new Map([...row]
+        if (pivot !== undefined) pivots.set(pivot,{ order:pivots.size,row:new Map([...row]
             .filter(([,value]) => Math.abs(value) >= threshold)
-            .map(([index,value]) => [index,value/coefficient])));
+            .map(([index,value]) => [index,value/coefficient])) });
     }
-    return Math.max(0,degrees-pivots.size);
+    degrees = Math.max(0,degrees-pivots.size);
+    if (!includeGeometry) return degrees;
+    const free = row => degrees > 0 && [...reduce(row).values()].some(value => Math.abs(value) > threshold);
+    const pointFree = point => [0,1].some(axis => free(new Map([[columns.get(point)+axis,1]])));
+    function measure(controls,positions) {
+        const values = positions().flat();
+        const changes = values.map(() => new Map());
+        if (degrees > 0) for (const point of controls) for (const axis of [0,1]) {
+            const value = point[axis], step = 1e-5;
+            point[axis] = value+step;
+            const plus = positions().flat();
+            point[axis] = value-step;
+            const minus = positions().flat();
+            point[axis] = value;
+            for (let i = 0; i < values.length; i++) changes[i].set(columns.get(point)+axis,(plus[i]-minus[i])/(2*step));
+        }
+        const movable = changes.map(free);
+        return values.map((_,i) => i).filter(i => i%2 === 0).map(i => ({
+            position:values.slice(i,i+2),movable:movable[i] || movable[i+1]
+        }));
+    }
+    const geometry = drawings.map(({ shape,points,open }) => {
+        const straight = ["Polygon","Line","Open path"].includes(shape);
+        const polygon = ["Rectangle","Triangle","Hexagon","Three-point rectangle"].includes(shape);
+        if (straight || polygon) {
+            const vertices = straight ? points.map(position => ({ position,movable:pointFree(position) })) :
+                measure(points,() => shapeProfile(shape,points));
+            return { open,vertices,path:vertices.map(vertex => vertex.position) };
+        }
+        const path = shapeProfile(shape,points);
+        if (["Circle","Three-point circle","Arc"].includes(shape)) {
+            const arc = shape === "Arc";
+            const circle = measure(points,() => {
+                const center = sketchCurveCenter(points);
+                const rim = points[shape === "Circle" ? 1 : 0];
+                return [center,[Math.hypot(rim[0]-center[0],rim[1]-center[1]),0]];
+            });
+            const vertices = arc ? points.slice(0,2).map(position => ({ position,movable:pointFree(position) })) : circle.slice(0,1);
+            return { open,vertices,path,movable:[...vertices,...circle].some(value => value.movable) };
+        }
+        return { open,vertices:points.filter((_,i) => shape !== "Slot" || i < 2)
+            .map(position => ({ position,movable:pointFree(position) })),path,
+            movable:measure(points,() => shapeProfile(shape,points)).some(vertex => vertex.movable) };
+    });
+    return { degrees,geometry };
+}
+
+function sketchDegreesOfFreedom(drawings,relations) {
+    return analyzeSketchFreedom(drawings,relations);
+}
+
+function findSketchConflict(drawings,relations,attempted,accepts) {
+    const connected = new Set(sketchRelationReferences(attempted).map(ref => ref.Drawing));
+    for (let size = 0; size !== connected.size;) {
+        size = connected.size;
+        for (const relation of relations) {
+            const refs = sketchRelationReferences(relation);
+            if (refs.some(ref => connected.has(ref.Drawing))) for (const ref of refs) connected.add(ref.Drawing);
+        }
+    }
+    const candidates = relations.filter(relation =>
+        sketchRelationReferences(relation).some(ref => connected.has(ref.Drawing))).map(relation => ({ relation }));
+    for (const drawing of drawings) if (connected.has(drawing.key)) {
+        drawing.rules.forEach(rule => candidates.push({ drawing:drawing.key,rule }));
+        drawing.locks?.Values.forEach((value,axis) => {
+            if (value) candidates.push({ drawing:drawing.key,axis,tool:drawing.locks.Tool });
+        });
+    }
+    const retained = new Set(candidates);
+    let trials = 0, complete = true;
+    const deadline = performance.now()+75;
+    function fails(active) {
+        trials++;
+        const disabled = new Set(candidates.filter(candidate => !active.has(candidate)));
+        const excluded = new Set([...disabled].map(candidate => candidate.relation));
+        const items = drawings.map(drawing => {
+            const removed = [...disabled].filter(candidate => candidate.drawing === drawing.key);
+            if (!removed.length) return drawing;
+            const rules = drawing.rules.filter(rule => !removed.some(candidate => candidate.rule === rule));
+            const locks = drawing.locks && { ...drawing.locks,Values:drawing.locks.Values.map((value,axis) =>
+                removed.some(candidate => candidate.axis === axis) ? null : value) };
+            return { ...drawing,rules,locks };
+        });
+        return !accepts(items,[...relations.filter(relation => !excluded.has(relation)),attempted]);
+    }
+    if (!candidates.length || fails(new Set())) return { items:[],complete:true };
+    function reduce(group) {
+        if (trials >= 24 || performance.now() >= deadline) { complete = false; return; }
+        const trial = new Set(retained);
+        for (const candidate of group) trial.delete(candidate);
+        if (fails(trial)) {
+            for (const candidate of group) retained.delete(candidate);
+        } else if (group.length > 1) {
+            const half = Math.ceil(group.length/2);
+            reduce(group.slice(0,half));
+            reduce(group.slice(half));
+        }
+    }
+    reduce(candidates);
+    return { items:[...retained],complete };
 }
 
 function shapeProfile(shape, points) {
@@ -597,4 +708,4 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
 }
 
 if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,
-    sketchDegreesOfFreedom,stitchSketchPath,closedSketchLoops,trimSketchSegment};
+    analyzeSketchFreedom,sketchDegreesOfFreedom,findSketchConflict,stitchSketchPath,closedSketchLoops,trimSketchSegment};

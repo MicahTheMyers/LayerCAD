@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-55">
+<link rel="stylesheet" href="style.css?v=workspace-56">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -146,6 +146,7 @@
       <polygon id="outline"/>
       <polyline id="sketch-preview" fill="none" stroke="#83cbff" stroke-width=".7" pointer-events="none"/>
       <g id="vertices"></g>
+      <g id="sketch-mobility" aria-hidden="true"><path class="fixed-lines"/><path class="free-lines"/><path class="fixed-points"/><path class="free-points"/></g>
       <g id="sketch-dimensions"></g>
       <g id="drawing-centers"></g>
       <polyline id="sketch-modify-preview"/>
@@ -153,6 +154,7 @@
       <circle id="drawing-snap" r="2.5" hidden aria-hidden="true"/>
       </g>
     </svg>
+    <div id="sketch-mobility-key"><span>Movable</span><span>Fixed</span></div>
 
   </section>
   <div id="placement-dimensions" role="group" aria-label="Drawing dimensions" hidden>
@@ -175,6 +177,7 @@
     <button id="remove-vertex" type="button">Remove selected point</button>
     <label>Drawing <select id="sketch-drawing-choice"></select></label>
     <button id="add-sketch-drawing" type="button">Start another drawing</button>
+    <p id="sketch-conflict-summary" hidden></p>
     <ul id="sketch-relations" aria-label="Sketch constraints" hidden></ul>
   </aside>
   </div>
@@ -220,6 +223,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-15" defer></script><script src="viewer.js?v=workspace-55" defer></script>
+<script src="sketch.js?v=editor-16" defer></script><script src="viewer.js?v=workspace-56" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
