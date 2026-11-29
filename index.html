@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-64">
+<link rel="stylesheet" href="style.css?v=workspace-65">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -69,6 +69,12 @@
   <div class="ribbon-group"><div class="ribbon-row">
     <button id="sketch-construction" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Construction geometry" title="Construction geometry (X)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h20" stroke-dasharray="4 2 1 2"/><path d="M12 5v14"/></svg></button>
   </div><span>Construction</span></div>
+  <div class="ribbon-group"><div class="ribbon-row">
+    <button id="sketch-extend" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Extend" title="Extend to intersection"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 3v18M3 12h14m-5-5 5 5-5 5"/></svg></button>
+    <button id="sketch-fillet" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Sketch Fillet" title="Sketch Fillet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h7a9 9 0 0 0 9-9V4M14 20h6v-6" stroke-dasharray="none"/><path d="M17 17l4 4" opacity=".5"/></svg></button>
+    <button id="sketch-chamfer" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Sketch Chamfer" title="Sketch Chamfer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h8l8-8V4M15 20h5v-5"/></svg></button>
+    <label id="sketch-corner-options" hidden><span id="sketch-corner-label"></span><input id="sketch-corner-size" type="number" value="2" min="0" step="any"></label>
+  </div><span>Edge edits</span></div>
   <div class="ribbon-row"><button id="undo-point" class="ribbon-icon history-button" type="button" aria-label="Undo" title="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3"/></svg><span>Undo</span></button><button id="redo-point" class="ribbon-icon history-button" type="button" aria-label="Redo" title="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3" transform="translate(24 0) scale(-1 1)"/></svg><span>Redo</span></button></div><div class="sketch-actions">
     <button id="cancel-sketch" type="button">Cancel sketch</button>
     <button id="finish-sketch" type="button">Finish sketch</button>
@@ -173,6 +179,7 @@
       <g id="sketch-driving-dimensions"></g>
       <g id="drawing-centers"></g>
       <polyline id="sketch-modify-preview"/>
+      <polyline id="sketch-edit-preview" aria-hidden="true"/>
       <g id="sketch-relation-markers" aria-hidden="true"/>
       <circle id="drawing-snap" r="2.5" hidden aria-hidden="true"/>
       </g>
@@ -277,6 +284,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-19" defer></script><script src="viewer.js?v=workspace-64" defer></script>
+<script src="sketch.js?v=editor-20" defer></script><script src="viewer.js?v=workspace-65" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

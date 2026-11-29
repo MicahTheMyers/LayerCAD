@@ -212,6 +212,9 @@ main { border: 0; }
 #sketch-driving-dimensions .conflict path { fill: none; stroke: #ff827c; }
 .sketch-select-mode #sketch-driving-dimensions { pointer-events: none; }
 #sketch-dimension-kind { color: inherit; background: #172435; border: 1px solid #526981; border-radius: 4px; padding: 5px; }
+#sketch-corner-options:not([hidden]) { display: flex; align-items: center; gap: 4px; padding-inline: 4px; }
+#sketch-corner-size { width: 62px; padding: 4px; color: inherit; background: #101a29; border: 1px solid #526981; border-radius: 4px; }
+#sketch-edit-preview { stroke: #9cf7cc; stroke-width: 2.5; fill: none; pointer-events: none; vector-effect: non-scaling-stroke; }
 #sketch-relation-markers { pointer-events: none; }
 #sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
 #sketch-relation-markers .selected { stroke: #ffc282; stroke-width: 3; }
