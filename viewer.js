@@ -2538,7 +2538,12 @@ function startViewer() {
     let constraintStatusFrame = 0;
     const related = drawing => !!drawing?.projectionPins?.length || drawing?.key && relations.some(relation =>
         sketchRelationReferences(relation).some(ref => ref.Drawing === drawing.key));
-    const snapshot = (items = drawings) => ({ drawings:items.slice(),relations,projections:sketchProjections });
+    let sketchSelectionMode = null, sketchSelection = new Set(), sketchSelectionDrag = null;
+    let sketchClipboard = null;
+    const selectionOutline = byId("selection-overlay").firstElementChild;
+    const snapshot = (items = drawings) => ({
+        drawings:items.slice(), relations, projections:sketchProjections, selection:new Set(sketchSelection)
+    });
     const rulePicker = byId("constraint-rule");
     const vertexPicker = byId("constraint-vertex");
     rulePicker.onchange = () => {
@@ -2589,6 +2594,7 @@ function startViewer() {
     const shape = document.querySelector("#shape");
     const shapeTools = [...document.querySelectorAll("[data-shape]")];
     for (const button of shapeTools) button.onclick = () => {
+        if (sketchSelectionMode) setSketchSelectionMode(null);
         if (sketchModify || shape.value !== button.dataset.shape) {
             if (startDrawing(button.dataset.shape)) setSketchModify(null);
         }
@@ -2890,6 +2896,7 @@ function startViewer() {
         return switchDrawing(-1,tool);
     }
     function setSketchModify(mode) {
+        if (mode && sketchSelectionMode) setSketchSelectionMode(null);
         sketchModify = mode;
         projectionHover = projectionSnap = null;
         projectGeometryButton.setAttribute("aria-pressed",mode === "project");
@@ -2999,6 +3006,10 @@ function startViewer() {
         sketchProjections = nextProjections;
         failedConstraint = null;
         drawings.splice(0,drawings.length,...next);
+        if (sketchSelectionMode) {
+            const keys = new Set(next.map(item => item.key));
+            sketchSelection = new Set([...sketchSelection].filter(key => keys.has(key)));
+        }
         activateDrawing(index);
     }
     const sketchCopyDialog = byId("sketch-copy-dialog");
@@ -3570,6 +3581,10 @@ function startViewer() {
         relations = previous.relations;
         sketchProjections = previous.projections ?? [];
         setSketchModify(sketchModify);
+        if (sketchSelectionMode) {
+            ensureDrawingKeys();
+            sketchSelection = previous.selection;
+        }
         activateDrawing(-1);
         return true;
     }
@@ -3598,7 +3613,11 @@ function startViewer() {
         status.textContent = "Drawing canceled. Pick a tool or place a new point.";
     }
     byId("add-sketch-drawing").onclick = () => startDrawing();
-    drawingChoice.onchange = () => switchDrawing(Number(drawingChoice.value));
+    drawingChoice.onchange = () => {
+        const index = Number(drawingChoice.value);
+        if (sketchSelectionMode) setSketchSelectionMode(null);
+        switchDrawing(index);
+    };
     const referenceOverlay = byId("reference-overlay");
     let reference = null, referenceSequence = 0, calibration = null;
 
@@ -3710,9 +3729,7 @@ function startViewer() {
                 outline: drawing.outline.map(({X,Y}) => ({ X:X+dx,Y:Y+dy })) };
         }
     }
-    function connectedDrawings(index) {
-        if (!related(drawings[index])) return [index];
-        const keys = new Set([drawings[index].key]);
+    function connectedDrawingKeys(keys) {
         for (let count = 0; count !== keys.size;) {
             count = keys.size;
             for (const relation of relations) {
@@ -3720,6 +3737,11 @@ function startViewer() {
                 if (refs.some(ref => keys.has(ref.Drawing))) for (const ref of refs) keys.add(ref.Drawing);
             }
         }
+        return keys;
+    }
+    function connectedDrawings(index) {
+        if (!related(drawings[index])) return [index];
+        const keys = connectedDrawingKeys(new Set([drawings[index].key]));
         return drawings.flatMap((drawing,i) => keys.has(drawing.key) ? [i] : []);
     }
     function applyDrawingPositions(positions) {
@@ -3727,7 +3749,7 @@ function startViewer() {
     }
     drawingCenters.addEventListener("pointerdown",event => {
         const marker = event.target.closest("[data-drawing]");
-        if (!marker || !event.isPrimary || event.button !== 0 || calibration || sketchModify ||
+        if (!marker || sketchSelectionMode || !event.isPrimary || event.button !== 0 || calibration || sketchModify ||
             panEnabled || spaceHeld || event.pointerId === dropdownDismissalPointer) return;
         if (canStartGeometryDrag(event) && geometryHandleAt(event)) return;
         event.stopPropagation();
@@ -3820,6 +3842,7 @@ function startViewer() {
             const element = document.createElementNS("http://www.w3.org/2000/svg", drawing.open ? "polyline" : "polygon");
             element.setAttribute("points",svgPoints(drawing.outline.map(({X,Y}) => [X,Y])));
             element.classList.toggle("linked-copy",!!drawing.instance);
+            element.classList.toggle("sketch-selected",!!sketchSelectionMode && sketchSelection.has(drawing.key));
             drawingGroup.append(element);
             if (!drawing.instance) addDrawingCenter(drawing.outline.map(({X,Y}) => [X,Y]),drawing.open,index);
         });
@@ -3842,7 +3865,7 @@ function startViewer() {
         byId("redo-point").disabled = !topologyRedo.length && !drawingMove?.undone && (!redoPoints.length || !!rules.length);
         shape.disabled = !!rules.length;
         for (const button of shapeTools) {
-            button.setAttribute("aria-pressed", button.dataset.shape === shape.value);
+            button.setAttribute("aria-pressed", !sketchSelectionMode && button.dataset.shape === shape.value);
         }
         const vertex = vertexPicker.value;
         vertexPicker.replaceChildren(...points.map(([x,y], i) => new Option(
@@ -3855,6 +3878,7 @@ function startViewer() {
         byId("add-vertex").disabled = !!rules.length || !!lockedOutline() || !!related(drawings[activeDrawing]) ||
             activeDrawing >= 0 && splineShape(shape.value);
         renderPlacement();
+        updateSelectionTools();
         scheduleConstraintStatus();
     }
     function scheduleConstraintStatus() {
@@ -4098,7 +4122,7 @@ function startViewer() {
         editor.hidden = !active;
         resetPlacement();
         inlineDimension.hidden = true;
-        byId("selection-tools").hidden = active;
+        setSketchSelectionMode(null,false);
         setSelectionReadout(null);
         measurement = null;
         byId("measure").setAttribute("aria-pressed",false);
@@ -4447,6 +4471,12 @@ function startViewer() {
         return [point.x-110,110-point.y];
     }
     plane.addEventListener("pointerdown",event => {
+        if (sketchSelectionMode) {
+            if (sketchSelectionDrag) stopSketchSelectionDrag();
+            if (event.isPrimary && event.button === 0 && !panEnabled && !spaceHeld &&
+                !pointers.size && event.pointerId !== dropdownDismissalPointer) beginSketchSelectionDrag(event);
+            return;
+        }
         if (geometryDrag) stopGeometryDrag(false);
         canceledGeometryPointers.delete(event.pointerId);
         if (!canStartGeometryDrag(event)) return;
@@ -4530,6 +4560,10 @@ function startViewer() {
         return true;
     }
     plane.addEventListener("pointermove", event => {
+        if (sketchSelectionMode) {
+            if (sketchSelectionDrag?.id === event.pointerId && event.buttons & 1) updateSketchSelectionDrag(event);
+            return;
+        }
         if (geometryDrag?.id === event.pointerId) {
             if (!(event.buttons & 1)) return;
             const drag = geometryDrag;
@@ -4608,6 +4642,13 @@ function startViewer() {
         drawSketch();
     });
     plane.addEventListener("pointerup", event => {
+        if (sketchSelectionMode) {
+            if (sketchSelectionDrag?.id === event.pointerId) {
+                updateSketchSelectionDrag(event);
+                stopSketchSelectionDrag(true);
+            }
+            return;
+        }
         if (canceledGeometryPointers.delete(event.pointerId)) return;
         if (geometryDrag?.id === event.pointerId) {
             const fromCenter = geometryDrag.fromCenter;
@@ -4646,10 +4687,15 @@ function startViewer() {
         addSketchPoint(location,projectionSnap);
     });
     for (const type of ["pointercancel","lostpointercapture"]) plane.addEventListener(type,event => {
+        if (sketchSelectionDrag?.id === event.pointerId && (type === "pointercancel" ||
+            sketchSelectionDrag.moved && !plane.hasPointerCapture(event.pointerId))) stopSketchSelectionDrag();
         if (geometryDrag?.id === event.pointerId && (type === "pointercancel" ||
             geometryDrag.moving && !plane.hasPointerCapture(event.pointerId))) stopGeometryDrag(false);
     });
-    window.addEventListener("blur", () => { if (geometryDrag) stopGeometryDrag(false); });
+    window.addEventListener("blur", () => {
+        if (geometryDrag) stopGeometryDrag(false);
+        if (sketchSelectionDrag) stopSketchSelectionDrag();
+    });
     function addSketchPoint(next,projection = null) {
         if (points.length >= 256 && !splineShape(shape.value) || rules.length || lockedOutline() ||
             related(drawings[activeDrawing])) return;
@@ -4816,6 +4862,12 @@ function startViewer() {
             cancelSketchDrawing();
             return;
         }
+        if (sketchSelectionDrag && (key === "escape" || command && key === "z")) {
+            event.preventDefault();
+            stopSketchSelectionDrag();
+            reportSketchSelection();
+            return;
+        }
         const editable = event.target.closest?.("input, textarea, select, [contenteditable]");
         const dimensionField = placementFields.indexOf(event.target);
         const labels = placementLabels();
@@ -4880,6 +4932,21 @@ function startViewer() {
             if (key === "escape" && !action && selectionReadout) action = () => setSelectionReadout(null);
             if (key === "escape" && !action && selectedElements.size) action = () => selectPart(-1);
             if (key === "backspace" || key === "delete") action = () => byId("remove-part").click();
+        } else if (sketchSelectionMode && command && key === "a") {
+            action = () => {
+                sketchSelection = new Set(drawings.map(item => item.key));
+                drawSketch();
+                reportSketchSelection();
+            };
+        } else if (sketchSelectionMode && command && (key === "c" || key === "v")) {
+            action = () => byId((key === "c" ? "copy" : "paste")+"-sketch-selection").click();
+        } else if (sketchSelectionMode && (key === "backspace" || key === "delete")) {
+            action = () => byId("delete-sketch-selection").click();
+        } else if (sketchSelectionMode && key === "escape") {
+            action = () => {
+                setSketchSelectionMode(null);
+                sketchHint();
+            };
         } else if (key === "t" && !command) {
             action = () => byId("sketch-trim").click();
         } else if (key === "l" && !command) {
@@ -4903,6 +4970,7 @@ function startViewer() {
     byId("finish-sketch").onclick = () => finishSketch(false);
     byId("extrude").onclick = () => finishSketch(true);
     function finishSketch(extrude) {
+        if (sketchSelectionDrag) stopSketchSelectionDrag();
         if (geometryDrag) stopGeometryDrag(true);
         try {
             const height = readLength(byId("height"));
@@ -4910,12 +4978,25 @@ function startViewer() {
             const split = activeDrawing < 0 && points.length ? splitDrawings(next,next.length-1) : next;
             const drawingsToSave = split === next && activeDrawing < 0 && points.length ?
                 joinSketchDrawing(next,next.length-1) : split;
-            if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
+            const previous = project.Parts[editing];
+            if (!drawingsToSave.length) {
+                if (!previous || extrude) throw new Error("Draw at least one profile or open path.");
+                const id = previous.WebFeatureId;
+                if (previous.SketchId && project.Parts.some(part => part !== previous && part.SketchId === previous.SketchId) ||
+                    project.FeatureHistory?.Steps.some(({ Type,Args }) =>
+                        (Type === "extrude" || Type === "batch-extrude") && Args.Sources.some(source => source.Sketch === id) ||
+                        Type === "sweep" && (Args.Profile.Target === id || Args.Rail.Target === id)))
+                    throw new Error("Delete the features that use this sketch before removing its last drawing.");
+                if (commitFeature("delete","Delete empty sketch",{ Targets:[id] },-1)) {
+                    showSketch(false);
+                    status.textContent = "Empty sketch removed.";
+                }
+                return;
+            }
             const closed = drawingsToSave.filter(drawing => !drawing.open).map(drawing =>
                 drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
             const allPaths = drawingsToSave.filter(drawing => drawing.open).map(drawing =>
                 drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
-            const previous = project.Parts[editing];
             const priorLoops = new Map((previous?.LoopProfiles ?? []).map(({Profile,Signature}) => [JSON.stringify(Signature),Profile]));
             const loops = closedSketchLoops(allPaths);
             const loopProfiles = loops.map(({ keys,signature },i) => ({ Profile:closed.length+i,Keys:keys,Signature:signature }));
@@ -5586,10 +5667,47 @@ function startViewer() {
         status.textContent = active ? "Pick two points on the model." : measureHint;
         redraw();
     };
-    for (const mode of ["window","lasso"]) byId(mode+"-select").onclick = () => {
-        selectionMode = mode;
+    function ensureDrawingKeys() {
+        drawings.forEach((drawing,i) => {
+            if (!drawing.key) drawings[i] = { ...drawing,key:crypto.randomUUID() };
+        });
+    }
+    function updateSelectionTools() {
+        const mode = editor.hidden ? selectionMode : sketchSelectionMode;
         byId("window-select").setAttribute("aria-pressed",mode === "window");
         byId("lasso-select").setAttribute("aria-pressed",mode === "lasso");
+        byId("multi-select").hidden = !editor.hidden;
+        byId("sketch-selection-actions").hidden = !sketchSelectionMode;
+        for (const action of ["move","copy","delete"])
+            byId(action+"-sketch-selection").disabled = !sketchSelection.size;
+        byId("paste-sketch-selection").disabled = !sketchClipboard;
+    }
+    function setSketchSelectionMode(mode,paint = true) {
+        if (sketchSelectionDrag) stopSketchSelectionDrag();
+        sketchSelectionMode = mode;
+        if (!mode) sketchSelection.clear();
+        viewport.classList.toggle("sketch-select-mode",!!mode);
+        if (paint) drawSketch();
+        else updateSelectionTools();
+    }
+    function reportSketchSelection() {
+        const count = sketchSelection.size;
+        status.textContent = count ? `${count} drawing${count === 1 ? "" : "s"} selected. Drag a selected drawing to move the selection.` :
+            sketchSelectionMode === "window" ? "Drag right to enclose drawings or left to select drawings the box crosses." :
+                "Drag a loop around or across the drawings you want to select.";
+    }
+    for (const mode of ["window","lasso"]) byId(mode+"-select").onclick = () => {
+        if (editor.hidden) {
+            selectionMode = mode;
+            updateSelectionTools();
+            return;
+        }
+        if (!sketchSelectionMode && !startDrawing()) return;
+        calibration = null;
+        setSketchModify(null);
+        ensureDrawingKeys();
+        setSketchSelectionMode(mode);
+        reportSketchSelection();
     };
     byId("multi-select").onclick = event => {
         multiSelectEnabled = !multiSelectEnabled;
@@ -5598,6 +5716,212 @@ function startViewer() {
     function selectionPolygon(start,end) {
         return [start,[end[0],start[1]],end,[start[0],end[1]]];
     }
+    function sketchScreenDrawings() {
+        const { a,b,c,d,e,f } = sketchSurface.getScreenCTM();
+        return drawings.map(item => ({ key:item.key,open:item.open,points:item.outline.map(({X,Y}) => {
+            const x = X+110, y = 110-Y;
+            return [a*x+c*y+e,b*x+d*y+f];
+        }) }));
+    }
+    function pathEdges(points,open) {
+        return points.slice(0,points.length-(open ? 1 : 0)).map((point,i) => [point,points[(i+1)%points.length]]);
+    }
+    function distanceFromSegment([x,y],[ax,ay],[bx,by]) {
+        const dx = bx-ax, dy = by-ay;
+        const length = dx*dx+dy*dy;
+        const t = length ? Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/length)) : 0;
+        return Math.hypot(x-ax-t*dx,y-ay-t*dy);
+    }
+    function selectionContains(point,edges) {
+        const [x,y] = point;
+        let inside = false;
+        for (const [a,b] of edges) {
+            if (distanceFromSegment(point,a,b) < 1e-6) return true;
+            if ((a[1]>y) !== (b[1]>y) && x < a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1])) inside = !inside;
+        }
+        return inside;
+    }
+    function selectionEdgesCross([a,b],[c,d]) {
+        const orientation = ([x,y],[u,v],[p,q]) => (u-x)*(q-y)-(v-y)*(p-x);
+        if ([0,1].some(i => Math.max(a[i],b[i]) < Math.min(c[i],d[i]) ||
+            Math.max(c[i],d[i]) < Math.min(a[i],b[i]))) return false;
+        return orientation(a,b,c)*orientation(a,b,d) <= 0 && orientation(c,d,a)*orientation(c,d,b) <= 0;
+    }
+    function hitSketchSelection(point,tolerance,items) {
+        let closest = null, distance = tolerance, interior = null;
+        for (const item of items) {
+            const edges = pathEdges(item.points,item.open);
+            for (const [a,b] of edges) {
+                const next = distanceFromSegment(point,a,b);
+                if (next > distance) continue;
+                closest = item.key;
+                distance = next;
+            }
+            if (!item.open && selectionContains(point,edges)) interior = item.key;
+        }
+        return closest ?? interior;
+    }
+    function beginSketchSelectionDrag(event) {
+        plane.focus({ preventScroll:true });
+        const start = [event.clientX,event.clientY];
+        const items = sketchScreenDrawings();
+        const hit = hitSketchSelection(start,event.pointerType === "touch" ? 14 : 7,items);
+        const extend = event.ctrlKey || event.metaKey || event.shiftKey;
+        const move = !extend && sketchSelection.has(hit);
+        sketchSelectionDrag = { id:event.pointerId,start,path:[start],items,hit,extend,move,
+            origin:move ? geometryPointer(event) : null,moved:false,next:null,error:null };
+    }
+    function updateSketchSelectionDrag(event) {
+        const drag = sketchSelectionDrag;
+        const point = [event.clientX,event.clientY];
+        if (!drag.moved && Math.hypot(...subtract(point,drag.start)) < 5) return;
+        drag.moved = true;
+        if (drag.move) {
+            if (drag.error) return;
+            try { drag.keys ??= movableSketchSelection(); }
+            catch (error) { drag.error = error.message; return; }
+            try {
+                const delta = subtract(geometryPointer(event),drag.origin);
+                drag.next = Math.hypot(...delta) < 1e-6 ? drawings : moveSketchSelection(drawings,drag.keys,delta);
+                const outlines = byId("sketch-drawings").children;
+                drag.next.forEach((drawing,i) => {
+                    if (drawing !== drawings[i] || drag.preview?.[i] !== drawings[i])
+                        outlines[i].setAttribute("points",svgPoints(drawing.outline.map(({X,Y}) => [X,Y])));
+                });
+                drag.preview = drag.next;
+                plane.classList.add("dragging-selection");
+            } catch (error) {
+                drag.next = null;
+                status.textContent = error.message;
+            }
+            return;
+        }
+        if (sketchSelectionMode === "window") drag.path[1] = point;
+        else if (Math.hypot(...subtract(point,drag.path.at(-1))) >= 2) drag.path.push(point);
+        const polygon = sketchSelectionMode === "window" ? selectionPolygon(drag.start,point) : drag.path;
+        const { left,top } = selectionOutline.ownerSVGElement.getBoundingClientRect();
+        selectionOutline.setAttribute("points",polygon.map(([x,y]) => `${x-left},${y-top}`).join(" "));
+    }
+    function stopSketchSelectionDrag(commit = false) {
+        const drag = sketchSelectionDrag;
+        sketchSelectionDrag = null;
+        selectionOutline.removeAttribute("points");
+        plane.classList.remove("dragging-selection");
+        if (!commit || drag.moved && drag.move) {
+            if (commit && drag.next && drag.next !== drawings) {
+                commitRelationEdit(drawings,drag.next,relations);
+                reportSketchSelection();
+            } else if (drag.preview) drawSketch();
+            if (commit && drag.error) status.textContent = drag.error;
+            return;
+        }
+        if (!drag.moved) {
+            if (drag.extend && drag.hit) {
+                if (sketchSelection.has(drag.hit)) sketchSelection.delete(drag.hit);
+                else sketchSelection.add(drag.hit);
+            } else if (!drag.extend && !sketchSelection.has(drag.hit))
+                sketchSelection = new Set(drag.hit ? [drag.hit] : []);
+        } else {
+            const box = sketchSelectionMode === "window";
+            const end = drag.path.at(-1);
+            const edges = pathEdges(box ? selectionPolygon(drag.start,end) : drag.path,false);
+            const enclosure = box && end[0] >= drag.start[0];
+            if (!drag.extend) sketchSelection.clear();
+            for (const item of drag.items) {
+                const inside = point => selectionContains(point,edges);
+                const drawingEdges = pathEdges(item.points,item.open);
+                const matches = enclosure ? item.points.every(inside) : item.points.some(inside) ||
+                    (!item.open && edges.some(([point]) => selectionContains(point,drawingEdges))) ||
+                    drawingEdges.some(edge => edges.some(other => selectionEdgesCross(edge,other)));
+                if (matches) sketchSelection.add(item.key);
+            }
+        }
+        drawSketch();
+        reportSketchSelection();
+    }
+    function translatedSketchDrawing(drawing,[dx,dy]) {
+        const points = drawing.points.map(([x,y]) => [x+dx,y+dy]);
+        const outline = drawing.outline.map(({X,Y}) => ({ X:X+dx,Y:Y+dy }));
+        if (points.some(point => point.some(value => !Number.isFinite(value) || Math.abs(value) > 5000)) ||
+            outline.some(({X,Y}) => Math.abs(X) > 5000 || Math.abs(Y) > 5000))
+            throw new Error("Drawings must stay within 5,000 mm of the sketch origin.");
+        return { ...drawing,points,outline };
+    }
+    function movableSketchSelection() {
+        const keys = connectedDrawingKeys(new Set(drawings.filter(item => !item.instance && sketchSelection.has(item.key))
+            .map(item => item.key)));
+        if (drawings.some(item => item.instance && sketchSelection.has(item.key) && !keys.has(item.instance.Source)))
+            throw new Error("Select the original drawing along with its linked copies to move them.");
+        if (drawings.some(item => keys.has(item.key) && (item.projectionPins?.length ||
+            item.rules.some(rule => Number(rule.Kind) === 2))) ||
+            relations.some(relation => relation.Kind === "Fix" && keys.has(relation.A.Drawing)))
+            throw new Error("Clear the fixed point, origin constraint, or projection link before moving this selection.");
+        return keys;
+    }
+    function moveSketchSelection(items,keys,delta) {
+        return regenerateLinkedDrawings(items.map(item => keys.has(item.key) ? translatedSketchDrawing(item,delta) : item));
+    }
+    byId("move-sketch-selection").onclick = () => {
+        if (!sketchSelection.size || sketchSelectionDrag) return;
+        try {
+            const keys = movableSketchSelection();
+            const answer = promptLengths("Move selected drawings by X, Y (mm)","0, 0");
+            if (answer === null) return;
+            const delta = answer.split(",").map(value => value ? Number(value) : NaN);
+            if (delta.length !== 2 || !delta.every(Number.isFinite)) throw new Error("Enter an X and Y distance.");
+            if (delta.some(Boolean)) commitRelationEdit(drawings,moveSketchSelection(drawings,keys,delta),relations);
+            reportSketchSelection();
+        } catch (error) { status.textContent = error.message; }
+    };
+    byId("copy-sketch-selection").onclick = () => {
+        if (!sketchSelection.size || sketchSelectionDrag) return;
+        const items = drawings.filter(item => sketchSelection.has(item.key));
+        sketchClipboard = structuredClone({
+            items, relations:relations.filter(relation => sketchRelationReferences(relation)
+                .every(ref => sketchSelection.has(ref.Drawing))), offset:10
+        });
+        updateSelectionTools();
+        status.textContent = `Copied ${items.length} drawing${items.length === 1 ? "" : "s"}.`;
+    };
+    byId("paste-sketch-selection").onclick = () => {
+        if (!sketchClipboard || sketchSelectionDrag) return;
+        const { items,relations:copied,offset } = sketchClipboard;
+        try {
+            if (drawings.length+items.length > 64 || relations.length+copied.length > 128)
+                throw new Error("Pasting would exceed the sketch's drawing or constraint limit.");
+            const keys = new Map(items.map(item => [item.key,crypto.randomUUID()]));
+            const copies = items.map(item => ({
+                ...translatedSketchDrawing(item,[offset,offset]), key:keys.get(item.key), instance:undefined,
+                originalProfile:undefined, loopSource:undefined, projectionPins:[],
+                rules:item.rules.filter(rule => Number(rule.Kind) !== 2)
+            }));
+            const newRelations = copied.map(relation => {
+                const copy = { ...relation,Id:crypto.randomUUID() };
+                for (const field of ["A","B","Axis"]) if (copy[field])
+                    copy[field] = { ...copy[field],Drawing:keys.get(copy[field].Drawing) };
+                if (copy.Kind === "Fix") copy.Position = copy.Position.map(value => value+offset);
+                return copy;
+            });
+            commitRelationEdit(drawings,[...drawings,...copies],[...relations,...newRelations]);
+            sketchClipboard.offset += 10;
+            sketchSelection = new Set(keys.values());
+            drawSketch();
+            reportSketchSelection();
+        } catch (error) { status.textContent = error.message; }
+    };
+    byId("delete-sketch-selection").onclick = () => {
+        if (!sketchSelection.size || sketchSelectionDrag) return;
+        const removed = new Set(sketchSelection);
+        for (let count = 0; count !== removed.size;) {
+            count = removed.size;
+            for (const item of drawings) if (item.instance &&
+                (removed.has(item.instance.Source) || removed.has(item.instance.Axis?.Drawing))) removed.add(item.key);
+        }
+        const nextRelations = relations.filter(relation => !sketchRelationReferences(relation)
+            .some(ref => removed.has(ref.Drawing)));
+        commitRelationEdit(drawings,drawings.filter(item => !removed.has(item.key)),nextRelations);
+        status.textContent = `Deleted ${removed.size} drawing${removed.size === 1 ? "" : "s"}.`;
+    };
     function completeAreaSelection(drag) {
         selectedElements.clear();
         const view = canvas.getBoundingClientRect();
@@ -5834,8 +6158,8 @@ function startViewer() {
             const selectByDrag = surface === canvas && editor.hidden && !primaryPan && !measurement &&
                 !pickingFace && extrudePanel.hidden && !featureDialog.open && event.button === 0 &&
                 (event.pointerType !== "touch" || selectionMode === "lasso");
-            const navigate = primaryPan || event.button === 1 ||
-                event.pointerType === "touch" && !selectByDrag && geometryDrag?.id !== event.pointerId;
+            const navigate = primaryPan || event.button === 1 || event.pointerType === "touch" && !selectByDrag &&
+                geometryDrag?.id !== event.pointerId && sketchSelectionDrag?.id !== event.pointerId;
             if (primaryPan || event.button === 1) event.preventDefault();
             const start = [event.clientX,event.clientY];
             pointers.set(event.pointerId, { start, last: start, orbit: navigate, moved: primaryPan, primaryPan,
