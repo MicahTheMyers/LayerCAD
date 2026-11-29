@@ -687,7 +687,7 @@ function startViewer() {
                 const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
                 sketch = { ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z };
             }
-            return [...parts,updateProjectedSketch(sketch,parts,moves)];
+            return [...parts,rebuildLinkedSketchGeometry(sketch,parts,moves)];
         }
         if (type === "extrude") {
             let result = [...parts];
@@ -2698,12 +2698,59 @@ function startViewer() {
         if (activeDrawing >= 0) result[activeDrawing] = currentDrawing(closePolyline);
         else if (points.length) result.push(currentDrawing(closePolyline));
         if (result.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
-        return result;
+        return regenerateLinkedDrawings(result);
+    }
+    function isLinkedSource(drawing,items) {
+        return !!drawing.key && items.some(item =>
+            item.instance?.Source === drawing.key || item.instance?.Axis?.Drawing === drawing.key);
+    }
+    function sketchMirrorLine(axis,byKey) {
+        if (!axis.Drawing) return [[0,0],axis.Kind === "Horizontal" ? [1,0] : [0,1]];
+        const line = byKey.get(axis.Drawing);
+        const start = line?.outline[axis.Edge], end = line?.outline[(axis.Edge+1)%line.outline.length];
+        if (!start || !end) throw new Error("The linked mirror edge is missing.");
+        return [[start.X,start.Y],[end.X,end.Y]];
+    }
+    function regenerateLinkedDrawings(items) {
+        if (!items.some(drawing => drawing.instance)) return items;
+        const byKey = new Map(items.map(drawing => [drawing.key,drawing]));
+        return items.map(drawing => {
+            const rule = drawing.instance;
+            if (!rule) return drawing;
+            const source = byKey.get(rule.Source);
+            if (!source || source.instance) throw new Error("The original for a linked copy is missing.");
+            let transform;
+            if (rule.Type === "Mirror") {
+                const [a,b] = sketchMirrorLine(rule.Axis,byKey);
+                const u = subtract(b,a), length = u[0]**2+u[1]**2;
+                if (length < 1e-14) throw new Error("The linked mirror edge has collapsed.");
+                transform = point => {
+                    const offset = subtract(point,a), factor = (offset[0]*u[0]+offset[1]*u[1])/length;
+                    return a.map((value,i) => 2*(value+u[i]*factor)-point[i]);
+                };
+            } else if (rule.Type === "Linear") {
+                transform = point => point.map((value,i) => value+rule.Index*rule.Step[i]);
+            } else if (rule.Type === "Circular") {
+                const radians = rule.Index*rule.Angle*Math.PI/180, c = Math.cos(radians), s = Math.sin(radians);
+                transform = point => {
+                    const [x,y] = subtract(point,rule.Center);
+                    return [rule.Center[0]+c*x-s*y,rule.Center[1]+s*x+c*y];
+                };
+            } else throw new Error("The linked sketch copy has an unsupported transform.");
+            const outline = source.outline.map(({X,Y}) => transform([X,Y]));
+            if (outline.some(point => point.some(value => !Number.isFinite(value) || Math.abs(value) > 5000)))
+                throw new Error("The linked copy must stay within 5,000 mm of the sketch origin.");
+            const keepShape = isSketchCurve(source) || splineShape(source.shape) || straightPath(source.shape);
+            return { ...drawing,open:source.open,shape:keepShape ? source.shape : "Polygon",
+                points:keepShape ? source.points.map(transform) : outline,outline:outline.map(([X,Y]) => ({X,Y})),
+                rules:[],locks:null,dimensions:undefined,axisAligned:false,projectionPins:[] };
+        });
     }
     function extendSketchProfile(path, drawings) {
         if (!booleanEngine) return null;
         for (const [index,drawing] of drawings.entries()) {
-            if (drawing.open || drawing.rules.length || drawing.locks || related(drawing)) continue;
+            if (drawing.open || drawing.instance || isLinkedSource(drawing,drawings) || drawing.rules.length || drawing.locks ||
+                related(drawing)) continue;
             const outline = drawing.outline.map(({X,Y}) => [X,Y]);
             for (const arc of sketchProfileArcs(outline,path.at(-1),path[0])) {
                 const loop = [...path,...arc];
@@ -2718,12 +2765,14 @@ function startViewer() {
     }
     function joinSketchDrawing(next, index, onlyIfClosed = false) {
         const drawing = next[index];
-        if (drawing.rules.length || drawing.locks || isSketchCurve(drawing) || splineShape(drawing.shape) ||
+        if (drawing.instance || isLinkedSource(drawing,next) || drawing.rules.length || drawing.locks ||
+            isSketchCurve(drawing) || splineShape(drawing.shape) ||
             drawing.loopSource || related(drawing)) return next;
         let joined = drawing.open ? drawing.outline.map(({X,Y}) => [X,Y]) : drawing.points;
         let used = new Set([index]), open = drawing.open;
         if (open) {
-            const path = stitchSketchPath(joined,next,index,other => other.loopSource || related(other));
+            const path = stitchSketchPath(joined,next,index,other =>
+                other.instance || isLinkedSource(other,next) || other.loopSource || related(other));
             ({ points:joined, used } = path);
             open = !path.closed;
             if (open) {
@@ -2741,7 +2790,7 @@ function startViewer() {
             // Restart after each join so a bridge can connect several profiles.
             for (let i = 0; i < next.length; i++) {
                 const other = next[i];
-                if (used.has(i) || other.open || isSketchCurve(other) || splineShape(other.shape) ||
+                if (used.has(i) || other.instance || isLinkedSource(other,next) || other.open || isSketchCurve(other) || splineShape(other.shape) ||
                     other.rules.length || other.locks || related(other)) continue;
                 const merged = booleanEngine.joinSketchProfiles(joined,other.outline.map(({X,Y}) => [X,Y]),true);
                 if (!merged || merged.length > 256) continue;
@@ -2776,6 +2825,7 @@ function startViewer() {
     function activateDrawing(index, tool = shape.value) {
         resetPlacement();
         drawingMove = null;
+        if (drawings[index]?.instance) index = drawings.findIndex(drawing => drawing.key === drawings[index].instance.Source);
         activeDrawing = index;
         const drawing = drawings[index];
         shape.value = drawing?.shape ?? tool;
@@ -2795,6 +2845,8 @@ function startViewer() {
             if (i === index || drawing.open) return [drawing];
             const regions = splitSketchProfile(drawing.outline.map(({X,Y}) => [X,Y]),path);
             if (regions.length < 2) return [drawing];
+            if (drawing.instance || isLinkedSource(drawing,next))
+                throw new Error("Remove linked copies before splitting this profile.");
             if (related(drawing)) throw new Error("Remove the affected sketch constraints before splitting this profile.");
             split = true;
             return regions.map((points,region) => ({
@@ -2874,7 +2926,8 @@ function startViewer() {
     }
     function restoreSketchDrawing(drawing,saved) {
         const key = typeof saved?.Key === "string" ? saved.Key : crypto.randomUUID();
-        drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true,projectionPins:saved?.Pins ?? [] };
+        drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true,projectionPins:saved?.Pins ?? [],
+            instance:saved?.Instance };
         const count = saved?.Shape && shapePointCount(saved.Shape);
         const spline = splineShape(saved?.Shape);
         if ((count || spline) && openSketchTool(saved.Shape) === drawing.open &&
@@ -2900,6 +2953,7 @@ function startViewer() {
     function saveSketchControls(drawing) {
         return { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
             Pins:drawing.projectionPins?.length ? drawing.projectionPins : undefined,
+            Instance:drawing.instance,
             ...(drawing.shape && (shapePointCount(drawing.shape) || splineShape(drawing.shape)) &&
                 { Shape:drawing.shape, Points:drawing.points }) };
     }
@@ -2946,6 +3000,170 @@ function startViewer() {
         failedConstraint = null;
         drawings.splice(0,drawings.length,...next);
         activateDrawing(index);
+    }
+    const sketchCopyDialog = byId("sketch-copy-dialog");
+    const sketchCopyForm = byId("sketch-copy-form");
+    const sketchCopyFields = sketchCopyForm.elements;
+    const sketchCopyList = byId("sketch-copy-list");
+    const sketchMirrorPreview = byId("sketch-mirror-preview");
+    makePopupDraggable(sketchCopyDialog);
+    let sketchCopyEdit = null, sketchCopyMode = null, sketchMirrorAxes = [];
+    const linkedCopyName = type => ({ Mirror:"Mirror",Linear:"Linear pattern",Circular:"Circular pattern" })[type];
+    function sketchDrawingName(drawing,index) {
+        return drawing.instance ? linkedCopyName(drawing.instance.Type) + " copy " + drawing.instance.Index :
+            `${index+1}. ${drawing.shape}`;
+    }
+    function syncSketchCopyForm() {
+        const mirror = sketchCopyMode === "Mirror", linear = !mirror && sketchCopyFields.Type.value === "Linear";
+        byId("sketch-copy-axis").hidden = !mirror;
+        byId("sketch-copy-pattern").hidden = mirror;
+        byId("sketch-copy-count").hidden = mirror;
+        byId("sketch-copy-linear").hidden = !linear;
+        byId("sketch-copy-circular").hidden = mirror || linear;
+        sketchCopyFields.Count.disabled = mirror;
+        sketchCopyFields.Axis.disabled = !mirror;
+        for (const name of ["X","Y"]) sketchCopyFields[name].disabled = !linear;
+        for (const name of ["CenterX","CenterY","Angle"]) sketchCopyFields[name].disabled = mirror || linear;
+    }
+    function previewSketchMirror() {
+        if (!sketchCopyDialog.open || sketchCopyMode !== "Mirror") {
+            sketchMirrorPreview.removeAttribute("d");
+            return;
+        }
+        const axis = sketchMirrorAxes[Number(sketchCopyFields.Axis.value)];
+        if (!axis) return;
+        const [a,b] = axis.Drawing ? sketchMirrorLine(axis,new Map(drawings.map(drawing => [drawing.key,drawing]))) :
+            axis.Kind === "Horizontal" ? [[-110,0],[110,0]] : [[0,-110],[0,110]];
+        sketchMirrorPreview.setAttribute("d","M "+svgPoints([a,b]));
+    }
+    function openSketchCopy(mode,rule = null) {
+        const preferred = drawings[activeDrawing]?.key;
+        if (!startDrawing()) return;
+        drawings.splice(0,drawings.length,...drawings.map(drawing => drawing.key ? drawing :
+            { ...drawing,key:crypto.randomUUID() }));
+        const originals = drawings.filter(drawing => !drawing.instance);
+        if (!originals.length) {
+            status.textContent = "Draw a shape first, then create linked copies.";
+            return;
+        }
+        setSketchModify(null);
+        sketchCopyEdit = rule;
+        sketchCopyMode = mode;
+        byId("sketch-copy-title").textContent = mode === "Mirror" ? "Sketch Mirror" : "Sketch Pattern";
+        byId("sketch-copy-error").textContent = "";
+        sketchCopyFields.Source.replaceChildren(...originals.map(drawing =>
+            new Option(sketchDrawingName(drawing,drawings.indexOf(drawing)),drawing.key)));
+        sketchCopyFields.Source.value = rule?.Source ?? preferred ?? originals.at(-1).key;
+        if (!sketchCopyFields.Source.value) sketchCopyFields.Source.value = originals.at(-1).key;
+        sketchMirrorAxes = [{ Kind:"Horizontal" },{ Kind:"Vertical" }];
+        const axes = [new Option("Horizontal sketch axis","0"),new Option("Vertical sketch axis","1")];
+        for (const drawing of originals) {
+            if (!isSketchStraight(drawing) && !["Rectangle","Triangle","Hexagon","Three-point rectangle"].includes(drawing.shape))
+                continue;
+            const name = sketchDrawingName(drawing,drawings.indexOf(drawing));
+            for (let edge = 0; edge < drawing.outline.length-(drawing.open ? 1 : 0); edge++) {
+                axes.push(new Option(`${name} · Edge ${edge+1}`,String(sketchMirrorAxes.length)));
+                sketchMirrorAxes.push({ Drawing:drawing.key,Edge:edge });
+            }
+        }
+        sketchCopyFields.Axis.replaceChildren(...axes);
+        const axis = sketchMirrorAxes.findIndex(item => JSON.stringify(item) === JSON.stringify(rule?.Axis));
+        sketchCopyFields.Axis.value = String(Math.max(0,axis));
+        sketchCopyFields.Type.value = rule?.Type === "Circular" ? "Circular" : "Linear";
+        sketchCopyFields.Count.value = rule ? drawings.filter(drawing => drawing.instance?.Group === rule.Group).length : 2;
+        for (const [name,value,label] of [["X",rule?.Step?.[0] ?? 25,"Step X"],["Y",rule?.Step?.[1] ?? 0,"Step Y"],
+            ["CenterX",rule?.Center?.[0] ?? 0,"Center X"],["CenterY",rule?.Center?.[1] ?? 0,"Center Y"]]) {
+            const input = sketchCopyFields[name];
+            writeLength(input,value);
+            input.previousElementSibling.textContent = `${label} (${units})`;
+        }
+        sketchCopyFields.Angle.value = rule?.Angle ?? 90;
+        syncSketchCopyForm();
+        sketchCopyDialog.showModal();
+        previewSketchMirror();
+    }
+    for (const mode of ["Mirror","Pattern"]) byId("sketch-"+mode.toLowerCase()).onclick = event => {
+        event.currentTarget.closest("details").open = false;
+        openSketchCopy(mode);
+    };
+    byId("sketch-copy-cancel").onclick = () => sketchCopyDialog.close();
+    sketchCopyFields.Type.onchange = syncSketchCopyForm;
+    sketchCopyFields.Axis.onchange = previewSketchMirror;
+    sketchCopyDialog.addEventListener("close",previewSketchMirror);
+    sketchCopyForm.onsubmit = event => {
+        event.preventDefault();
+        try {
+            const before = allDrawings();
+            const Source = sketchCopyFields.Source.value;
+            const source = before.find(drawing => !drawing.instance && drawing.key === Source);
+            if (!source) throw new Error("Choose an original drawing.");
+            const Type = sketchCopyMode === "Mirror" ? "Mirror" : sketchCopyFields.Type.value;
+            const count = Type === "Mirror" ? 1 : sketchCopyFields.Count.valueAsNumber;
+            const Group = sketchCopyEdit?.Group ?? crypto.randomUUID();
+            const previous = before.filter(drawing => drawing.instance?.Group === Group);
+            if (!Number.isInteger(count) || count < 1 || before.length-previous.length+count > 64)
+                throw new Error("Choose a copy count that keeps the sketch within 64 drawings.");
+            const rule = { Type,Source,Group };
+            if (Type === "Mirror") {
+                rule.Axis = sketchMirrorAxes[Number(sketchCopyFields.Axis.value)];
+                if (!rule.Axis) throw new Error("Choose a mirror line.");
+            } else if (Type === "Linear") {
+                rule.Step = [readLength(sketchCopyFields.X),readLength(sketchCopyFields.Y)];
+                if (!rule.Step.every(Number.isFinite) || Math.hypot(...rule.Step) < 1e-7)
+                    throw new Error("Enter a nonzero X or Y step.");
+            } else {
+                rule.Center = [readLength(sketchCopyFields.CenterX),readLength(sketchCopyFields.CenterY)];
+                rule.Angle = sketchCopyFields.Angle.valueAsNumber;
+                const angles = new Set([0]);
+                if (!rule.Center.every(Number.isFinite) || !Number.isFinite(rule.Angle))
+                    throw new Error("Enter a valid center and angle.");
+                for (let i = 1; i <= count; i++) {
+                    const angle = Math.round(((i*rule.Angle%360+360)%360)*1e6)%360000000;
+                    if (angles.has(angle)) throw new Error("Choose an angle that gives each copy a distinct position.");
+                    angles.add(angle);
+                }
+            }
+            const next = before.filter(drawing => drawing.instance?.Group !== Group);
+            const copies = Array.from({length:count},(_,i) => ({
+                ...(previous.find(drawing => drawing.instance.Index === i+1) ?? { key:crypto.randomUUID() }),
+                instance:{ ...rule,Index:i+1 }
+            }));
+            next.splice(previous.length ? before.indexOf(previous[0]) : next.length,0,...copies);
+            commitRelationEdit(before,regenerateLinkedDrawings(next),relations);
+            sketchCopyDialog.close();
+            status.textContent = linkedCopyName(Type) + " updated. Edit the original to reshape the linked copies.";
+        } catch (error) { byId("sketch-copy-error").textContent = error.message; }
+    };
+    function drawSketchCopyList() {
+        const groups = new Map();
+        for (const drawing of drawings) if (drawing.instance) {
+            const id = drawing.instance.Group;
+            if (!groups.has(id)) groups.set(id,[]);
+            groups.get(id).push(drawing);
+        }
+        sketchCopyList.hidden = !groups.size;
+        sketchCopyList.replaceChildren(...[...groups.values()].map(items => {
+            const { instance } = items[0], original = drawings.findIndex(drawing => drawing.key === instance.Source);
+            const row = document.createElement("li"), label = document.createElement("span");
+            label.textContent = `${linkedCopyName(instance.Type)} · ${items.length} ${items.length === 1 ? "copy" : "copies"} of drawing ${original+1}`;
+            row.append(label);
+            for (const [text,action] of [["Edit",() => openSketchCopy(instance.Type === "Mirror" ? "Mirror" : "Pattern",instance)],
+                ["Remove",() => {
+                    try {
+                        const before = allDrawings();
+                        commitRelationEdit(before,before.filter(drawing => drawing.instance?.Group !== instance.Group),relations);
+                        status.textContent = "Linked copies removed.";
+                    } catch (error) { status.textContent = error.message; }
+                }]]) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.textContent = text;
+                button.setAttribute("aria-label",text+" "+linkedCopyName(instance.Type));
+                button.onclick = action;
+                row.append(button);
+            }
+            return row;
+        }));
     }
     function showRelationHint() {
         const text = {
@@ -3002,6 +3220,7 @@ function startViewer() {
             }
         }
         for (const item of drawings) {
+            if (item.instance) continue;
             const drawing = relationEntity(item);
             const { points } = drawing;
             const straight = isSketchStraight(drawing);
@@ -3220,6 +3439,9 @@ function startViewer() {
     function replaceSketchDrawings(next, message) {
         if (next.length > 64) throw new Error("A sketch can contain up to 64 drawings.");
         const retained = new Set(next.map(drawing => drawing.key));
+        if (drawings.some(drawing => !retained.has(drawing.key) &&
+            (drawing.instance || isLinkedSource(drawing,drawings))))
+            throw new Error("Remove the linked copies before changing their source topology.");
         if (relations.some(relation => sketchRelationReferences(relation).some(ref => !retained.has(ref.Drawing))))
             throw new Error("Remove the affected sketch constraints before changing this outline.");
         topologyUndo.push(snapshot());
@@ -3577,6 +3799,16 @@ function startViewer() {
         }
         if (splineShape(shape.value) && points.length === 2) profile = points.slice(0,1);
         const open = openSketchTool(shape.value) || fixedShape && points.length < fixedShape;
+        if (drawings.some(drawing => drawing.instance)) {
+            const working = drawings.map((drawing,index) => index === activeDrawing ? { ...drawing,points,
+                outline:profile.map(([X,Y]) => ({X,Y})) } : drawing);
+            try {
+                regenerateLinkedDrawings(working).forEach((drawing,index) => {
+                    if (drawing.instance) drawings[index] = drawing;
+                });
+            } catch { /* Keep the last valid copies until the edited source has a usable outline. */ }
+        }
+        drawSketchCopyList();
         drawSketchDimensions(profile,open);
         outline.setAttribute("points", svgPoints(open ? [] : profile));
         if (open) preview.setAttribute("points", svgPoints(profile));
@@ -3587,14 +3819,15 @@ function startViewer() {
             if (index === activeDrawing) return;
             const element = document.createElementNS("http://www.w3.org/2000/svg", drawing.open ? "polyline" : "polygon");
             element.setAttribute("points",svgPoints(drawing.outline.map(({X,Y}) => [X,Y])));
+            element.classList.toggle("linked-copy",!!drawing.instance);
             drawingGroup.append(element);
-            addDrawingCenter(drawing.outline.map(({X,Y}) => [X,Y]),drawing.open,index);
+            if (!drawing.instance) addDrawingCenter(drawing.outline.map(({X,Y}) => [X,Y]),drawing.open,index);
         });
         paintRelationMarkers();
         drawRelationList();
         addDrawingCenter(profile,open,activeDrawing);
         drawingChoice.replaceChildren(...drawings.map((drawing,index) =>
-            new Option(`${index + 1}. ${drawing.shape}`,String(index))), new Option("New drawing","-1"));
+            new Option(sketchDrawingName(drawing,index),String(index))), new Option("New drawing","-1"));
         drawingChoice.value = String(activeDrawing);
         byId("add-sketch-drawing").disabled = !points.length;
         vertices.replaceChildren();
@@ -3631,7 +3864,8 @@ function startViewer() {
     function updateConstraintStatus() {
         constraintStatusFrame = 0;
         if (editor.hidden) return;
-        const indexed = drawings.map((drawing,index) => ({ drawing,index })).filter(entry => entry.index !== activeDrawing);
+        const indexed = drawings.map((drawing,index) => ({ drawing,index })).filter(entry =>
+            entry.index !== activeDrawing && !entry.drawing.instance);
         let analysis = null, label = "No sketch geometry";
         const count = shapePointCount() || (splineShape(shape.value) ? 4 : straightPath(shape.value) ? 2 : 3);
         const drawingInProgress = points.length && points.length < count;
@@ -3958,20 +4192,23 @@ function startViewer() {
         }
         return { entries,storedLoops };
     }
-    function updateProjectedSketch(part,upstream,moves) {
-        if (!part.SketchProjections?.length) return part;
-        const SketchProjections = projectReferences(part.SketchProjections,upstream,part,moves);
+    function rebuildLinkedSketchGeometry(part,upstream,moves) {
+        const hasCopies = part.SketchControls?.some(controls => controls?.Instance) ||
+            part.LoopSources?.some(source => source.Controls?.Instance);
+        if (!part.SketchProjections?.length && !hasCopies) return part;
+        const SketchProjections = part.SketchProjections?.length &&
+            projectReferences(part.SketchProjections,upstream,part,moves);
         const { entries } = restoreSketchEntries(part);
         const items = entries.map(entry => entry.drawing);
         const explicit = readSketchRelations(part.SketchRelations,items);
-        const pins = projectionPinRelations(items,SketchProjections);
+        const pins = projectionPinRelations(items,SketchProjections || []);
         const seeds = items.map(drawing => {
             const pin = pins.find(relation => relation.A.Drawing === drawing.key);
             if (!pin) return drawing;
             const delta = subtract(pin.Position,drawing.points[pin.A.Point]);
             return { ...drawing,points:drawing.points.map(point => point.map((value,i) => value+delta[i])) };
         });
-        const solved = resolveRelations(seeds,explicit,null,SketchProjections);
+        const solved = regenerateLinkedDrawings(resolveRelations(seeds,explicit,null,SketchProjections || []));
         const profiles = sketchProfiles(part).slice(), paths = (part.OpenPaths ?? []).slice();
         const controls = part.SketchControls?.slice() ?? [], sources = part.LoopSources?.slice() ?? [];
         for (const [i,drawing] of solved.entries()) {
@@ -3990,11 +4227,12 @@ function startViewer() {
                 .map(loop => [JSON.stringify(loop.signature),loop.points]));
             for (const { Profile,Signature } of part.LoopProfiles) {
                 const points = loops.get(JSON.stringify(Signature));
-                if (!points) throw new Error("A loop tied to projected geometry no longer closes.");
+                if (!points) throw new Error("A loop tied to projected geometry or linked copies no longer closes.");
                 profiles[Profile] = points.map(([X,Y]) => ({ X,Y }));
             }
         }
-        return { ...part,SketchProjections,Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
+        return { ...part,SketchProjections:SketchProjections || undefined,
+            Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
             OpenPaths:paths.length ? paths : undefined,SketchControls:controls.length ? controls : undefined,
             LoopSources:sources.length ? sources : undefined };
     }
@@ -4571,6 +4809,7 @@ function startViewer() {
     });
     document.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
+        if (sketchCopyDialog.open) return;
         const key = event.key.toLowerCase(), command = event.ctrlKey || event.metaKey;
         if (geometryDrag && (key === "escape" || command && key === "z")) {
             event.preventDefault();
