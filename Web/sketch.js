@@ -329,6 +329,176 @@ function sketchDegreesOfFreedom(drawings,relations) {
     return analyzeSketchFreedom(drawings,relations);
 }
 
+function sketchDragPosition(drawing,handle) {
+    const { shape,points } = drawing;
+    const curve = ["Circle","Three-point circle","Arc"].includes(shape);
+    if (curve && handle.vertex === 0 && shape !== "Arc") return sketchCurveCenter(points);
+    if (handle.anchor) {
+        const center = sketchCurveCenter(points);
+        const radiusPoint = points[shape === "Circle" ? 1 : 0];
+        const radius = Math.hypot(radiusPoint[0]-center[0],radiusPoint[1]-center[1]);
+        let angle = handle.anchor.angle;
+        if (shape === "Arc") {
+            const [start,sweep] = sketchArcAngles(points,center);
+            angle = start+sweep*handle.anchor.fraction;
+        }
+        return [center[0]+radius*Math.cos(angle),center[1]+radius*Math.sin(angle)];
+    }
+    const useControls = handle.vertex !== undefined && ["Arc","Ellipse","Slot"].includes(shape);
+    const outline = ["Polygon","Line","Open path"].includes(shape) || useControls ?
+        points : shapeProfile(shape,points);
+    if (handle.vertex !== undefined) return outline[handle.vertex];
+    const a = outline[handle.edge], b = outline[(handle.edge+1)%outline.length];
+    return a.map((value,i) => value+(b[i]-value)*handle.fraction);
+}
+
+function sketchArcAngles(points,center) {
+    const angular = ([x,y]) => Math.atan2(y-center[1],x-center[0]);
+    const start = angular(points[0]), turn = Math.PI*2;
+    const end = (angular(points[1])-start+turn)%turn;
+    const via = (angular(points[2])-start+turn)%turn;
+    return [start,via <= end ? end : end-turn];
+}
+
+function sketchDragAnchor(drawing,contact) {
+    if (!["Circle","Three-point circle","Arc"].includes(drawing.shape)) return null;
+    const center = sketchCurveCenter(drawing.points);
+    const angle = Math.atan2(contact[1]-center[1],contact[0]-center[0]);
+    if (drawing.shape !== "Arc") return { angle };
+    const [start,sweep] = sketchArcAngles(drawing.points,center);
+    const direction = Math.sign(sweep), turn = Math.PI*2;
+    const fraction = ((direction*(angle-start)+turn)%turn)/Math.abs(sweep);
+    return { fraction:Math.max(0,Math.min(1,fraction)) };
+}
+
+function projectSketchDrag(drawings,relations,key,handle,target,valid) {
+    const involved = new Set([key]);
+    for (let size = 0; size !== involved.size;) {
+        size = involved.size;
+        for (const relation of relations) {
+            const refs = sketchRelationReferences(relation);
+            if (refs.some(ref => involved.has(ref.Drawing))) for (const ref of refs) involved.add(ref.Drawing);
+        }
+    }
+    const scope = drawings.filter(drawing => involved.has(drawing.key)).map(drawing => ({
+        ...drawing,points:drawing.points.map(point => point.slice())
+    }));
+    const relevant = relations.filter(relation => involved.has(relation.A.Drawing));
+    const driver = scope.find(drawing => drawing.key === key);
+    const start = sketchDragPosition(driver,handle);
+    const move = target.map((value,i) => value-start[i]);
+    const controls = scope.flatMap(drawing => drawing.points);
+    const columns = new Map(controls.map((point,i) => [point,2*i]));
+    const rows = sketchConstraintRows(scope,relevant);
+    const tolerance = 1e-8;
+    const snapshot = () => controls.map(point => point.slice());
+    const restore = state => controls.forEach((point,i) => { [point[0],point[1]] = state[i]; });
+    const multiply = (a,b) => {
+        let sum = 0;
+        for (const [index,value] of a) sum += value*(b.get(index) ?? 0);
+        return sum;
+    };
+    function addScaled(a,b,scale) {
+        for (const [index,value] of b) {
+            const combined = (a.get(index) ?? 0)+value*scale;
+            if (Math.abs(combined) > 1e-10) a.set(index,combined);
+            else a.delete(index);
+        }
+    }
+    function gradient(points,value) {
+        const result = new Map();
+        for (const point of points) for (const axis of [0,1]) {
+            const derivative = constraintDerivative(point,axis,value);
+            if (!Number.isFinite(derivative)) throw new Error("Sketch drag is singular.");
+            if (Math.abs(derivative) > 1e-10) result.set(columns.get(point)+axis,derivative);
+        }
+        return result;
+    }
+    function linearize() {
+        const basis = [];
+        for (const { points,value } of rows) {
+            const vector = gradient(points,value);
+            let rhs = -value();
+            if (!Number.isFinite(rhs)) throw new Error("Sketch drag is singular.");
+            for (const normal of basis) {
+                const factor = multiply(vector,normal.vector);
+                if (!factor) continue;
+                addScaled(vector,normal.vector,-factor);
+                rhs -= factor*normal.rhs;
+            }
+            const norm = Math.sqrt(multiply(vector,vector));
+            if (norm < 1e-7) continue;
+            for (const [index,value] of vector) vector.set(index,value/norm);
+            basis.push({ vector,rhs:rhs/norm });
+        }
+        return basis;
+    }
+    function apply(vector,scale = 1) {
+        for (const [index,value] of vector) controls[Math.floor(index/2)][index%2] += value*scale;
+    }
+    function compatible() {
+        return rows.every(row => Math.abs(row.value()) <= tolerance);
+    }
+    function restoreConstraints() {
+        for (let pass = 0; pass < 8 && !compatible(); pass++) {
+            const step = new Map();
+            for (const { vector,rhs } of linearize()) addScaled(step,vector,rhs);
+            apply(step);
+        }
+        return compatible();
+    }
+    const originals = snapshot();
+    let accepted = originals, best = Math.hypot(...move);
+    const deadline = performance.now()+24;
+    // A free edge of a standalone straight segment translates as a unit.
+    if (!rows.length && handle.edge !== undefined && ["Line","Open path"].includes(driver.shape) && driver.points.length === 2) {
+        driver.points.forEach(point => move.forEach((value,i) => { point[i] += value; }));
+        if (valid(scope)) accepted = snapshot();
+    } else for (let iteration = 0; iteration < 12 && best > 1e-5; iteration++) {
+        if (iteration && performance.now() >= deadline) break;
+        const position = sketchDragPosition(driver,handle);
+        const normals = linearize();
+        const tangent = [0,1].map(axis => {
+            const vector = gradient(driver.points,() => sketchDragPosition(driver,handle)[axis]);
+            for (const normal of normals) addScaled(vector,normal.vector,-multiply(vector,normal.vector));
+            return vector;
+        });
+        const [x,y] = tangent;
+        const xx = multiply(x,x), yy = multiply(y,y), xy = multiply(x,y), trace = xx+yy;
+        if (trace < 1e-12) break;
+        const det = xx*yy-xy*xy, [dx,dy] = target.map((value,i) => value-position[i]);
+        const weights = det > trace*trace*1e-8 ? [(yy*dx-xy*dy)/det,(xx*dy-xy*dx)/det] :
+            [(xx*dx+xy*dy)/(trace*trace),(xy*dx+yy*dy)/(trace*trace)];
+        const step = new Map();
+        addScaled(step,x,weights[0]);
+        addScaled(step,y,weights[1]);
+        const magnitude = Math.sqrt(multiply(step,step));
+        if (magnitude < 1e-8) break;
+        let improved = false;
+        for (let scale = Math.min(1,12/magnitude), trial = 0; trial < 5; trial++, scale /= 2) {
+            restore(accepted);
+            apply(step,scale);
+            let next;
+            try {
+                if (!restoreConstraints()) continue;
+                next = sketchDragPosition(driver,handle);
+            } catch { continue; }
+            const distance = Math.hypot(next[0]-target[0],next[1]-target[1]);
+            if (!(distance < best-1e-7) || !valid(scope)) continue;
+            best = distance;
+            accepted = snapshot();
+            improved = true;
+            break;
+        }
+        restore(accepted);
+        if (!improved) break;
+    }
+    restore(accepted);
+    if (accepted === originals) return drawings;
+    const updates = new Map(scope.map(drawing => [drawing.key,drawing]));
+    return drawings.map(drawing => updates.get(drawing.key) ?? drawing);
+}
+
 function findSketchConflict(drawings,relations,attempted,accepts) {
     const connected = new Set(sketchRelationReferences(attempted).map(ref => ref.Drawing));
     for (let size = 0; size !== connected.size;) {
@@ -708,4 +878,5 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
 }
 
 if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,
-    analyzeSketchFreedom,sketchDegreesOfFreedom,findSketchConflict,stitchSketchPath,closedSketchLoops,trimSketchSegment};
+    analyzeSketchFreedom,sketchDegreesOfFreedom,sketchDragPosition,sketchDragAnchor,projectSketchDrag,
+    findSketchConflict,stitchSketchPath,closedSketchLoops,trimSketchSegment};
