@@ -598,7 +598,7 @@ function startViewer() {
         byId("hole-pattern").disabled = !solid || !part.Holes?.length;
         byId("undo").disabled = !editor.hidden || !undo.length;
         byId("redo").disabled = !editor.hidden || !redo.length;
-        save.disabled = !project.Parts.length && !project.FeatureHistory?.Steps.length;
+        save.disabled = !project.Parts.length && !project.FeatureHistory?.Steps.length && !project.Parameters?.length;
         renderFeatureHistory();
     }
     function loadScene(next) {
@@ -613,7 +613,8 @@ function startViewer() {
         redraw();
         return result;
     }
-    function changeParts(parts, nextSelection = selected, minimumVersion = 11, bed = project.Bed, history = null) {
+    function changeParts(parts, nextSelection = selected, minimumVersion = 11, bed = project.Bed, history = null,
+        Parameters = project.Parameters) {
         const before = project;
         try {
             if (parts !== project.Parts && !history) {
@@ -626,7 +627,7 @@ function startViewer() {
                 history = appendFeature(step);
             }
             loadScene({ ...project, Version: Math.max(minimumVersion, project.Version), Parts: parts, Bed: bed,
-                FeatureHistory:history ?? project.FeatureHistory });
+                FeatureHistory:history ?? project.FeatureHistory, Parameters });
         } catch (error) {
             status.textContent = error.message;
             return false;
@@ -664,8 +665,9 @@ function startViewer() {
         const history = project.FeatureHistory ?? { Schema:1,Base:project.Parts,Steps:[] };
         return { ...history,Steps:[...history.Steps,step] };
     }
-    function replayFeatureHistory(history) {
-        let parts = history.Base.slice();
+    function replayFeatureHistory(history,parameterReplay) {
+        const base = parameterReplay ? rebuildParameterSnapshot(history.Base,parameterReplay.values) : history.Base;
+        let parts = base.slice();
         const moves = new Map();
         const trackMove = (step,sign) => {
             if (step.Type !== "move") return;
@@ -677,9 +679,11 @@ function startViewer() {
         for (const step of history.Steps) trackMove(step,1);
         for (const [index,step] of history.Steps.entries()) {
             trackMove(step,-1);
-            try { parts = applyHistoryFeature(parts,step,moves); }
+            try { parts = applyHistoryFeature(parts,step,moves,parameterReplay); }
             catch (error) { throw new Error(`Step ${index+1} (${step.Label}) failed. ${error.message}`); }
         }
+        if (parameterReplay) parameterReplay.history = { ...history,Base:base,
+            Steps:history.Steps.map(step => parameterReplay.steps.get(step) ?? step) };
         return parts;
     }
     function featureIndex(parts,id) {
@@ -687,16 +691,26 @@ function startViewer() {
         if (index < 0) throw new Error("A required sketch or body is missing.");
         return index;
     }
-    function applyHistoryFeature(parts,step,moves) {
+    function applyHistoryFeature(parts,step,moves,parameterReplay) {
         const { Args:args,Type:type } = step;
         if (type === "capture") {
             if (featureFingerprint(parts) !== step.Input)
                 throw new Error("This captured operation can't rebuild after an upstream change.");
             const records = new Map([...parts,...step.Changes].map(part => [part.WebFeatureId,part]));
-            return step.Order.map(id => {
+            const captured = step.Order.map(id => {
                 if (!records.has(id)) throw new Error("A captured result is missing.");
                 return records.get(id);
             });
+            if (!parameterReplay) return captured;
+            const changed = new Set(step.Changes.map(part => part.WebFeatureId));
+            const rebuilt = rebuildParameterSnapshot(captured,parameterReplay.values,moves,changed);
+            rebuilt.forEach((part,i) => { if (part !== captured[i]) changed.add(part.WebFeatureId); });
+            const updated = new Map(rebuilt.map(part => [part.WebFeatureId,part]));
+            const Changes = step.Changes.map(part => updated.get(part.WebFeatureId) ?? part);
+            const recorded = new Set(Changes.map(part => part.WebFeatureId));
+            for (const part of rebuilt) if (changed.has(part.WebFeatureId) && !recorded.has(part.WebFeatureId)) Changes.push(part);
+            parameterReplay.steps.set(step,{ ...step,Changes });
+            return rebuilt;
         }
         if (type === "primitive") {
             const { Kind,Width,Depth,Height } = args.Part;
@@ -713,7 +727,12 @@ function startViewer() {
                 const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
                 sketch = { ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z };
             }
-            return [...parts,rebuildLinkedSketchGeometry(sketch,parts,moves)];
+            const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values);
+            if (parameterReplay && rebuilt.SketchRelations !== args.Part.SketchRelations) {
+                const { X,Y,Z } = args.Part;
+                parameterReplay.steps.set(step,{ ...step,Args:{ ...args,Part:{ ...rebuilt,X,Y,Z } } });
+            }
+            return [...parts,rebuilt];
         }
         if (type === "extrude") {
             let result = [...parts];
@@ -3510,17 +3529,44 @@ function startViewer() {
         dimensionEdit = { existing,definition,measured };
         byId("sketch-dimension-title").textContent = Kind;
         byId("sketch-dimension-unit").textContent = `Value (${Kind === "Angle" ? "°" : units})`;
-        dimensionValue.value = Number((Kind === "Angle" ? value : value/unitScale()).toPrecision(12));
+        dimensionValue.value = existing?.Kind === Kind && existing.Formula ?
+            existing.Formula : Number((Kind === "Angle" ? value : value/unitScale()).toPrecision(12));
         dimensionReference.checked = existing?.Reference === true;
         dimensionValue.disabled = dimensionReference.checked;
         dimensionError.hidden = true;
+        updateSketchFormulaResult();
         dimensionDialog.showModal();
         if (!dimensionValue.disabled) {
             dimensionValue.focus();
             dimensionValue.select();
         }
     }
-    dimensionReference.onchange = () => { dimensionValue.disabled = dimensionReference.checked; };
+    function readDimensionExpression() {
+        const { existing,definition:{ Kind } } = dimensionEdit;
+        const source = dimensionValue.value.trim();
+        const inputUnits = existing?.Kind === Kind && existing.Formula === source ? existing.FormulaUnits : units;
+        const Value = sketchFormulaDimension(source,Kind,inputUnits,evaluateSketchParameters(project.Parameters ?? []));
+        const number = source.replace(/^[+-]/,"");
+        const Formula = sketchNumberToken.exec(number)?.[0] === number ? undefined : source;
+        return { Value,Formula,FormulaUnits:Formula ? inputUnits : undefined };
+    }
+    function updateSketchFormulaResult() {
+        const output = byId("sketch-formula-result");
+        output.textContent = "";
+        if (dimensionReference.checked || !dimensionValue.value.trim()) return;
+        try {
+            const { Value,Formula } = readDimensionExpression();
+            if (Formula) output.textContent = "Result " + dimensionCaption({ Kind:dimensionEdit.definition.Kind,Value });
+        } catch { /* Display formula errors when the user applies the dimension. */ }
+    }
+    dimensionValue.oninput = () => {
+        dimensionError.hidden = true;
+        updateSketchFormulaResult();
+    };
+    dimensionReference.onchange = () => {
+        dimensionValue.disabled = dimensionReference.checked;
+        updateSketchFormulaResult();
+    };
     byId("sketch-dimension-cancel").onclick = () => dimensionDialog.close();
     dimensionDialog.onclose = () => {
         dimensionEdit = null;
@@ -3535,12 +3581,11 @@ function startViewer() {
         const { existing,definition,measured } = dimensionEdit;
         const { Kind,A,B } = definition;
         const Reference = dimensionReference.checked;
-        const Value = Reference ? Math.abs(measured) : Kind === "Angle" ? dimensionValue.valueAsNumber : readLength(dimensionValue);
-        const max = Kind === "Angle" ? 180 : 10000;
         dimensionError.hidden = true;
-        if (!Number.isFinite(Value) || Value < 0 || Value > max || !Reference && Kind !== "Angle" && Value <= 0) {
-            dimensionError.textContent = Kind === "Angle" ? "Enter an angle between 0° and 180°." :
-                `Enter a positive dimension up to ${shownLength(max)} ${units}.`;
+        let dimension;
+        try { dimension = Reference ? { Value:Math.abs(measured) } : readDimensionExpression(); }
+        catch (error) {
+            dimensionError.textContent = error.message;
             dimensionError.hidden = false;
             return;
         }
@@ -3549,7 +3594,7 @@ function startViewer() {
             dimensionError.hidden = false;
             return;
         }
-        const relation = { Kind,A,B,Value,Reference:Reference || undefined,
+        const relation = { Kind,A,B,...dimension,Reference:Reference || undefined,
             Sense:Kind === "Angle" ? definition.Sense ?? (measured < 0 ? -1 : 1) : undefined };
         const base = relations.filter(item => item !== existing);
         const next = existing ? relations.map(item => item === existing ? relation : item) : [...relations,relation];
@@ -3597,13 +3642,14 @@ function startViewer() {
             });
         } catch { return null; }
     }
-    function solveDrivingDimension(candidates,relations,relation,existing) {
+    function solveDrivingDimension(candidates,relations,relation,existing,refs = sketchProjections) {
+        const resolve = (items,pin) => resolveRelations(items,relations,pin,refs);
         const { Kind,A,B,Value,Sense } = relation;
         const moving = candidates.find(item => item.key === (B ?? A).Drawing);
         if (moving.shape === "Arc" && ["Radius","Diameter"].includes(Kind)) {
             const seed = resizeTangentFillet(candidates,moving,Kind === "Diameter" ? Value/2 : Value,existing);
             if (seed) {
-                try { return resolveRelations(seed,relations); }
+                try { return resolve(seed); }
                 catch { /* Other constraints may need a different solution. */ }
             }
         }
@@ -3630,10 +3676,10 @@ function startViewer() {
         const pin = Kind === "Length" ? { drawing:A.Drawing,point:hasGeneratedDimensionEdges(moving) ? 0 : A.Edge } :
             B && A.Drawing !== B.Drawing ? { drawing:A.Drawing } : null;
         if (pin) {
-            try { return resolveRelations(seed,relations,pin); }
+            try { return resolve(seed,pin); }
             catch { /* Allow other geometry to move if the preferred anchor is overconstrained. */ }
         }
-        return resolveRelations(seed,relations);
+        return resolve(seed);
     }
     function applySketchRelation(event) {
         const hit = relationAt(event);
@@ -5392,7 +5438,9 @@ function startViewer() {
             label.setAttribute("role","button");
             label.setAttribute("tabindex",0);
             label.textContent = dimensionCaption(relation,relation.Reference ? Math.abs(measured) : relation.Value);
-            label.setAttribute("aria-label",`Edit ${Kind.toLowerCase()} dimension ${label.textContent}`);
+            if (relation.Formula) label.dataset.formula = relation.Formula;
+            label.setAttribute("aria-label",`Edit ${Kind.toLowerCase()} dimension ${label.textContent}`+
+                (relation.Formula ? `, formula ${relation.Formula}` : ""));
             label.onpointerdown = event => {
                 if (event.button !== 0 || sketchSelectionMode || panEnabled || spaceHeld ||
                     sketchModify && sketchModify !== "dimension") return;
@@ -5589,6 +5637,8 @@ function startViewer() {
                 `M ${110+a.X} ${110-a.Y} L ${110+b.X} ${110-b.Y}`).join(" "));
         }
         editor.hidden = !active;
+        byId("project-parameters").disabled = active;
+        byId("project-parameters").title = active ? "Finish Sketch to edit project parameters." : "Edit project parameters";
         showProfileInspector(false);
         resetPlacement();
         inlineDimension.hidden = true;
@@ -5697,24 +5747,229 @@ function startViewer() {
         return { Outline:drawing.outline, Controls:saveSketchControls(drawing), Locks:drawing.locks ?? undefined,
             Constraints:drawing.rules.length ? drawing.rules : undefined };
     }
-    function rebuildLinkedSketchGeometry(part,upstream,moves) {
+    function evaluatePartDimensions(part,values) {
+        const original = part.SketchRelations;
+        if (!values || !original?.some(relation => relation && !relation.Reference && relation.Formula !== undefined)) return original;
+        let changed = false;
+        const evaluated = original.map(relation => {
+            if (!relation || relation.Reference || relation.Formula === undefined) return relation;
+            try {
+                const Value = sketchFormulaDimension(relation.Formula,relation.Kind,relation.FormulaUnits,values);
+                if (Math.abs(Value-relation.Value) <= 1e-9) return relation;
+                changed = true;
+                return { ...relation,Value };
+            } catch (error) {
+                throw new Error(`${part.Name} · ${relation.Kind}: ${error.message}`);
+            }
+        });
+        return changed ? evaluated : original;
+    }
+    function rebuildParameterSnapshot(parts,values,moves,eligible) {
+        const rebuilt = parts.slice(), resolved = new Set(), resolving = new Set();
+        const sourceIndex = part => part.SketchId ? rebuilt.findIndex(item =>
+            item.Kind === "Sketch" && item.SketchId === part.SketchId) : -1;
+        function update(i) {
+            if (i < 0 || resolved.has(i)) return;
+            if (resolving.has(i)) throw new Error("The parameter change encounters a circular sketch dependency.");
+            resolving.add(i);
+            const part = rebuilt[i];
+            if (part.Kind === "Sketch" && (!eligible || eligible.has(part.WebFeatureId))) {
+                let changed = evaluatePartDimensions(part,values) !== part.SketchRelations;
+                for (const ref of part.SketchProjections ?? []) {
+                    const target = rebuilt.findIndex(item => item.WebFeatureId === ref.Target);
+                    update(target);
+                    if (target >= 0 && rebuilt[target] !== parts[target]) changed = true;
+                }
+                if (changed) rebuilt[i] = rebuildLinkedSketchGeometry(part,rebuilt,moves,values);
+            } else if (part.Kind === "Extrusion" || part.Kind === "Mesh") {
+                const index = sourceIndex(part);
+                update(index);
+                if (index >= 0 && rebuilt[index] !== parts[index]) {
+                    const profile = part.SketchProfileIndex ?? 0, source = rebuilt[index];
+                    if (part.Kind !== "Extrusion" || source.SketchRegions?.[profile]?.Holes?.length ||
+                        !isSketchRegion(source,profile))
+                        throw new Error(`${part.Name} needs a recorded extrusion step to rebuild this profile.`);
+                    rebuilt[i] = { ...part,Profile:sketchProfiles(source)[profile] };
+                }
+            }
+            resolving.delete(i);
+            resolved.add(i);
+        }
+        for (let i = 0; i < parts.length; i++) update(i);
+        return rebuilt;
+    }
+    const parametersDialog = byId("parameters-dialog"), parametersRows = byId("parameters-rows");
+    const parametersSummary = byId("parameters-summary"), parametersError = byId("parameters-error");
+    const parametersChanges = byId("parameters-changes"), parametersApply = byId("parameters-apply");
+    let parameterPreview = null;
+    makePopupDraggable(parametersDialog);
+    function invalidateParameterPreview() {
+        parameterPreview = null;
+        parametersApply.disabled = true;
+        parametersError.hidden = parametersChanges.hidden = true;
+        parametersSummary.textContent = "Preview changes before applying.";
+        for (const row of parametersRows.children) row.querySelector("output").textContent = "";
+    }
+    function parameterRow({ Name = "",Formula = "" } = {}) {
+        const row = document.createElement("div");
+        row.className = "parameter-row";
+        for (const [text,value,placeholder,maxLength] of [["Name",Name,"wall",48],["Formula",Formula,"2 mm",256]]) {
+            const label = document.createElement("label"), input = document.createElement("input");
+            input.name = text;
+            input.value = value;
+            input.placeholder = placeholder;
+            input.maxLength = maxLength;
+            input.spellcheck = false;
+            input.required = true;
+            label.append(text,input);
+            row.append(label);
+        }
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "Remove";
+        remove.onclick = () => {
+            row.remove();
+            invalidateParameterPreview();
+            byId("parameter-add").disabled = false;
+        };
+        row.append(document.createElement("output"),remove);
+        parametersRows.append(row);
+        byId("parameter-add").disabled = parametersRows.childElementCount >= 64;
+        return row;
+    }
+    byId("project-parameters").onclick = () => {
+        if (!editor.hidden) return;
+        parametersRows.replaceChildren();
+        byId("parameter-add").disabled = false;
+        for (const parameter of project.Parameters ?? []) parameterRow(parameter);
+        invalidateParameterPreview();
+        parametersDialog.showModal();
+    };
+    byId("parameter-add").onclick = () => {
+        invalidateParameterPreview();
+        parameterRow().querySelector("input").focus();
+    };
+    byId("parameters-cancel").onclick = () => parametersDialog.close();
+    parametersDialog.onclose = invalidateParameterPreview;
+    parametersRows.oninput = invalidateParameterPreview;
+    function formatParameter({ value,kind }) {
+        return kind === "length" ? shownLength(value)+" "+units :
+            Number(value.toPrecision(9))+(kind === "angle" ? "°" : "");
+    }
+    function previewParameterChanges(records,values) {
+        const priorHistory = project.FeatureHistory;
+        const sources = new Set([...project.Parts,...(priorHistory?.Base ?? [])]);
+        for (const step of priorHistory?.Steps ?? []) {
+            if (step.Type === "sketch") sources.add(step.Args.Part);
+            else if (step.Type === "capture") step.Changes.forEach(part => sources.add(part));
+        }
+        let changed = false;
+        for (const part of sources) if (evaluatePartDimensions(part,values) !== part.SketchRelations) changed = true;
+        if (!changed) return { records,parts:project.Parts,history:priorHistory };
+        if (!priorHistory) {
+            const parts = rebuildParameterSnapshot(project.Parts,values);
+            return { records,parts,history:{ Schema:1,Base:parts,Steps:[] } };
+        }
+        const replay = { values,steps:new Map() };
+        const parts = replayFeatureHistory(priorHistory,replay);
+        return { records,parts,history:replay.history };
+    }
+    byId("parameters-form").onsubmit = event => {
+        event.preventDefault();
+        invalidateParameterPreview();
+        try {
+            const rows = [...parametersRows.children];
+            const records = rows.map(row => ({
+                Name:row.querySelector('[name="Name"]').value.trim(),Formula:row.querySelector('[name="Formula"]').value.trim()
+            }));
+            const values = evaluateSketchParameters(records);
+            rows.forEach((row,i) => { row.querySelector("output").textContent = formatParameter(values.get(records[i].Name)); });
+            const preview = previewParameterChanges(records,values);
+            const before = new Map(project.Parts.map(part => [part.WebFeatureId,part]));
+            const changes = [];
+            let dimensions = 0, bodies = 0;
+            for (const part of preview.parts) {
+                const prior = before.get(part.WebFeatureId);
+                if (part === prior) continue;
+                if (part.Kind === "Sketch") {
+                    part.SketchRelations?.forEach((item,i) => {
+                        const original = prior?.SketchRelations?.[i];
+                        if (item.Formula && original && Math.abs(item.Value-original.Value) > 1e-9) {
+                            dimensions++;
+                            changes.push(`${part.Name} · ${item.Kind} · ${dimensionCaption(original)} → ${dimensionCaption(item)}`);
+                        }
+                    });
+                } else if (!prior || featureFingerprint([part]) !== featureFingerprint([prior])) {
+                    bodies++;
+                    changes.push(`${part.Name} · ${prior ? "Rebuilt" : "Added"}`);
+                }
+            }
+            const remaining = new Set(preview.parts.map(part => part.WebFeatureId));
+            for (const part of project.Parts) if (part.Kind !== "Sketch" && !remaining.has(part.WebFeatureId)) {
+                bodies++;
+                changes.push(`${part.Name} · Removed by rebuild`);
+            }
+            parametersChanges.replaceChildren(...changes.slice(0,100).map(change => {
+                const item = document.createElement("li");
+                item.textContent = change;
+                return item;
+            }));
+            parametersChanges.hidden = !changes.length;
+            parametersSummary.textContent = dimensions || bodies ?
+                `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update.` :
+                "No geometry changes.";
+            parameterPreview = { ...preview,project };
+            parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !dimensions && !bodies;
+        } catch (error) {
+            parametersError.textContent = error.message;
+            parametersError.hidden = false;
+        }
+    };
+    parametersApply.onclick = () => {
+        if (!parameterPreview || parameterPreview.project !== project) { invalidateParameterPreview(); return; }
+        const { records,parts,history } = parameterPreview, target = project.Parts[selected]?.WebFeatureId;
+        const rebuilt = parts !== project.Parts;
+        if (!changeParts(parts,parts.findIndex(part => part.WebFeatureId === target),project.Version,project.Bed,
+            history,records)) {
+            parametersError.textContent = status.textContent;
+            parametersError.hidden = false;
+            return;
+        }
+        parametersDialog.close();
+        status.textContent = rebuilt ? "Project parameters saved and dependent geometry rebuilt." : "Project parameters saved.";
+    };
+    function rebuildLinkedSketchGeometry(part,upstream,moves,values) {
         const hasCopies = part.SketchControls?.some(controls => controls?.Instance) ||
             part.LoopSources?.some(source => source.Controls?.Instance) ||
             part.ConstructionGeometry?.some(guide => guide.Controls?.Instance);
-        if (!part.SketchProjections?.length && !hasCopies) return part;
+        const SketchRelations = evaluatePartDimensions(part,values);
+        const dimensionChanged = SketchRelations !== part.SketchRelations;
+        if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged) return part;
         const SketchProjections = part.SketchProjections?.length &&
             projectReferences(part.SketchProjections,upstream,part,moves);
         const { entries } = restoreSketchEntries(part);
         const items = entries.map(entry => entry.drawing);
-        const explicit = readSketchRelations(part.SketchRelations,items);
+        const explicit = readSketchRelations(SketchRelations,items);
+        if (dimensionChanged && SketchRelations.some(relation => relation?.Formula && !explicit.includes(relation)))
+            throw new Error("A formula-driven dimension references geometry that is missing.");
         const pins = projectionPinRelations(items,SketchProjections || []);
-        const seeds = items.map(drawing => {
+        let seeds = items.map(drawing => {
             const pin = pins.find(relation => relation.A.Drawing === drawing.key);
             if (!pin) return drawing;
             const delta = subtract(pin.Position,drawing.points[pin.A.Point]);
             return { ...drawing,points:drawing.points.map(point => point.map((value,i) => value+delta[i])) };
         });
-        const solved = regenerateLinkedDrawings(resolveRelations(seeds,explicit,null,SketchProjections || []));
+        const changedDimensions = dimensionChanged ? SketchRelations.filter((item,i) =>
+            item !== part.SketchRelations[i]) : [];
+        for (const relation of changedDimensions.length > 1 ? changedDimensions : []) {
+            if (!["Radius","Diameter"].includes(relation.Kind)) continue;
+            const arc = seeds.find(item => item.key === relation.A.Drawing && item.shape === "Arc");
+            if (arc) seeds = resizeTangentFillet(seeds,arc,relation.Value/(relation.Kind === "Diameter" ? 2 : 1),explicit) ?? seeds;
+        }
+        const single = changedDimensions.length === 1 ? changedDimensions[0] : null;
+        const solved = regenerateLinkedDrawings(single ?
+            solveDrivingDimension(seeds,explicit,single,explicit.filter(item => item !== single),SketchProjections || []) :
+            resolveRelations(seeds,explicit,null,SketchProjections || []));
         const profiles = sketchProfiles(part).slice(), paths = (part.OpenPaths ?? []).slice();
         const controls = part.SketchControls?.slice() ?? [], sources = part.LoopSources?.slice() ?? [];
         const guides = part.ConstructionGeometry?.slice() ?? [];
@@ -5738,11 +5993,11 @@ function startViewer() {
                 .map(loop => [JSON.stringify(loop.signature),loop.points]));
             for (const { Profile,Signature } of part.LoopProfiles) {
                 const points = loops.get(JSON.stringify(Signature));
-                if (!points) throw new Error("A loop tied to projected geometry or linked copies no longer closes.");
+                if (!points) throw new Error("A dependent sketch loop no longer closes.");
                 profiles[Profile] = points.map(([X,Y]) => ({ X,Y }));
             }
         }
-        return { ...part,SketchProjections:SketchProjections || undefined,
+        return { ...part,SketchRelations,SketchProjections:SketchProjections || undefined,
             Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
             OpenPaths:paths.length ? paths : undefined,SketchControls:controls.length ? controls : undefined,
             SketchRegions:part.SketchRegions ? sketchNestedRegions(profiles) : undefined,
@@ -6349,7 +6604,7 @@ function startViewer() {
     });
     document.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing) return;
-        if (sketchCopyDialog.open || dimensionDialog.open) return;
+        if (sketchCopyDialog.open || dimensionDialog.open || byId("parameters-dialog").open) return;
         const key = event.key.toLowerCase(), command = event.ctrlKey || event.metaKey;
         if (geometryDrag && (key === "escape" || command && key === "z")) {
             event.preventDefault();
