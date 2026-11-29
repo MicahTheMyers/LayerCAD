@@ -1,5 +1,113 @@
 "use strict";
 
+const sketchExpressionUnits = new Map([
+    ["mm",[1,"length"]],["cm",[10,"length"]],["m",[1000,"length"]],["in",[25.4,"length"]],
+    ["deg",[1,"angle"]],["°",[1,"angle"]],["rad",[180/Math.PI,"angle"]]
+]);
+const sketchNumberToken = /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
+const sketchIdentifier = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/;
+
+function evaluateSketchExpression(source,lookup) {
+    if (typeof source !== "string" || !source.trim() || source.length > 256)
+        throw new Error("Enter a formula of 1–256 characters.");
+    const tokens = [];
+    let rest = source.trim().replace(/^=\s*/,"");
+    while (rest) {
+        const token = rest.match(sketchNumberToken)?.[0] ??
+            rest.match(/^[A-Za-z_][A-Za-z0-9_]*|^[()+*/°-]/)?.[0];
+        if (!token) throw new Error(`Unexpected character “${rest[0]}”.`);
+        tokens.push(token);
+        rest = rest.slice(token.length).trimStart();
+    }
+    let index = 0;
+    function operand() {
+        const token = tokens[index++];
+        if (token === "+" || token === "-") {
+            const item = operand();
+            return { ...item,value:token === "-" ? -item.value : item.value };
+        }
+        if (token === "(") {
+            const item = expression(0);
+            if (tokens[index++] !== ")") throw new Error("Close the parentheses in this formula.");
+            return item;
+        }
+        if (token && sketchNumberToken.test(token)) {
+            const unit = sketchExpressionUnits.get(tokens[index]);
+            if (unit) index++;
+            return { value:Number(token)*(unit?.[0] ?? 1),kind:unit?.[1] ?? "scalar" };
+        }
+        if (token && sketchIdentifier.test(token) && !sketchExpressionUnits.has(token)) return lookup(token);
+        throw new Error("Enter a number, parameter name, or parenthesized formula.");
+    }
+    const precedence = { "+":1,"-":1,"*":2,"/":2 };
+    function expression(minimum) {
+        let left = operand();
+        while ((precedence[tokens[index]] ?? -1) >= minimum) {
+            const operator = tokens[index++], right = expression(precedence[operator]+1);
+            if (operator === "+" || operator === "-") {
+                if (left.kind !== right.kind) throw new Error("Addition and subtraction require matching units.");
+                left = { kind:left.kind,value:left.value+(operator === "+" ? right.value : -right.value) };
+            } else if (operator === "*") {
+                if (left.kind !== "scalar" && right.kind !== "scalar")
+                    throw new Error("Multiply a dimension by a unitless value.");
+                left = { kind:left.kind === "scalar" ? right.kind : left.kind,value:left.value*right.value };
+            } else {
+                if (right.value === 0) throw new Error("Division by zero.");
+                if (right.kind !== "scalar" && left.kind !== right.kind)
+                    throw new Error("Divide by a unitless value or by a value with matching units.");
+                left = { kind:right.kind === "scalar" ? left.kind : "scalar",value:left.value/right.value };
+            }
+            if (!Number.isFinite(left.value)) throw new Error("This formula gives a non-finite value.");
+        }
+        return left;
+    }
+    const result = expression(0);
+    if (index !== tokens.length) throw new Error("Use an operator between values.");
+    if (!Number.isFinite(result.value)) throw new Error("This formula gives a non-finite value.");
+    return result;
+}
+
+function evaluateSketchParameters(parameters = []) {
+    if (!Array.isArray(parameters) || parameters.length > 64) throw new Error("A project can contain up to 64 named parameters.");
+    const definitions = new Map(), values = new Map(), visiting = new Set();
+    for (const parameter of parameters) {
+        const { Name,Formula } = parameter ?? {};
+        if (sketchExpressionUnits.has(Name)) throw new Error(`“${Name}” is reserved for a unit.`);
+        if (!sketchIdentifier.test(Name ?? ""))
+            throw new Error("Use a parameter name with letters, numbers, and underscores, starting with a letter or underscore.");
+        if (definitions.has(Name)) throw new Error(`Parameter “${Name}” is defined twice.`);
+        definitions.set(Name,Formula);
+    }
+    function resolve(name) {
+        if (values.has(name)) return values.get(name);
+        if (!definitions.has(name)) throw new Error(`Unknown parameter “${name}”.`);
+        if (visiting.has(name)) throw new Error(`Circular formula involving “${name}”.`);
+        visiting.add(name);
+        try {
+            const value = evaluateSketchExpression(definitions.get(name),resolve);
+            values.set(name,value);
+            return value;
+        } catch (error) { throw new Error(`${name}: ${error.message}`); }
+        finally { visiting.delete(name); }
+    }
+    for (const name of definitions.keys()) resolve(name);
+    return values;
+}
+
+function sketchFormulaDimension(formula,kind,units,parameters) {
+    const value = evaluateSketchExpression(formula,name => {
+        if (!parameters.has(name)) throw new Error(`Unknown parameter “${name}”.`);
+        return parameters.get(name);
+    });
+    const expected = kind === "Angle" ? "angle" : "length";
+    if (value.kind !== "scalar" && value.kind !== expected)
+        throw new Error(expected === "angle" ? "This dimension needs an angle." : "This dimension needs a length.");
+    const resolved = value.value*(value.kind === "scalar" && expected === "length" && units === "in" ? 25.4 : 1);
+    if (expected === "angle" ? resolved < 0 || resolved > 180 : resolved <= 0 || resolved > 10000)
+        throw new Error(expected === "angle" ? "Enter an angle from 0° to 180°." : "Enter a length greater than zero and at most 10,000 mm.");
+    return resolved;
+}
+
 function extrudeProfile(profile, height) {
     if (profile.length < 3 || !Number.isFinite(height) || height <= 0 || height > 10000)
         throw new Error("Place at least three points and enter a height between 0 and 10,000 mm.");
