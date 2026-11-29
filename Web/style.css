@@ -203,6 +203,21 @@ main { border: 0; }
 #sketch-relations { padding: 0; margin: 4px 0; list-style: none; }
 #sketch-relations li { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px; }
 #sketch-relations button { padding: 4px; }
+#sketch-mobility { pointer-events: none; }
+#sketch-mobility :is(.fixed-lines,.free-lines) { fill: none; stroke-width: 1.6; vector-effect: non-scaling-stroke; }
+#sketch-mobility .fixed-lines { stroke: #a9bccf; }
+#sketch-mobility .free-lines { stroke: #4bdcff; stroke-width: 2; stroke-dasharray: 5 3; }
+#sketch-mobility .fixed-points { fill: #a9bccf; stroke: #111c29; stroke-width: 1; vector-effect: non-scaling-stroke; }
+#sketch-mobility .free-points { fill: #4bdcff; stroke: #111c29; stroke-width: 1; vector-effect: non-scaling-stroke; }
+#sketch-mobility-key { display: flex; position: absolute; bottom: 12px; left: 12px; gap: 10px; padding: 5px 8px; background: #131f30; border-radius: 4px; pointer-events: none; }
+#sketch-mobility-key span { color: #a9bccf; }
+#sketch-mobility-key span:first-child { color: #4bdcff; }
+#sketch-mobility-key span::before { content: ""; display: inline-block; width: 13px; margin: 0 4px 3px 0; border-top: 2px solid currentColor; }
+#sketch-mobility-key span:first-child::before { border-top-style: dashed; }
+#sketch-relation-markers .conflict { stroke: #ff707e; stroke-width: 3; }
+#sketch-relation-markers .attempted { stroke: #ff9ca6; stroke-dasharray: 4 3; }
+#sketch-conflict-summary { color: #ffafba; margin: 1px 0; }
+#sketch-relations .conflict { color: #ffafba; background: #502936; border-radius: 4px; padding: 4px; }
 #sketch-constraint-status { display: block; margin-bottom: 6px; color: #c4d5e9; }
 #sketch-constraint-status[data-fully-constrained] { color: #89e2d0; }
 #inline-dimension { position: fixed; z-index: 10; width: 86px; padding: 4px; color: #eef6ff; background: #18273a; border: 1px solid #80bcfb; }
