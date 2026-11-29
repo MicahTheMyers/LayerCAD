@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-62">
+<link rel="stylesheet" href="style.css?v=workspace-63">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -61,7 +61,12 @@
       <button id="constraint-concentric" type="button" aria-pressed="false">Concentric</button>
       <button id="constraint-symmetry" type="button" aria-pressed="false">Symmetry</button>
       <button id="constraint-fix" type="button" aria-pressed="false">Fix Point</button>
-  </div></details></div><span>Modify</span></div><div class="ribbon-row"><button id="undo-point" class="ribbon-icon history-button" type="button" aria-label="Undo" title="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3"/></svg><span>Undo</span></button><button id="redo-point" class="ribbon-icon history-button" type="button" aria-label="Redo" title="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3" transform="translate(24 0) scale(-1 1)"/></svg><span>Redo</span></button></div><div class="sketch-actions">
+  </div></details></div><span>Modify</span></div>
+  <div class="ribbon-group"><div class="ribbon-row">
+    <button id="sketch-dimension" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Sketch Dimension" title="Sketch Dimension (D)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v16M21 4v16M4 12h16M8 8l-4 4 4 4m8-8 4 4-4 4"/></svg></button>
+    <select id="sketch-dimension-kind" aria-label="Dimension type" hidden><option>Auto</option><option>Distance</option><option>Length</option><option>Angle</option><option>Radius</option><option>Diameter</option></select>
+  </div><span>Dimension</span></div>
+  <div class="ribbon-row"><button id="undo-point" class="ribbon-icon history-button" type="button" aria-label="Undo" title="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3"/></svg><span>Undo</span></button><button id="redo-point" class="ribbon-icon history-button" type="button" aria-label="Redo" title="Redo" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" d="M10 4 4 10l6 6M4 10h10a6 6 0 0 1 6 6v3" transform="translate(24 0) scale(-1 1)"/></svg><span>Redo</span></button></div><div class="sketch-actions">
     <button id="cancel-sketch" type="button">Cancel sketch</button>
     <button id="finish-sketch" type="button">Finish sketch</button>
   </div><div class="ribbon-group"><details><summary>Sketch tools ▾</summary><div class="tool-popover">
@@ -162,6 +167,7 @@
       <g id="sketch-mobility" aria-hidden="true"><path class="fixed-lines"/><path class="free-lines"/><path class="fixed-points"/><path class="free-points"/></g>
       <g id="spline-handles" aria-hidden="true"><path class="guides"/><path class="fixed"/><path class="movable"/></g>
       <g id="sketch-dimensions"></g>
+      <g id="sketch-driving-dimensions"></g>
       <g id="drawing-centers"></g>
       <polyline id="sketch-modify-preview"/>
       <g id="sketch-relation-markers" aria-hidden="true"/>
@@ -199,6 +205,15 @@
   </div>
   <p id="status" role="status">Open a model or start a new sketch.</p>
 </main>
+<dialog id="sketch-dimension-dialog" aria-labelledby="sketch-dimension-title">
+  <form id="sketch-dimension-form">
+    <strong id="sketch-dimension-title" class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys"></strong>
+    <label><span id="sketch-dimension-unit"></span><input id="sketch-dimension-value" type="number" min="0" step="any" required></label>
+    <label class="dimension-reference"><input id="sketch-dimension-reference" type="checkbox"> Reference only</label>
+    <p id="sketch-dimension-error" role="alert" hidden></p>
+    <div class="history-actions"><button id="sketch-dimension-cancel" type="button">Cancel</button><button type="submit">Apply</button></div>
+  </form>
+</dialog>
 <dialog id="sketch-copy-dialog" aria-labelledby="sketch-copy-title">
   <form id="sketch-copy-form">
     <strong id="sketch-copy-title" class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys"></strong>
@@ -259,6 +274,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-18" defer></script><script src="viewer.js?v=workspace-62" defer></script>
+<script src="sketch.js?v=editor-19" defer></script><script src="viewer.js?v=workspace-63" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

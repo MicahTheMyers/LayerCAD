@@ -204,6 +204,14 @@ main { border: 0; }
 #sketch-dimensions path { stroke: #b7d4ee; stroke-width: .45; fill: none; pointer-events: none; }
 #sketch-dimensions text { fill: #e3efff; stroke: #101a28; stroke-width: .75; paint-order: stroke fill; cursor: text; }
 #sketch-dimensions text[data-locked] { fill: #89e2d0; }
+#sketch-driving-dimensions path { stroke: #a4d3f4; stroke-width: 1.2; vector-effect: non-scaling-stroke; fill: none; pointer-events: none; }
+#sketch-driving-dimensions text { fill: #9df5db; stroke: #101a28; stroke-width: .9; paint-order: stroke fill; cursor: pointer; }
+#sketch-driving-dimensions .reference text { fill: #bbcad8; }
+#sketch-driving-dimensions .reference path { stroke-dasharray: 3 2; }
+#sketch-driving-dimensions .conflict :is(path,text) { fill: #ffc1bb; }
+#sketch-driving-dimensions .conflict path { fill: none; stroke: #ff827c; }
+.sketch-select-mode #sketch-driving-dimensions { pointer-events: none; }
+#sketch-dimension-kind { color: inherit; background: #172435; border: 1px solid #526981; border-radius: 4px; padding: 5px; }
 #sketch-relation-markers { pointer-events: none; }
 #sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
 #sketch-relation-markers .selected { stroke: #ffc282; stroke-width: 3; }
@@ -228,6 +236,13 @@ main { border: 0; }
 #sketch-copy-form label { display: grid; grid-template-columns: 1fr minmax(96px, 55%); align-items: center; gap: 8px; }
 #sketch-copy-form :is(input,select) { width: 100%; background: #101a29; border: 1px solid #526981; border-radius: 4px; color: inherit; padding: 4px; }
 #sketch-copy-error { margin: 0; color: #ffb2bf; }
+#sketch-dimension-dialog { width: min(300px,calc(100% - 24px)); border: 1px solid #3b5069; border-radius: 8px; background: #172435; color: #e5efff; padding: 12px; }
+#sketch-dimension-dialog::backdrop { background: #09101c45; }
+#sketch-dimension-form { display: grid; gap: 10px; }
+#sketch-dimension-form label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#sketch-dimension-form .dimension-reference { justify-content: flex-start; }
+#sketch-dimension-value { width: 45%; padding: 4px; background: #101a29; border: 1px solid #526981; border-radius: 4px; color: inherit; }
+#sketch-dimension-error { margin: 0; color: #ffb2bf; }
 #sketch-mobility { pointer-events: none; }
 #sketch-mobility :is(.fixed-lines,.free-lines) { fill: none; stroke-width: 1.6; vector-effect: non-scaling-stroke; }
 #sketch-mobility .fixed-lines { stroke: #a9bccf; }

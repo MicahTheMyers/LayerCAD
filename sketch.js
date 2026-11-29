@@ -68,6 +68,39 @@ function sketchCurveCenter([a,b,c]) {
 
 const sketchRelationReferences = ({ A,B,Axis }) => [A,B,Axis].filter(Boolean);
 
+const sketchDimensionKinds = ["Distance","Length","Angle","Radius","Diameter"];
+const isSketchDimension = ({ Kind }) => sketchDimensionKinds.includes(Kind);
+const hasGeneratedDimensionEdges = ({ shape }) => ["Hexagon","Three-point rectangle"].includes(shape);
+const sketchDimensionVertices = drawing => hasGeneratedDimensionEdges(drawing) ?
+    shapeProfile(drawing.shape,drawing.points) : drawing.points;
+const sketchScalarAngle = (u,v) => Math.atan2(u[0]*v[1]-u[1]*v[0],u[0]*v[0]+u[1]*v[1]);
+const sketchDelta = (a,b) => [b[0]-a[0],b[1]-a[1]];
+
+function sketchDimensionGeometry(drawings,{ Kind,A,B }) {
+    const first = drawings.get(A.Drawing), second = B && drawings.get(B.Drawing);
+    const edge = (drawing,{ Edge }) => {
+        const points = sketchDimensionVertices(drawing);
+        return [points[Edge],points[(Edge+1)%points.length]];
+    };
+    const edgeControls = (drawing,ref) => hasGeneratedDimensionEdges(drawing) ? drawing.points : edge(drawing,ref);
+    if (Kind === "Angle") {
+        const guides = () => [edge(first,A),edge(second,B)];
+        return { controls:[...edgeControls(first,A),...edgeControls(second,B)], guides, measure:() =>
+            sketchScalarAngle(...guides().map(pair => sketchDelta(...pair)))*180/Math.PI };
+    }
+    const radial = Kind === "Radius" || Kind === "Diameter";
+    const onPoint = (ref,drawing) => ref.Center ? sketchCurveCenter(drawing.points) :
+        ref.ProfilePoint !== undefined ? sketchDimensionVertices(drawing)[ref.ProfilePoint] : drawing.points[ref.Point];
+    const pointControls = (ref,drawing) => ref.Center || ref.ProfilePoint !== undefined ? drawing.points : [onPoint(ref,drawing)];
+    const guides = radial ? () => {
+        const points = first.points, center = sketchCurveCenter(points), rim = points[points.length === 2 ? 1 : 0];
+        return [[Kind === "Radius" ? center : [2*center[0]-rim[0],2*center[1]-rim[1]],rim]];
+    } : Kind === "Length" ? () => [edge(first,A)] : () => [[onPoint(A,first),onPoint(B,second)]];
+    const controls = radial ? first.points : Kind === "Length" ? edgeControls(first,A) :
+        [...pointControls(A,first),...pointControls(B,second)];
+    return { controls, guides, measure:() => Math.hypot(...sketchDelta(...guides()[0])) };
+}
+
 function sketchConstraintRows(drawings,relations,pinned = new Set()) {
     const byKey = new Map(drawings.map(drawing => [drawing.key,drawing]));
     const find = ({ Drawing }) => byKey.get(Drawing);
@@ -97,7 +130,20 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
             row([a,b],() => a[axis]-b[axis]);
         }
     }
-    for (const { Kind,A,B,Axis,Position,Rule } of relations) {
+    for (const relation of relations) {
+        const { Kind,A,B,Axis,Position,Rule,Value,Sense,Reference } = relation;
+        if (isSketchDimension(relation)) {
+            if (Reference) continue;
+            const { controls,measure } = sketchDimensionGeometry(byKey,relation);
+            const radial = Kind === "Radius" || Kind === "Diameter";
+            const movable = radial && find(A).shape === "Circle" && !pinned.has(controls[1]) ?
+                controls.slice(1) : controls;
+            row(controls,() => {
+                if (Kind !== "Angle") return measure()-Value;
+                const delta = (measure()-Sense*Value)*Math.PI/180;
+                return Math.atan2(Math.sin(delta),Math.cos(delta));
+            },movable);
+        }
         if (Kind === "VertexRule") vertexRule(find(A).points,Rule);
         if (Kind === "Coincident") join(point(A),point(B));
         if (Kind === "Fix") {
@@ -200,6 +246,7 @@ function constraintDerivative(point,axis,value) {
 }
 
 function solveSketchRelations(drawings,relations,pin = null) {
+    relations = relations.filter(relation => !relation.Reference);
     const involved = new Set(relations.flatMap(relation => sketchRelationReferences(relation).map(ref => ref.Drawing)));
     const next = drawings.map(drawing => involved.has(drawing.key) ?
         { ...drawing, points:drawing.points.map(point => point.slice()) } : drawing);
@@ -233,7 +280,8 @@ function solveSketchRelations(drawings,relations,pin = null) {
     }
     if (!satisfies()) throw new Error("These constraints or locked dimensions conflict with the requested change.");
     const controlledRims = new Set(relations.flatMap(relation => sketchRelationReferences(relation)
-        .filter(ref => relation.Kind === "Equal" || ref.Point === 1).map(ref => ref.Drawing)));
+        .filter(ref => !relation.Reference && (["Equal","Radius","Diameter"].includes(relation.Kind) || ref.Point === 1))
+        .map(ref => ref.Drawing)));
     next.forEach((drawing,i) => {
         if (drawing === drawings[i] || drawing.shape !== "Circle" || drawing.locks || drawing.rules.length ||
             controlledRims.has(drawing.key) || pinned.has(drawing.points[1])) return;
@@ -411,6 +459,7 @@ function sketchDragAnchor(drawing,contact) {
 }
 
 function projectSketchDrag(drawings,relations,key,handle,target,valid) {
+    relations = relations.filter(relation => !relation.Reference);
     const involved = new Set([key]);
     for (let size = 0; size !== involved.size;) {
         size = involved.size;
@@ -547,6 +596,7 @@ function projectSketchDrag(drawings,relations,key,handle,target,valid) {
 }
 
 function findSketchConflict(drawings,relations,attempted,accepts) {
+    relations = relations.filter(relation => !relation.Reference);
     const connected = new Set(sketchRelationReferences(attempted).map(ref => ref.Drawing));
     for (let size = 0; size !== connected.size;) {
         size = connected.size;
