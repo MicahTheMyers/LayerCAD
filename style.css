@@ -279,8 +279,12 @@ main { border: 0; }
 #feature-error:empty { display: none; }
 #sketch-drawings polygon, #sketch-drawings polyline { stroke: #74b9df; stroke-width: .6; fill: none; pointer-events: none; }
 #sketch-drawings polygon { fill: #1769c42a; }
+#sketch-drawings .construction, #sketch-plane :is(#outline,#sketch-preview).construction {
+  fill: none; stroke: #efbb71; stroke-width: 1.6; stroke-dasharray: 8 3 2 3; vector-effect: non-scaling-stroke;
+}
 #sketch-drawings .sketch-selected { stroke: #ffb478; stroke-width: 2; vector-effect: non-scaling-stroke; }
 #sketch-drawings polygon.sketch-selected { fill: #ff9c493b; }
+#sketch-drawings polygon.construction.sketch-selected { fill: none; }
 #extrude-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #extrude-arrow { fill: none; stroke: #83ffc1; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
 #extrude-arrow.cut { stroke: #ff9298; }
