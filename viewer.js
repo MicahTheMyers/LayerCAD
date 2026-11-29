@@ -2981,8 +2981,10 @@ function startViewer() {
         return switchDrawing(-1,tool);
     }
     function setSketchModify(mode) {
+        const wasRepair = isProfileRepair(sketchModify);
         if (mode && sketchSelectionMode) setSketchSelectionMode(null);
         sketchModify = mode;
+        if (wasRepair || isProfileRepair(mode)) clearProfileRepair();
         projectionHover = projectionSnap = null;
         projectGeometryButton.setAttribute("aria-pressed",mode === "project");
         paintSketchProjections();
@@ -3880,7 +3882,7 @@ function startViewer() {
     const identitySketchIndices = count => new Map(Array.from({length:count},(_,i) => [i,i]));
     const sketchPointsMatch = (a,b) => Math.hypot(...sketchDelta(a,b)) < 1e-7;
 
-    function commitSketchEdits(plans,addRelations,message,keepAll = false) {
+    function prepareSketchEdits(plans,addRelations,conflictMessage) {
         const byKey = new Map(), byIndex = new Map(), previous = project.Parts[editing];
         let discarded = 0;
         for (const { index,source,pieces } of plans) {
@@ -3988,11 +3990,17 @@ function startViewer() {
             if (!valid) discarded++;
             return valid ? [valid] : [];
         });
-        if (keepAll && discarded) throw new Error("The endpoint is constrained. Remove its conflicting dimension or constraint to extend it.");
+        if (conflictMessage && discarded) throw new Error(conflictMessage);
         const additions = addRelations();
         if (nextRelations.length+additions.length > 128 || next.length > 64)
             throw new Error("This edit would exceed the sketch's drawing or constraint limit.");
-        commitRelationEdit(drawings,regenerateLinkedDrawings(next),[...nextRelations,...additions]);
+        return { drawings:regenerateLinkedDrawings(next),relations:[...nextRelations,...additions],discarded };
+    }
+    function commitSketchEdits(plans,addRelations,message,keepAll = false) {
+        const next = prepareSketchEdits(plans,addRelations,keepAll ?
+            "The endpoint is constrained. Remove its conflicting dimension or constraint to extend it." : null);
+        commitRelationEdit(drawings,next.drawings,next.relations);
+        const { discarded } = next;
         status.textContent = message + (discarded ?
             ` Removed ${discarded} incompatible constraint${discarded === 1 ? "" : "s"}.` : "");
     }
@@ -4133,6 +4141,7 @@ function startViewer() {
         } catch { /* A radius or setback that does not fit has no preview. */ }
     }
     function applySketchModify(event) {
+        if (isProfileRepair(sketchModify)) { pickProfileRepair(event); return; }
         if (sketchModify === "dimension") { pickSketchDimension(event); return; }
         if (sketchModify === "project") { addSketchProjection(event); return; }
         if (relationButtons[sketchModify]) { applySketchRelation(event); return; }
@@ -4516,6 +4525,10 @@ function startViewer() {
     const profileInspectorButton = byId("sketch-profile-inspector"), profileInspectorPanel = byId("sketch-profile-panel");
     const profileRegions = byId("sketch-inspected-regions"), profileMarkers = byId("sketch-profile-markers");
     const profileIssues = byId("sketch-profile-issues"), nestedHolesControl = byId("sketch-nested-holes");
+    const repairPreview = byId("sketch-repair-preview"), repairControls = byId("sketch-repair-controls");
+    const repairMessage = byId("sketch-repair-message"), repairApply = byId("sketch-repair-apply");
+    let repairFirst = null, repairPlan = null;
+    const isProfileRepair = mode => mode === "join-endpoints" || mode === "remove-duplicate";
     let profileInspectorFrame = 0;
     profileInspectorButton.onclick = () => showProfileInspector(profileInspectorPanel.hidden);
     nestedHolesControl.onchange = () => {
@@ -4529,9 +4542,209 @@ function startViewer() {
         nestedHolesControl.checked = nestedSketchHoles;
         if (active) scheduleProfileInspector();
         else {
+            if (isProfileRepair(sketchModify)) setSketchModify(null);
             profileRegions.replaceChildren();
             profileMarkers.replaceChildren();
             profileIssues.replaceChildren();
+        }
+    }
+    function clearProfileRepair() {
+        repairFirst = repairPlan = null;
+        const mode = sketchModify;
+        const active = isProfileRepair(mode);
+        repairControls.hidden = !active;
+        repairApply.disabled = true;
+        repairPreview.replaceChildren();
+        for (const key of ["join-endpoints","remove-duplicate"])
+            byId("sketch-"+key).setAttribute("aria-pressed",mode === key);
+        repairMessage.textContent = mode === "join-endpoints" ?
+            "Pick the first endpoint, then the endpoint to join to it." :
+            "Click where two full edges coincide.";
+    }
+    for (const mode of ["join-endpoints","remove-duplicate"]) byId("sketch-"+mode).onclick = () => {
+        if (sketchModify === mode) { setSketchModify(null); return; }
+        if (!startDrawing()) { status.textContent = "Finish or cancel the current drawing before repairing profiles."; return; }
+        ensureDrawingKeys();
+        setSketchModify(mode);
+        plane.focus({ preventScroll:true });
+        scheduleProfileInspector();
+    };
+    byId("sketch-repair-cancel").onclick = () => {
+        setSketchModify(null);
+        plane.focus({ preventScroll:true });
+    };
+    repairApply.onclick = () => {
+        if (!repairPlan || !isProfileRepair(sketchModify)) return;
+        const { base,baseRelations,baseProjections,result,description } = repairPlan;
+        if (points.length || base.length !== drawings.length || baseRelations !== relations ||
+            baseProjections !== sketchProjections || base.some((item,i) => !item.instance && item !== drawings[i])) {
+            clearProfileRepair();
+            repairMessage.textContent = "The sketch changed. Pick the repair again to refresh its preview.";
+            return;
+        }
+        commitRelationEdit(drawings,result.drawings,result.relations);
+        clearProfileRepair();
+        repairMessage.textContent = description;
+        status.textContent = description;
+        plane.focus({ preventScroll:true });
+    };
+    function repairEndpointAt(event) {
+        const matrix = sketchSurface.getScreenCTM();
+        let best = event.pointerType === "touch" ? 19 : 12, match = null;
+        for (const item of drawings) {
+            if (item.instance || item.construction || !item.open) continue;
+            const end = item.shape === "Arc" ? 1 : item.shape === "Spline" ? item.points.length-2 : item.points.length-1;
+            for (const Point of [0,end]) {
+                const [x,y] = item.points[Point];
+                const p = new DOMPoint(110+x,110-y).matrixTransform(matrix);
+                const distance = Math.hypot(p.x-event.clientX,p.y-event.clientY);
+                if (distance >= best) continue;
+                best = distance;
+                match = { Drawing:item.key,Point };
+            }
+        }
+        return match;
+    }
+    function repairStroke(points,kind = "") {
+        const line = document.createElementNS("http://www.w3.org/2000/svg","path");
+        line.setAttribute("d","M "+svgPoints(points));
+        if (kind) line.classList.add(kind);
+        repairPreview.append(line);
+    }
+    function repairDot([x,y]) {
+        const dot = document.createElementNS("http://www.w3.org/2000/svg","circle");
+        dot.setAttribute("cx",110+x);
+        dot.setAttribute("cy",110-y);
+        dot.setAttribute("r",2.4);
+        repairPreview.append(dot);
+    }
+    function readyProfileRepair(result,description,instruction) {
+        repairPlan = { base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections,result,description };
+        repairApply.disabled = false;
+        repairMessage.textContent = instruction;
+    }
+    function previewEndpointJoin(A,B) {
+        const point = (items,ref) => items.find(item => item.key === ref.Drawing)?.points[ref.Point];
+        const a = point(drawings,A), b = point(drawings,B);
+        if (!a || !b) throw new Error("One endpoint changed. Pick the endpoints again.");
+        if (sketchPointsMatch(a,b)) throw new Error("Those endpoints already meet.");
+        if (relations.length >= 128) throw new Error("The sketch already has 128 constraints and dimensions.");
+        const next = [...relations,{ Kind:"Coincident",A,B }];
+        let solved;
+        try { solved = resolveRelations(drawings,next,{ drawing:A.Drawing,point:A.Point }); }
+        catch { solved = resolveRelations(drawings,next); }
+        const result = regenerateLinkedDrawings(solved);
+        const joined = point(result,A);
+        repairPreview.replaceChildren();
+        repairStroke([a,b],"removed");
+        for (const [i,item] of result.entries()) {
+            const before = drawings[i];
+            if (item === before || item.outline.every(({X,Y},j) =>
+                before.outline[j]?.X === X && before.outline[j]?.Y === Y)) continue;
+            const outline = item.outline.map(({X,Y}) => [X,Y]);
+            repairStroke(item.open ? outline : [...outline,outline[0]]);
+        }
+        repairDot(joined);
+        readyProfileRepair({ drawings:result,relations:next },"Joined endpoints with a coincident constraint.",
+            "Apply Repair to join the endpoints at the green marker.");
+    }
+    function duplicateCurve(first,second) {
+        if (first.open !== second.open) return false;
+        if (isSketchCurve(first) && isSketchCurve(second)) {
+            const a = sketchCurveCenter(first.points), b = sketchCurveCenter(second.points);
+            const radius = (center,{ X,Y }) => Math.hypot(...sketchDelta(center,[X,Y]));
+            if (!sketchPointsMatch(a,b) || Math.abs(radius(a,first.outline[0])-radius(b,second.outline[0])) > 1e-7) return false;
+            if (!first.open) return true;
+            const f = sketchEditCurve(first), s = sketchEditCurve(second);
+            return sketchPointsMatch(f.at(.5),s.at(.5)) &&
+                (sketchPointsMatch(f.at(0),s.at(0)) && sketchPointsMatch(f.at(1),s.at(1)) ||
+                    sketchPointsMatch(f.at(0),s.at(1)) && sketchPointsMatch(f.at(1),s.at(0)));
+        }
+        if (first.outline.length !== second.outline.length) return false;
+        const [a,b] = [first,second].map(item => item.outline.map(({X,Y}) => [X,Y]));
+        const n = a.length;
+        return b.some((point,index) => (!first.open || index === 0 || index === n-1) && sketchPointsMatch(a[0],point) &&
+            [1,-1].some(sign => a.every((p,i) => sketchPointsMatch(p,b[(index+sign*i+n)%n]))));
+    }
+    function withoutDuplicateEdge(source,edge) {
+        const n = source.points.length;
+        const indices = Array.from({length:n},(_,i) => i);
+        const runs = source.open ? [indices.slice(0,edge+1),indices.slice(edge+1)] :
+            [indices.slice(edge+1).concat(indices.slice(0,edge+1))];
+        return runs.filter(run => run.length > 1).map(run => ({
+            shape:run.length === 2 ? "Line" : "Open path",points:run.map(i => source.points[i]),
+            pointMap:new Map(run.map((i,point) => [i,point])),
+            edgeMap:new Map(run.slice(0,-1).map((i,edge) => [i,edge]))
+        }));
+    }
+    function previewDuplicateRemoval(hit) {
+        const original = drawings[hit.index];
+        const points = original.outline.map(({X,Y}) => [X,Y]);
+        const straight = cornerShape(original);
+        const [a,b] = [points[hit.edge],points[(hit.edge+1)%points.length]];
+        const duplicates = [];
+        for (const [index,item] of drawings.entries()) {
+            if (item.construction || cornerShape(item) !== straight) continue;
+            if (!straight) {
+                if (index === hit.index || duplicateCurve(original,item)) duplicates.push({ index,source:item,pieces:[] });
+                continue;
+            }
+            const source = straightEditSource(item);
+            for (let edge = 0; edge < source.points.length-Number(source.open); edge++) {
+                const [c,d] = [source.points[edge],source.points[(edge+1)%source.points.length]];
+                if (sketchPointsMatch(a,c) && sketchPointsMatch(b,d) ||
+                    sketchPointsMatch(a,d) && sketchPointsMatch(b,c))
+                    duplicates.push({ index,source,pieces:withoutDuplicateEdge(source,edge) });
+            }
+        }
+        if (duplicates.length < 2) throw new Error("Pick a full duplicate edge. Partially overlapping edges are separate segments.");
+        duplicates.sort((a,b) => Number(b.source.open)-Number(a.source.open) ||
+            Number(!!a.pieces.length)-Number(!!b.pieces.length) || b.index-a.index);
+        let failure;
+        for (const plan of duplicates) {
+            try {
+                const previous = project.Parts[editing];
+                if (previous) checkSketchProfileDependencies(previous,[plan.source],
+                    "A linked extrusion uses this outline. Remove a duplicate that leaves the linked profile intact.");
+                const result = prepareSketchEdits([plan],() => [],
+                    "The duplicate edges carry constraints. Remove the affected constraint before deleting an edge.");
+                repairPreview.replaceChildren();
+                const boundary = plan.source.outline.map(({X,Y}) => [X,Y]);
+                repairStroke(straight ? [a,b] : plan.source.open ? boundary : [...boundary,boundary[0]],"removed");
+                readyProfileRepair(result,"Removed one duplicate edge.",
+                    `Apply Repair to remove the dashed edge from drawing ${plan.index+1}.` +
+                    (!plan.source.open && straight ? " That outline will open at the selected edge." : ""));
+                return;
+            } catch (error) { failure = error; }
+        }
+        throw failure;
+    }
+    function pickProfileRepair(event) {
+        repairPlan = null;
+        repairApply.disabled = true;
+        repairPreview.replaceChildren();
+        try {
+            if (points.length) throw new Error("Finish or cancel the current drawing before repairing profiles.");
+            if (sketchModify === "join-endpoints") {
+                const ref = repairEndpointAt(event);
+                if (!ref) throw new Error("Pick an endpoint of a line, open path, arc, or spline.");
+                if (repairFirst && !sameRelationReference(repairFirst,ref)) {
+                    previewEndpointJoin(repairFirst,ref);
+                    return;
+                }
+                repairFirst = ref;
+                repairDot(drawings.find(item => item.key === ref.Drawing).points[ref.Point]);
+                repairMessage.textContent = "Pick the second endpoint.";
+                return;
+            }
+            const hit = sketchEdgeHit(event,item => !item.construction);
+            if (!hit) throw new Error("Click a duplicate edge in the viewport.");
+            previewDuplicateRemoval(hit);
+        } catch (error) {
+            const first = repairFirst && drawings.find(item => item.key === repairFirst.Drawing)?.points[repairFirst.Point];
+            if (first) repairDot(first);
+            else repairFirst = null;
+            repairMessage.textContent = error.message;
         }
     }
     function scheduleProfileInspector() {
@@ -4598,6 +4811,18 @@ function startViewer() {
             button.textContent = `${label} · ${points[0].map(value => shownLength(value,2)).join(", ")}`;
             button.type = "button";
             button.onclick = () => {
+                const matrix = sketchSurface.getScreenCTM();
+                const at = ([x,y]) => {
+                    const p = new DOMPoint(110+x,110-y).matrixTransform(matrix);
+                    return { clientX:p.x,clientY:p.y };
+                };
+                if (points.length === 2 && sketchModify === "join-endpoints" && kind === "Gap") {
+                    clearProfileRepair();
+                    pickProfileRepair(at(points[0]));
+                    pickProfileRepair(at(points[1]));
+                } else if (points.length === 2 && sketchModify === "remove-duplicate" && kind === "Overlap") {
+                    pickProfileRepair(at(sketchMix(points[0],points[1],.5)));
+                }
                 markers.forEach(marker => marker.classList.toggle("focused",marker === group));
                 const location = points.length === 2 ? sketchMix(points[0],points[1],.5) : points[0];
                 const frame = sketchFrame();
@@ -5798,8 +6023,9 @@ function startViewer() {
         } else if (key === "s" && !command) {
             action = () => document.querySelector('[data-shape="Spline"]').click();
         } else if (key === "enter" && !event.target.closest?.("button")) {
-            action = ["Open path","Spline"].includes(shape.value) && points.length ? () => startDrawing() :
-                () => byId("finish-sketch").click();
+            action = isProfileRepair(sketchModify) ? () => repairApply.click() :
+                ["Open path","Spline"].includes(shape.value) && points.length ? () => startDrawing() :
+                    () => byId("finish-sketch").click();
         } else if (key === "escape") {
             action = sketchModify ? () => { setSketchModify(null); sketchHint(); } : cancelSketchDrawing;
         }
@@ -5813,9 +6039,10 @@ function startViewer() {
     });
     byId("finish-sketch").onclick = () => finishSketch(false);
     byId("extrude").onclick = () => finishSketch(true);
-    function checkConvertedSketchProfiles(previous,guides) {
-        const keys = new Set(guides.map(drawing => drawing.key));
-        const converted = new Set(guides.map(drawing => drawing.originalProfile).filter(Number.isInteger));
+    function checkSketchProfileDependencies(previous,affected,message =
+        "A linked extrusion uses a profile you converted to construction. Keep that profile as regular geometry.") {
+        const keys = new Set(affected.map(drawing => drawing.key));
+        const converted = new Set(affected.map(drawing => drawing.originalProfile).filter(Number.isInteger));
         for (const loop of previous.LoopProfiles ?? [])
             if (loop.Keys.some(key => keys.has(key))) converted.add(loop.Profile);
         if (!converted.size) return;
@@ -5824,8 +6051,7 @@ function startViewer() {
         const linkedFeature = project.FeatureHistory?.Steps.some(({ Type,Args }) =>
             ["extrude","batch-extrude"].includes(Type) && Args.Sources.some(source =>
                 source.Sketch === previous.WebFeatureId && (source.Profile < 0 || converted.has(source.Profile))));
-        if (linkedBody || linkedFeature)
-            throw new Error("A linked extrusion uses a profile you converted to construction. Keep that profile as regular geometry.");
+        if (linkedBody || linkedFeature) throw new Error(message);
     }
     function finishSketch(extrude) {
         if (sketchSelectionDrag) stopSketchSelectionDrag();
@@ -5851,7 +6077,7 @@ function startViewer() {
             const keyed = drawingsToSave.map(drawing => drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
             const guides = keyed.filter(drawing => drawing.construction);
             const { closed,allPaths,loops } = sketchProfileBoundaries(keyed);
-            if (previous && guides.length) checkConvertedSketchProfiles(previous,guides);
+            if (previous && guides.length) checkSketchProfileDependencies(previous,guides);
             const priorLoops = new Map((previous?.LoopProfiles ?? []).map(({Profile,Signature}) => [JSON.stringify(Signature),Profile]));
             const loopProfiles = loops.map(({ keys,signature },i) => ({ Profile:closed.length+i,Keys:keys,Signature:signature }));
             const loopKeys = new Set(loopProfiles.flatMap(loop => loop.Keys));

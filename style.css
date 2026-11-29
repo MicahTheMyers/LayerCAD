@@ -235,6 +235,16 @@ main { border: 0; }
 #sketch-profile-panel label { display: flex; gap: 5px; align-items: center; }
 #sketch-profile-issues { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; }
 #sketch-profile-issues button { width: 100%; text-align: left; min-height: 26px; }
+#sketch-profile-repairs, #sketch-repair-controls > div { display: flex; flex-wrap: wrap; gap: 4px; }
+#sketch-profile-repairs button { min-height: 27px; }
+#sketch-profile-repairs button[aria-pressed="true"] { background: #245a59; }
+#sketch-repair-controls { display: grid; gap: 5px; }
+#sketch-repair-message { color: #bcdfed; }
+#sketch-repair-preview { pointer-events: none; }
+#sketch-repair-preview :is(path,circle) { vector-effect: non-scaling-stroke; stroke-width: 2.5; }
+#sketch-repair-preview path { fill: none; stroke: #76f5c5; }
+#sketch-repair-preview .removed { stroke: #ff857d; stroke-dasharray: 5 3; }
+#sketch-repair-preview circle { fill: #183b37; stroke: #76f5c5; }
 #sketch-relation-markers { pointer-events: none; }
 #sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
 #sketch-relation-markers .selected { stroke: #ffc282; stroke-width: 3; }
