@@ -3686,6 +3686,7 @@ function startViewer() {
         updateReference(width / reference.Width, x, y, opacity / 100);
     };
     byId("reference-calibrate").onclick = () => {
+        if (sketchSelectionMode) setSketchSelectionMode(null);
         calibration = [];
         status.textContent = "Tap two points on the image a known distance apart.";
     };
@@ -4783,7 +4784,9 @@ function startViewer() {
     };
     byId("add-vertex").onclick = () => {
         const next = vertexInput();
-        if (points.length < 256 && next.every(Number.isFinite)) addSketchPoint(next);
+        if (points.length >= 256 || !next.every(Number.isFinite)) return;
+        if (sketchSelectionMode) setSketchSelectionMode(null);
+        addSketchPoint(next);
     };
     byId("move-vertex").onclick = () => {
         const i = vertexPicker.selectedIndex, next = vertexInput();
