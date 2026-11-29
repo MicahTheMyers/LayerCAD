@@ -665,7 +665,7 @@ function startViewer() {
         const history = project.FeatureHistory ?? { Schema:1,Base:project.Parts,Steps:[] };
         return { ...history,Steps:[...history.Steps,step] };
     }
-    function replayFeatureHistory(history,parameterReplay) {
+    function replayFeatureHistory(history,parameterReplay,trace) {
         const base = parameterReplay ? rebuildParameterSnapshot(history.Base,parameterReplay.values) : history.Base;
         let parts = base.slice();
         const moves = new Map();
@@ -679,8 +679,13 @@ function startViewer() {
         for (const step of history.Steps) trackMove(step,1);
         for (const [index,step] of history.Steps.entries()) {
             trackMove(step,-1);
-            try { parts = applyHistoryFeature(parts,step,moves,parameterReplay); }
+            const before = parts;
+            try {
+                parts = applyHistoryFeature(parts,step,moves,parameterReplay);
+                parts = preservePositionalOutputs(before,parts,step,parameterReplay);
+            }
             catch (error) { throw new Error(`Step ${index+1} (${step.Label}) failed. ${error.message}`); }
+            trace?.set(step,{ before,after:parts });
         }
         if (parameterReplay) parameterReplay.history = { ...history,Base:base,
             Steps:history.Steps.map(step => parameterReplay.steps.get(step) ?? step) };
@@ -690,6 +695,75 @@ function startViewer() {
         const index = parts.findIndex(part => part.WebFeatureId === id);
         if (index < 0) throw new Error("A required sketch or body is missing.");
         return index;
+    }
+    function sketchProfileIdentity(part,index) {
+        if (index < 0) return undefined;
+        const key = part?.SketchControls?.[index]?.Key;
+        const loop = part?.LoopProfiles?.find(item => item.Profile === index);
+        return part?.SketchProfileIds?.[index] ??
+            (key ? "drawing:"+key : loop ? "loop:"+JSON.stringify(loop.Signature) : undefined);
+    }
+    function locateSketchProfile(part,key,index) {
+        return key === undefined ? index : sketchProfiles(part).findIndex((_,i) => sketchProfileIdentity(part,i) === key);
+    }
+    const regionOutputToken = (part,index) => JSON.stringify([
+        part.WebFeatureId,sketchProfileIdentity(part,index) ?? "index:"+index
+    ]);
+    function extrusionReplayPlan(step,parts,replay) {
+        const args = step.Args, baseline = replay?.baseline?.get(step);
+        const sources = args.Sources.map(record => {
+            if (record.Target || record.Profile < 0) return record;
+            const sketch = parts[featureIndex(parts,record.Sketch)];
+            const before = baseline?.before.find(item => item.WebFeatureId === record.Sketch);
+            const ProfileKey = record.ProfileKey ?? sketchProfileIdentity(before,record.Profile);
+            const Profile = locateSketchProfile(sketch,ProfileKey,record.Profile);
+            if (!isSketchRegion(sketch,Profile)) throw new Error("A profile used by this extrusion was removed or became a hole.");
+            return { ...record,Profile,ProfileKey };
+        });
+        const enabled = args.StableRegions || baseline || args.RegionOutputs;
+        const RegionOutputs = { ...args.RegionOutputs };
+        if (baseline && args.Operation === "add" && !args.Body) {
+            const before = new Set(baseline.before.map(item => item.WebFeatureId));
+            const oldBodies = baseline.after.filter(item => !before.has(item.WebFeatureId));
+            const tokens = args.Sources.flatMap(record => {
+                if (record.Target) return [];
+                const sketch = baseline.before.find(item => item.WebFeatureId === record.Sketch);
+                if (!sketch) return [];
+                const index = locateSketchProfile(sketch,record.ProfileKey,record.Profile);
+                const indices = record.Profile < 0 ? sketchRegionIndices(sketch) : [index];
+                return indices.map(i => regionOutputToken(sketch,i));
+            });
+            if (tokens.length === oldBodies.length) tokens.forEach((token,i) => { RegionOutputs[token] = oldBodies[i].WebFeatureId; });
+        }
+        if (baseline) replay.steps.set(step,{ ...step,Args:{ ...args,Sources:sources,RegionOutputs } });
+        return { sources,tag(result,offset,source) {
+            if (!enabled) return;
+            for (let i = offset; i < result.length; i++) {
+                const part = result[i];
+                if (part.SketchProfileIndex === undefined) continue;
+                const token = regionOutputToken(source,part.SketchProfileIndex);
+                result[i] = { ...part,WebFeatureId:RegionOutputs[token] ?? step.Id+":region:"+encodeURIComponent(token) };
+            }
+        } };
+    }
+    function preservePositionalOutputs(before,after,step,replay) {
+        if (step.Type !== "face-extrude" &&
+            !(["extrude","batch-extrude"].includes(step.Type) && step.Args.Operation !== "add")) return after;
+        const added = (before,after) => {
+            const existing = new Set(before.map(item => item.WebFeatureId));
+            return after.filter(item => !existing.has(item.WebFeatureId));
+        };
+        const baseline = replay?.baseline?.get(step);
+        const ids = step.Args.OutputIds ?? (baseline && added(baseline.before,baseline.after).map(item => item.WebFeatureId));
+        if (!ids) return after;
+        const outputs = added(before,after);
+        if (ids.length !== outputs.length) throw new Error("The change alters the outputs of a dependent modeling operation.");
+        const identities = new Map(outputs.map((part,i) => [part,ids[i]]));
+        if (baseline && !step.Args.OutputIds) {
+            const record = replay.steps.get(step) ?? step;
+            replay.steps.set(step,{ ...record,Args:{ ...record.Args,OutputIds:ids } });
+        }
+        return after.map(part => identities.has(part) ? { ...part,WebFeatureId:identities.get(part) } : part);
     }
     function applyHistoryFeature(parts,step,moves,parameterReplay) {
         const { Args:args,Type:type } = step;
@@ -728,7 +802,8 @@ function startViewer() {
                 sketch = { ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z };
             }
             const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values);
-            if (parameterReplay && rebuilt.SketchRelations !== args.Part.SketchRelations) {
+            if (parameterReplay && (rebuilt.SketchRelations !== args.Part.SketchRelations ||
+                updatedSketchPatterns(args.Part,parameterReplay.values).length)) {
                 const { X,Y,Z } = args.Part;
                 parameterReplay.steps.set(step,{ ...step,Args:{ ...args,Part:{ ...rebuilt,X,Y,Z } } });
             }
@@ -736,14 +811,17 @@ function startViewer() {
         }
         if (type === "extrude") {
             let result = [...parts];
-            for (const { Sketch,Profile,Link } of args.Sources) {
+            const plan = extrusionReplayPlan(step,parts,parameterReplay);
+            for (const { Sketch,Profile,Link } of plan.sources) {
                 const index = featureIndex(result,Sketch);
                 const regions = sketchRegionIndices(result[index]);
                 if (!regions.length || Profile >= 0 && !regions.includes(Profile))
                     throw new Error("The selected sketch region is missing or is now a hole.");
                 if (!result[index].SketchId) result[index] = { ...result[index],SketchId:Link };
                 const body = args.Body ? featureIndex(result,args.Body) : -1;
+                const offset = result.length, source = result[index];
                 result = extrudeSketch(result,index,args.Distance,args.Operation,body,Profile);
+                if (args.Operation === "add" && body < 0) plan.tag(result,offset,source);
             }
             return assignFeatureIds(result,step.Id);
         }
@@ -767,10 +845,11 @@ function startViewer() {
             return assignFeatureIds(result,step.Id);
         }
         if (type === "batch-extrude") {
-            const { Distance:distance,Operation:operation,Sources:sources } = args;
+            const { Distance:distance,Operation:operation } = args;
+            const plan = extrusionReplayPlan(step,parts,parameterReplay);
             if (!(Math.abs(distance) >= .01 && Math.abs(distance) <= 10000))
                 throw new Error("Enter an extrusion distance between 0.01 and 10,000 mm.");
-            const resolved = sources.map(source => {
+            const resolved = plan.sources.map(source => {
                 if (source.Target) {
                     const body = parts[featureIndex(parts,source.Target)];
                     const face = replayPlanarFace(body,source.Point,source.Frame);
@@ -791,7 +870,9 @@ function startViewer() {
                 if (!source.Target) {
                     const index = featureIndex(result,source.Sketch);
                     if (!result[index].SketchId) result[index] = { ...result[index],SketchId:source.Link };
+                    const offset = result.length, sketch = result[index];
                     result = extrudeSketch(result,index,distance,"add",-1,profile);
+                    plan.tag(result,offset,sketch);
                     continue;
                 }
                 const index = featureIndex(result,source.Target);
@@ -1146,7 +1227,8 @@ function startViewer() {
                     SketchId:link,SketchProfileIndex:index };
             if (distance > 0) return prism;
             const [X,Y,Z] = modelPoint(source, [0,0,distance]);
-            return meshBody(prism.Name, transformMesh(solidMesh({ ...prism, X,Y,Z }), point => point));
+            return { ...meshBody(prism.Name, transformMesh(solidMesh({ ...prism, X,Y,Z }), point => point)),
+                SketchId:link,SketchProfileIndex:index };
         });
         if (operation === "add") {
             parts[sketchIndex] = { ...source, SketchId: link, Hidden: source.Hidden ||
@@ -2294,17 +2376,19 @@ function startViewer() {
     function commitBatchExtrusion(sources,distance,operation) {
         const targets = sources.map(({ part,profileIndex,body }) => body ?
             { ...part.Anchor,Target:body.WebFeatureId } :
-            { Sketch:part.WebFeatureId,Profile:profileIndex,Link:part.SketchId ?? crypto.randomUUID() });
+            { Sketch:part.WebFeatureId,Profile:profileIndex,ProfileKey:sketchProfileIdentity(part,profileIndex),
+                Link:part.SketchId ?? crypto.randomUUID() });
         const label = "Batch extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation];
-        return commitFeature("batch-extrude",label,{ Sources:targets,Distance:distance,Operation:operation },
+        return commitFeature("batch-extrude",label,{ Sources:targets,Distance:distance,Operation:operation,StableRegions:true },
             parts => parts.findIndex(part => part.WebFeatureId === (targets[0].Target ?? targets[0].Sketch)));
     }
     function commitSketchExtrusion(sources,distance,operation) {
         const list = sources.map(({part,profileIndex}) => ({
-            Sketch:part.WebFeatureId,Profile:profileIndex,Link:part.SketchId ?? crypto.randomUUID()
+            Sketch:part.WebFeatureId,Profile:profileIndex,ProfileKey:sketchProfileIdentity(part,profileIndex),
+            Link:part.SketchId ?? crypto.randomUUID()
         }));
         const label = "Extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation];
-        return commitFeature("extrude",label,{ Sources:list,Distance:distance,Operation:operation },
+        return commitFeature("extrude",label,{ Sources:list,Distance:distance,Operation:operation,StableRegions:true },
             parts => operation === "cut" ? parts.findIndex(part => part.WebFeatureId === list[0].Sketch) : parts.length-1);
     }
     byId("move-part").onclick = () => {
@@ -2811,8 +2895,15 @@ function startViewer() {
                 transform = point => point.map((value,i) => value+rule.Index*rule.Step[i]);
             } else if (rule.Type === "Circular") {
                 const radians = rule.Index*rule.Angle*Math.PI/180, c = Math.cos(radians), s = Math.sin(radians);
+                let radialShift = [0,0];
+                if (rule.Radius !== undefined) {
+                    const original = sketchDrawingCenter(source.outline.map(({X,Y}) => [X,Y]),source.open);
+                    if (!original) throw new Error("Place a drawing with a defined center to set a copy radius.");
+                    const offset = subtract(original,rule.Center), distance = Math.hypot(...offset);
+                    radialShift = distance > 1e-9 ? offset.map(value => value*(rule.Radius/distance-1)) : [rule.Radius,0];
+                }
                 transform = point => {
-                    const [x,y] = subtract(point,rule.Center);
+                    const [x,y] = subtract(point,rule.Center).map((value,i) => value+radialShift[i]);
                     return [rule.Center[0]+c*x-s*y,rule.Center[1]+s*x+c*y];
                 };
             } else throw new Error("The linked sketch copy has an unsupported transform.");
@@ -3147,8 +3238,9 @@ function startViewer() {
     const sketchCopyFields = sketchCopyForm.elements;
     const sketchCopyList = byId("sketch-copy-list");
     const sketchMirrorPreview = byId("sketch-mirror-preview");
+    const sketchPatternPreview = byId("sketch-pattern-preview"), sketchPatternSummary = byId("sketch-pattern-summary");
     makePopupDraggable(sketchCopyDialog);
-    let sketchCopyEdit = null, sketchCopyMode = null, sketchMirrorAxes = [];
+    let sketchCopyEdit = null, sketchCopyMode = null, sketchMirrorAxes = [], sketchCopyGroup;
     const linkedCopyName = type => ({ Mirror:"Mirror",Linear:"Linear pattern",Circular:"Circular pattern" })[type];
     function sketchDrawingName(drawing,index) {
         const name = drawing.instance ? linkedCopyName(drawing.instance.Type) + " copy " + drawing.instance.Index :
@@ -3162,10 +3254,12 @@ function startViewer() {
         byId("sketch-copy-count").hidden = mirror;
         byId("sketch-copy-linear").hidden = !linear;
         byId("sketch-copy-circular").hidden = mirror || linear;
+        byId("sketch-pattern-hint").hidden = mirror;
         sketchCopyFields.Count.disabled = mirror;
         sketchCopyFields.Axis.disabled = !mirror;
         for (const name of ["X","Y"]) sketchCopyFields[name].disabled = !linear;
-        for (const name of ["CenterX","CenterY","Angle"]) sketchCopyFields[name].disabled = mirror || linear;
+        for (const name of ["CenterX","CenterY","Radius","Angle"]) sketchCopyFields[name].disabled = mirror || linear;
+        sketchPatternSummary.hidden = mirror;
     }
     function previewSketchMirror() {
         if (!sketchCopyDialog.open || sketchCopyMode !== "Mirror") {
@@ -3191,6 +3285,8 @@ function startViewer() {
         setSketchModify(null);
         sketchCopyEdit = rule;
         sketchCopyMode = mode;
+        sketchCopyGroup = rule?.Group ?? crypto.randomUUID();
+        byId("sketch-copy-apply").disabled = false;
         byId("sketch-copy-title").textContent = mode === "Mirror" ? "Sketch Mirror" : "Sketch Pattern";
         byId("sketch-copy-error").textContent = "";
         sketchCopyFields.Source.replaceChildren(...originals.map(drawing =>
@@ -3212,66 +3308,141 @@ function startViewer() {
         const axis = sketchMirrorAxes.findIndex(item => JSON.stringify(item) === JSON.stringify(rule?.Axis));
         sketchCopyFields.Axis.value = String(Math.max(0,axis));
         sketchCopyFields.Type.value = rule?.Type === "Circular" ? "Circular" : "Linear";
-        sketchCopyFields.Count.value = rule ? drawings.filter(drawing => drawing.instance?.Group === rule.Group).length : 2;
+        sketchCopyFields.Count.value = rule?.Expressions?.Count?.Text ??
+            (rule ? drawings.filter(drawing => drawing.instance?.Group === rule.Group).length : 2);
         for (const [name,value,label] of [["X",rule?.Step?.[0] ?? 25,"Step X"],["Y",rule?.Step?.[1] ?? 0,"Step Y"],
-            ["CenterX",rule?.Center?.[0] ?? 0,"Center X"],["CenterY",rule?.Center?.[1] ?? 0,"Center Y"]]) {
+            ["CenterX",rule?.Center?.[0] ?? 0,"Center X"],["CenterY",rule?.Center?.[1] ?? 0,"Center Y"],
+            ["Radius",rule?.Radius,"Copy radius"]]) {
             const input = sketchCopyFields[name];
-            writeLength(input,value);
+            input.value = rule?.Expressions?.[name]?.Text ?? (value === undefined ? "" : shownLength(value));
             input.previousElementSibling.textContent = `${label} (${units})`;
         }
-        sketchCopyFields.Angle.value = rule?.Angle ?? 90;
+        sketchCopyFields.Angle.value = rule?.Expressions?.Angle?.Text ?? rule?.Angle ?? 90;
         syncSketchCopyForm();
         sketchCopyDialog.showModal();
         previewSketchMirror();
+        previewSketchPattern();
     }
     for (const mode of ["Mirror","Pattern"]) byId("sketch-"+mode.toLowerCase()).onclick = event => {
         event.currentTarget.closest("details").open = false;
         openSketchCopy(mode);
     };
     byId("sketch-copy-cancel").onclick = () => sketchCopyDialog.close();
-    sketchCopyFields.Type.onchange = syncSketchCopyForm;
-    sketchCopyFields.Axis.onchange = previewSketchMirror;
-    sketchCopyDialog.addEventListener("close",previewSketchMirror);
+    sketchCopyForm.onchange = () => { syncSketchCopyForm(); previewSketchMirror(); previewSketchPattern(); };
+    sketchCopyForm.oninput = previewSketchPattern;
+    sketchCopyDialog.addEventListener("close",() => { previewSketchMirror(); sketchPatternPreview.replaceChildren(); });
+    const patternFieldKinds = { Count:"scalar",X:"length",Y:"length",CenterX:"length",CenterY:"length",Radius:"length",Angle:"angle" };
+    function evaluatePatternRule(rule,count,values) {
+        function field(name,fallback) {
+            const expression = rule.Expressions?.[name];
+            if (!expression) return fallback;
+            const kind = patternFieldKinds[name];
+            try {
+                const result = evaluateSketchExpression(expression.Text,key => {
+                    if (!values.has(key)) throw new Error(`Unknown parameter “${key}”.`);
+                    return values.get(key);
+                });
+                if (result.kind !== "scalar" && result.kind !== kind)
+                    throw new Error(kind === "scalar" ? "Use a unitless count." : `Use a ${kind}.`);
+                return result.value*(result.kind === "scalar" && kind === "length" && expression.Units === "in" ? 25.4 : 1);
+            } catch (error) { throw new Error(`${name === "Count" ? "Copies" : name}: ${error.message}`); }
+        }
+        count = field("Count",count);
+        if (!Number.isInteger(count) || count < 1 || count > 63) throw new Error("Enter a whole copy count from 1 to 63.");
+        if (rule.Type === "Linear") {
+            const Step = ["X","Y"].map((name,i) => field(name,rule.Step?.[i]));
+            if (!Step.every(Number.isFinite) || Math.hypot(...Step) < 1e-7) throw new Error("Enter a nonzero X or Y step.");
+            return { rule:{ ...rule,Step },count };
+        }
+        const Center = ["CenterX","CenterY"].map((name,i) => field(name,rule.Center?.[i]));
+        const Angle = field("Angle",rule.Angle), Radius = field("Radius",rule.Radius);
+        if (!Center.every(Number.isFinite) || !Number.isFinite(Angle) || Math.abs(Angle) > 36000)
+            throw new Error("Enter a valid center and angle.");
+        if (Radius !== undefined && (!(Radius > 0) || !Number.isFinite(Radius) || Radius > 5000))
+            throw new Error("Enter a copy radius above zero and at most 5,000 mm.");
+        const angles = new Set([0]);
+        for (let i = 1; i <= count; i++) {
+            const angle = Math.round(((i*Angle%360+360)%360)*1e6)%360000000;
+            if (angles.has(angle)) throw new Error("Choose an angle that gives each copy a distinct position.");
+            angles.add(angle);
+        }
+        return { rule:{ ...rule,Center,Angle,Radius },count };
+    }
+    function resizeSketchCopyGroup(before,rule,count) {
+        const previous = before.filter(drawing => drawing.instance?.Group === rule.Group);
+        if (before.length-previous.length+count > 64) throw new Error("Choose a copy count that keeps the sketch within 64 drawings.");
+        const next = before.filter(drawing => drawing.instance?.Group !== rule.Group);
+        const copies = Array.from({length:count},(_,i) => ({
+            ...(previous.find(drawing => drawing.instance.Index === i+1) ?? { key:`${rule.Group}:copy:${i+1}` }),
+            instance:{ ...rule,Index:i+1 }
+        }));
+        next.splice(previous.length ? before.indexOf(previous[0]) : next.length,0,...copies);
+        return next;
+    }
+    function sketchCopyPlan() {
+        const before = allDrawings(), Source = sketchCopyFields.Source.value, Group = sketchCopyGroup;
+        if (!before.some(drawing => !drawing.instance && drawing.key === Source)) throw new Error("Choose an original drawing.");
+        const Type = sketchCopyMode === "Mirror" ? "Mirror" : sketchCopyFields.Type.value;
+        let rule = { Type,Source,Group }, count = 1;
+        if (Type === "Mirror") {
+            rule.Axis = sketchMirrorAxes[Number(sketchCopyFields.Axis.value)];
+            if (!rule.Axis) throw new Error("Choose a mirror line.");
+        } else {
+            const names = Type === "Linear" ? ["Count","X","Y"] : ["Count","CenterX","CenterY","Radius","Angle"];
+            const fields = names.flatMap(name => {
+                const Text = sketchCopyFields[name].value.trim(), prior = sketchCopyEdit?.Expressions?.[name];
+                return name === "Radius" && !Text ? [] : [[name,{ Text,Units:prior?.Text === Text ? prior.Units : units }]];
+            });
+            ({ rule,count } = evaluatePatternRule({ ...rule,Expressions:Object.fromEntries(fields) },0,
+                evaluateSketchParameters(project.Parameters ?? [])));
+            const expressions = fields.filter(([,entry]) => {
+                const bare = entry.Text.replace(/^[+-]/,"");
+                return !(bare && sketchNumberToken.exec(bare)?.[0] === bare);
+            });
+            rule.Expressions = expressions.length ? Object.fromEntries(expressions) : undefined;
+        }
+        const next = regenerateLinkedDrawings(resizeSketchCopyGroup(before,rule,count));
+        return { before,next,Type,Group };
+    }
+    function sketchCopyDifference(before,after) {
+        const old = new Map(before.map(item => [item.key,item])), current = new Map(after.map(item => [item.key,item]));
+        return { added:after.filter(item => !old.has(item.key)), removed:before.filter(item => !current.has(item.key)),
+            moved:after.filter(item => {
+                const prior = old.get(item.key);
+                return prior && (prior.outline.length !== item.outline.length || item.outline.some(({X,Y},i) =>
+                    Math.hypot(X-prior.outline[i].X,Y-prior.outline[i].Y) > 1e-7));
+            }) };
+    }
+    function previewSketchPattern() {
+        if (!sketchCopyDialog.open || sketchCopyMode !== "Pattern") return;
+        sketchPatternPreview.replaceChildren();
+        sketchPatternSummary.textContent = "";
+        byId("sketch-copy-error").textContent = "";
+        try {
+            const { before,next,Group } = sketchCopyPlan();
+            const old = before.filter(item => item.instance?.Group === Group), after = next.filter(item => item.instance?.Group === Group);
+            const { added,removed,moved } = sketchCopyDifference(old,after);
+            const append = (item,style) => {
+                const outline = item.outline.map(({X,Y}) => [X,Y]);
+                const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+                path.setAttribute("d","M "+svgPoints(outline)+(item.open ? "" : " Z"));
+                if (style) path.classList.add(style);
+                sketchPatternPreview.append(path);
+            };
+            for (const item of after) append(item);
+            for (const item of removed) append(item,"removed");
+            sketchPatternSummary.textContent = `${after.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`;
+            byId("sketch-copy-apply").disabled = false;
+        } catch (error) {
+            byId("sketch-copy-error").textContent = error.message;
+            byId("sketch-copy-apply").disabled = true;
+        }
+    }
     sketchCopyForm.onsubmit = event => {
         event.preventDefault();
         try {
-            const before = allDrawings();
-            const Source = sketchCopyFields.Source.value;
-            const source = before.find(drawing => !drawing.instance && drawing.key === Source);
-            if (!source) throw new Error("Choose an original drawing.");
-            const Type = sketchCopyMode === "Mirror" ? "Mirror" : sketchCopyFields.Type.value;
-            const count = Type === "Mirror" ? 1 : sketchCopyFields.Count.valueAsNumber;
-            const Group = sketchCopyEdit?.Group ?? crypto.randomUUID();
-            const previous = before.filter(drawing => drawing.instance?.Group === Group);
-            if (!Number.isInteger(count) || count < 1 || before.length-previous.length+count > 64)
-                throw new Error("Choose a copy count that keeps the sketch within 64 drawings.");
-            const rule = { Type,Source,Group };
-            if (Type === "Mirror") {
-                rule.Axis = sketchMirrorAxes[Number(sketchCopyFields.Axis.value)];
-                if (!rule.Axis) throw new Error("Choose a mirror line.");
-            } else if (Type === "Linear") {
-                rule.Step = [readLength(sketchCopyFields.X),readLength(sketchCopyFields.Y)];
-                if (!rule.Step.every(Number.isFinite) || Math.hypot(...rule.Step) < 1e-7)
-                    throw new Error("Enter a nonzero X or Y step.");
-            } else {
-                rule.Center = [readLength(sketchCopyFields.CenterX),readLength(sketchCopyFields.CenterY)];
-                rule.Angle = sketchCopyFields.Angle.valueAsNumber;
-                const angles = new Set([0]);
-                if (!rule.Center.every(Number.isFinite) || !Number.isFinite(rule.Angle))
-                    throw new Error("Enter a valid center and angle.");
-                for (let i = 1; i <= count; i++) {
-                    const angle = Math.round(((i*rule.Angle%360+360)%360)*1e6)%360000000;
-                    if (angles.has(angle)) throw new Error("Choose an angle that gives each copy a distinct position.");
-                    angles.add(angle);
-                }
-            }
-            const next = before.filter(drawing => drawing.instance?.Group !== Group);
-            const copies = Array.from({length:count},(_,i) => ({
-                ...(previous.find(drawing => drawing.instance.Index === i+1) ?? { key:crypto.randomUUID() }),
-                instance:{ ...rule,Index:i+1 }
-            }));
-            next.splice(previous.length ? before.indexOf(previous[0]) : next.length,0,...copies);
-            commitRelationEdit(before,regenerateLinkedDrawings(next),relations);
+            const { before,next,Type } = sketchCopyPlan();
+            commitRelationEdit(before,next,relations);
             sketchCopyDialog.close();
             status.textContent = linkedCopyName(Type) + " updated. Edit the original to reshape the linked copies.";
         } catch (error) { byId("sketch-copy-error").textContent = error.message; }
@@ -4395,7 +4566,7 @@ function startViewer() {
         reference = calibration = null;
         drawReference();
     };
-    function addDrawingCenter(profile, open, index) {
+    function sketchDrawingCenter(profile,open) {
         if (profile.length < (open ? 2 : 3)) return;
         let x = 0, y = 0, weight = 0;
         for (let i = 0; i < profile.length - (open ? 1 : 0); i++) {
@@ -4407,10 +4578,15 @@ function startViewer() {
         }
         if (Math.abs(weight) < 1e-9) return;
         const divisor = (open ? 2 : 3)*weight;
+        return [x/divisor,y/divisor];
+    }
+    function addDrawingCenter(profile, open, index) {
+        const center = sketchDrawingCenter(profile,open);
+        if (!center) return;
         const marker = document.createElementNS("http://www.w3.org/2000/svg","circle");
         marker.dataset.drawing = index;
-        marker.setAttribute("cx",110+x/divisor);
-        marker.setAttribute("cy",110-y/divisor);
+        marker.setAttribute("cx",110+center[0]);
+        marker.setAttribute("cy",110-center[1]);
         marker.setAttribute("r",sketchPointRadius);
         const title = document.createElementNS("http://www.w3.org/2000/svg","title");
         title.textContent = "Hold to move drawing";
@@ -5764,6 +5940,70 @@ function startViewer() {
         });
         return changed ? evaluated : original;
     }
+    function savedSketchPatterns(part) {
+        const groups = new Map();
+        const outlines = [...sketchProfiles(part),...(part.OpenPaths ?? [])];
+        const sources = [...(part.SketchControls ?? []).map((Controls,i) => ({ Controls,Outline:outlines[i] })),
+            ...(part.LoopSources ?? []),...(part.ConstructionGeometry ?? [])];
+        for (const { Controls,Outline } of sources) {
+            const rule = Controls?.Instance;
+            if (!rule || rule.Type === "Mirror") continue;
+            if (!groups.has(rule.Group)) groups.set(rule.Group,{ rule,copies:[] });
+            groups.get(rule.Group).copies.push({ key:Controls.Key,outline:Outline ?? [] });
+        }
+        return groups;
+    }
+    function updatedSketchPatterns(part,values) {
+        if (!values || part.Kind !== "Sketch") return [];
+        const updated = [];
+        for (const { rule,copies } of savedSketchPatterns(part).values()) {
+            if (!rule.Expressions) continue;
+            const count = copies.length;
+            try {
+                const next = evaluatePatternRule(rule,count,values);
+                const before = rule.Type === "Linear" ? rule.Step : [...rule.Center,rule.Angle,rule.Radius ?? 0];
+                const after = rule.Type === "Linear" ? next.rule.Step : [...next.rule.Center,next.rule.Angle,next.rule.Radius ?? 0];
+                if (next.count !== count || before.some((value,i) => Math.abs(value-after[i]) > 1e-9))
+                    updated.push({ ...next,oldCount:count });
+            } catch (error) { throw new Error(`${part.Name} · ${linkedCopyName(rule.Type)}: ${error.message}`); }
+        }
+        return updated;
+    }
+    function savePatternGeometry(part,items) {
+        const { closed,allPaths,loops } = sketchProfileBoundaries(items);
+        const LoopProfiles = loops.map((loop,i) => ({ Profile:closed.length+i,Keys:loop.keys,Signature:loop.signature }));
+        const loopKeys = new Set(loops.flatMap(loop => loop.keys));
+        const paths = allPaths.filter(item => !loopKeys.has(item.key));
+        const closedEntities = [...closed,...loops.map(({ points }) => ({
+            outline:points.map(([X,Y]) => ({X,Y})),rules:[]
+        }))];
+        const records = [...closedEntities,...paths], profiles = closedEntities.map(item => item.outline);
+        const guides = items.filter(item => item.construction);
+        const constraints = records.map(item => item.rules.length ? item.rules : null);
+        const locks = records.map(item => item.locks ?? null);
+        const dimensions = closedEntities.map(item => item.dimensions ?? null);
+        const SketchProfileIds = closed.map(item => item.originalProfile === undefined ? null :
+            sketchProfileIdentity(part,item.originalProfile) ?? null);
+        for (const loop of loops) {
+            const original = part.LoopProfiles?.find(item => JSON.stringify(item.Signature) === JSON.stringify(loop.signature));
+            SketchProfileIds.push(original ? sketchProfileIdentity(part,original.Profile) ?? null : null);
+        }
+        if (records.length > 64) throw new Error("The pattern exceeds 64 profiles and paths.");
+        return { ...part,
+            Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
+            OpenPaths:paths.length ? paths.map(item => item.outline) : undefined,
+            Constraints:constraints.some(Boolean) ? constraints : undefined,LockedDimensions:locks.some(Boolean) ? locks : undefined,
+            Dimensions:dimensions.some(Boolean) ? dimensions : undefined,
+            SketchControls:records.map(item => item.key ? saveSketchControls(item) : null),
+            SketchProfileIds:SketchProfileIds.some(Boolean) ? SketchProfileIds : undefined,
+            SketchRegions:part.SketchRegions ? sketchNestedRegions(profiles) : undefined,
+            LoopProfiles:LoopProfiles.length ? LoopProfiles : undefined,
+            LoopSources:loopKeys.size ? allPaths.filter(item => loopKeys.has(item.key)).map(saveSketchSource) : undefined,
+            ConstructionGeometry:guides.length ? guides.map(item => ({
+                ...saveSketchSource(item),Open:item.open,Dimensions:item.dimensions
+            })) : undefined
+        };
+    }
     function rebuildParameterSnapshot(parts,values,moves,eligible) {
         const rebuilt = parts.slice(), resolved = new Set(), resolving = new Set();
         const sourceIndex = part => part.SketchId ? rebuilt.findIndex(item =>
@@ -5774,7 +6014,7 @@ function startViewer() {
             resolving.add(i);
             const part = rebuilt[i];
             if (part.Kind === "Sketch" && (!eligible || eligible.has(part.WebFeatureId))) {
-                let changed = evaluatePartDimensions(part,values) !== part.SketchRelations;
+                let changed = evaluatePartDimensions(part,values) !== part.SketchRelations || updatedSketchPatterns(part,values).length > 0;
                 for (const ref of part.SketchProjections ?? []) {
                     const target = rebuilt.findIndex(item => item.WebFeatureId === ref.Target);
                     update(target);
@@ -5785,11 +6025,12 @@ function startViewer() {
                 const index = sourceIndex(part);
                 update(index);
                 if (index >= 0 && rebuilt[index] !== parts[index]) {
-                    const profile = part.SketchProfileIndex ?? 0, source = rebuilt[index];
+                    const original = part.SketchProfileIndex ?? 0, source = rebuilt[index];
+                    const profile = locateSketchProfile(source,sketchProfileIdentity(parts[index],original),original);
                     if (part.Kind !== "Extrusion" || source.SketchRegions?.[profile]?.Holes?.length ||
                         !isSketchRegion(source,profile))
                         throw new Error(`${part.Name} needs a recorded extrusion step to rebuild this profile.`);
-                    rebuilt[i] = { ...part,Profile:sketchProfiles(source)[profile] };
+                    rebuilt[i] = { ...part,Profile:sketchProfiles(source)[profile],SketchProfileIndex:profile };
                 }
             }
             resolving.delete(i);
@@ -5863,14 +6104,20 @@ function startViewer() {
             if (step.Type === "sketch") sources.add(step.Args.Part);
             else if (step.Type === "capture") step.Changes.forEach(part => sources.add(part));
         }
-        let changed = false;
-        for (const part of sources) if (evaluatePartDimensions(part,values) !== part.SketchRelations) changed = true;
+        let changed = false, patternTopology = false;
+        for (const part of sources) {
+            const patterns = updatedSketchPatterns(part,values);
+            if (evaluatePartDimensions(part,values) !== part.SketchRelations || patterns.length) changed = true;
+            if (patterns.some(pattern => pattern.count !== pattern.oldCount)) patternTopology = true;
+        }
         if (!changed) return { records,parts:project.Parts,history:priorHistory };
         if (!priorHistory) {
             const parts = rebuildParameterSnapshot(project.Parts,values);
             return { records,parts,history:{ Schema:1,Base:parts,Steps:[] } };
         }
-        const replay = { values,steps:new Map() };
+        const baseline = patternTopology ? new Map() : null;
+        if (baseline) replayFeatureHistory(priorHistory,null,baseline);
+        const replay = { values,steps:new Map(),baseline };
         const parts = replayFeatureHistory(priorHistory,replay);
         return { records,parts,history:replay.history };
     }
@@ -5887,7 +6134,7 @@ function startViewer() {
             const preview = previewParameterChanges(records,values);
             const before = new Map(project.Parts.map(part => [part.WebFeatureId,part]));
             const changes = [];
-            let dimensions = 0, bodies = 0;
+            let dimensions = 0, bodies = 0, patterns = 0;
             for (const part of preview.parts) {
                 const prior = before.get(part.WebFeatureId);
                 if (part === prior) continue;
@@ -5899,6 +6146,14 @@ function startViewer() {
                             changes.push(`${part.Name} · ${item.Kind} · ${dimensionCaption(original)} → ${dimensionCaption(item)}`);
                         }
                     });
+                    const previousPatterns = prior ? savedSketchPatterns(prior) : new Map();
+                    for (const [group,{ rule,copies }] of savedSketchPatterns(part)) {
+                        const original = previousPatterns.get(group)?.copies ?? [];
+                        const { added,removed,moved } = sketchCopyDifference(original,copies);
+                        if (!added.length && !removed.length && !moved.length) continue;
+                        patterns++;
+                        changes.push(`${part.Name} · ${linkedCopyName(rule.Type)} · ${original.length} → ${copies.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`);
+                    }
                 } else if (!prior || featureFingerprint([part]) !== featureFingerprint([prior])) {
                     bodies++;
                     changes.push(`${part.Name} · ${prior ? "Rebuilt" : "Added"}`);
@@ -5915,11 +6170,12 @@ function startViewer() {
                 return item;
             }));
             parametersChanges.hidden = !changes.length;
-            parametersSummary.textContent = dimensions || bodies ?
-                `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update.` :
+            const patternSummary = patterns ? ` · ${patterns} ${patterns === 1 ? "pattern" : "patterns"}` : "";
+            parametersSummary.textContent = dimensions || bodies || patterns ?
+                `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${patternSummary}.` :
                 "No geometry changes.";
             parameterPreview = { ...preview,project };
-            parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !dimensions && !bodies;
+            parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !dimensions && !bodies && !patterns;
         } catch (error) {
             parametersError.textContent = error.message;
             parametersError.hidden = false;
@@ -5944,7 +6200,8 @@ function startViewer() {
             part.ConstructionGeometry?.some(guide => guide.Controls?.Instance);
         const SketchRelations = evaluatePartDimensions(part,values);
         const dimensionChanged = SketchRelations !== part.SketchRelations;
-        if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged) return part;
+        const patterns = updatedSketchPatterns(part,values);
+        if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged && !patterns.length) return part;
         const SketchProjections = part.SketchProjections?.length &&
             projectReferences(part.SketchProjections,upstream,part,moves);
         const { entries } = restoreSketchEntries(part);
@@ -5967,9 +6224,12 @@ function startViewer() {
             if (arc) seeds = resizeTangentFillet(seeds,arc,relation.Value/(relation.Kind === "Diameter" ? 2 : 1),explicit) ?? seeds;
         }
         const single = changedDimensions.length === 1 ? changedDimensions[0] : null;
-        const solved = regenerateLinkedDrawings(single ?
+        let solved = single ?
             solveDrivingDimension(seeds,explicit,single,explicit.filter(item => item !== single),SketchProjections || []) :
-            resolveRelations(seeds,explicit,null,SketchProjections || []));
+            resolveRelations(seeds,explicit,null,SketchProjections || []);
+        for (const { rule,count } of patterns) solved = resizeSketchCopyGroup(solved,rule,count);
+        solved = regenerateLinkedDrawings(solved);
+        if (patterns.length) return savePatternGeometry({ ...part,SketchRelations,SketchProjections:SketchProjections || undefined },solved);
         const profiles = sketchProfiles(part).slice(), paths = (part.OpenPaths ?? []).slice();
         const controls = part.SketchControls?.slice() ?? [], sources = part.LoopSources?.slice() ?? [];
         const guides = part.ConstructionGeometry?.slice() ?? [];
@@ -6786,6 +7046,8 @@ function startViewer() {
             const dimensions = closed.map(drawing => drawing.dimensions ?? null);
             const locks = [...closed,...paths].map(drawing => drawing.locks ?? null);
             const controls = [...closed,...paths].map(drawing => drawing.shape ? saveSketchControls(drawing) : null);
+            const SketchProfileIds = closed.map(item => previous && item.originalProfile !== undefined ?
+                sketchProfileIdentity(previous,item.originalProfile) ?? null : null);
             const plane = byId("plane-choice").value;
             const offset = readLength(byId("plane-offset"));
             if (editing < 0 && (!Number.isFinite(offset) || Math.abs(offset) > 10000))
@@ -6804,6 +7066,7 @@ function startViewer() {
                 Dimensions:dimensions.some(Boolean) ? dimensions : undefined,
                 LockedDimensions:locks.some(Boolean) ? locks : undefined,
                 SketchControls:controls.some(Boolean) ? controls : undefined,
+                SketchProfileIds:SketchProfileIds.some(Boolean) ? SketchProfileIds : undefined,
                 SketchRegions:nestedSketchHoles ? sketchNestedRegions(profiles) : undefined,
                 SketchRelations:relations.length ? relations : undefined,
                 SketchProjections:sketchProjections.length ? sketchProjections : undefined,
@@ -6838,7 +7101,7 @@ function startViewer() {
                         Label:"Extrude · " + { add:"Add",cut:"Cut",merge:"Merge" }[operation],
                         Args:{ Sources:[{ Sketch:id,Profile:loops.length && profiles.length === 1 ? 0 : -1,Link:link }],
                             Distance:height,Operation:operation,
-                            Body:bodyIndex >= 0 ? list[bodyIndex].WebFeatureId : undefined } };
+                            Body:bodyIndex >= 0 ? list[bodyIndex].WebFeatureId : undefined,StableRegions:true } };
                     parts = applyHistoryFeature(parts,step);
                     history.Steps.push(step);
                 }
@@ -6875,7 +7138,7 @@ function startViewer() {
                                 throw new Error(`The loop used by ${step.Label} no longer closes.`);
                             throw new Error(`The profile used by ${step.Label} was removed.`);
                         }
-                        return { ...source,Profile:profile };
+                        return { ...source,Profile:profile,ProfileKey:sketchProfileIdentity(list[index],profile) };
                     }) } };
                 });
                 history = { ...history,Steps:steps };

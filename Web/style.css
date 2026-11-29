@@ -270,6 +270,13 @@ main { border: 0; }
 #sketch-copy-form label { display: grid; grid-template-columns: 1fr minmax(96px, 55%); align-items: center; gap: 8px; }
 #sketch-copy-form :is(input,select) { width: 100%; background: #101a29; border: 1px solid #526981; border-radius: 4px; color: inherit; padding: 4px; }
 #sketch-copy-error { margin: 0; color: #ffb2bf; }
+#sketch-copy-dialog:has(#sketch-copy-pattern:not([hidden])) { inset-inline: auto 12px; margin-inline: 0; max-height: calc(100dvh - 24px); overflow: auto; }
+#sketch-copy-dialog:has(#sketch-copy-pattern:not([hidden]))::backdrop { background: #09101c30; }
+#sketch-pattern-hint { margin: 0; color: #b0c3d8; }
+#sketch-pattern-summary { color: #a9e4d4; }
+#sketch-pattern-preview { pointer-events: none; }
+#sketch-pattern-preview path { fill: none; stroke: #79f4c6; stroke-width: 2.6; vector-effect: non-scaling-stroke; }
+#sketch-pattern-preview .removed { stroke: #ff9e86; stroke-dasharray: 5 3; }
 #sketch-dimension-dialog, #parameters-dialog { width: min(360px,calc(100% - 24px)); border: 1px solid #3b5069; border-radius: 8px; background: #172435; color: #e5efff; padding: 12px; }
 #parameters-dialog { width: min(640px,calc(100% - 34px)); max-height: calc(100dvh - 24px); overflow: auto; }
 #parameters-form, #parameters-rows { display: grid; gap: 8px; }
