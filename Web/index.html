@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-57">
+<link rel="stylesheet" href="style.css?v=workspace-58">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="export" type="button" disabled>Export STL</button>
@@ -73,6 +73,7 @@
     <button type="button" data-shape="Slot">Slot</button>
     <button type="button" id="sketch-break" aria-pressed="false">Break</button>
     <button type="button" id="sketch-offset" aria-pressed="false">Offset</button>
+    <button type="button" id="project-geometry" aria-pressed="false">Project Geometry</button>
   </div></details></div><select id="shape" hidden><option>Polygon</option><option>Rectangle</option><option>Circle</option><option>Triangle</option><option>Open path</option><option>Line</option><option>Ellipse</option><option>Hexagon</option><option>Arc</option><option>Three-point circle</option><option>Three-point rectangle</option><option>Slot</option></select></nav>
 <main>
   <div id="workspace">
@@ -134,6 +135,7 @@
   </div>
   <section id="sketch" hidden>
     <svg id="sketch-plane" tabindex="-1" aria-label="Sketch plane">
+      <g id="sketch-projection-targets" aria-hidden="true"></g>
       <defs><pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M 10 0 H 0 V 10" fill="none" stroke="#29415a" stroke-width=".4"/></pattern></defs>
       <g id="sketch-surface">
       <rect width="220" height="220" fill="#26394c" fill-opacity=".18"/>
@@ -141,6 +143,7 @@
       <image id="reference-overlay" preserveAspectRatio="none" pointer-events="none"/>
       <path d="M110 0 V220" stroke="#4b8474" stroke-width=".45"/><path d="M0 110 H220" stroke="#8a6265" stroke-width=".45"/>
       <path id="face-guide" fill="none" stroke="#9eb7d1" stroke-width=".6" stroke-dasharray="2 1"/>
+      <g id="sketch-projections" aria-hidden="true"></g>
       <g id="sketch-drawings"></g>
       <circle id="sketch-origin" cx="110" cy="110" r="1.1" fill="#122438" stroke="#83cbff" stroke-width=".5"/><text x="112" y="114" fill="#83cbff" font-size="2.8">Origin</text>
       <polygon id="outline"/>
@@ -178,6 +181,7 @@
     <label>Drawing <select id="sketch-drawing-choice"></select></label>
     <button id="add-sketch-drawing" type="button">Start another drawing</button>
     <p id="sketch-conflict-summary" hidden></p>
+    <ul id="sketch-projection-list" aria-label="Projected geometry" hidden></ul>
     <ul id="sketch-relations" aria-label="Sketch constraints" hidden></ul>
   </aside>
   </div>
@@ -223,6 +227,6 @@
     <div class="history-actions"><button id="history-cancel" type="button">Cancel</button><button type="submit">Rebuild</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-17" defer></script><script src="viewer.js?v=workspace-57" defer></script>
+<script src="sketch.js?v=editor-17" defer></script><script src="viewer.js?v=workspace-58" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

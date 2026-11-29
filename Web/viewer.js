@@ -263,6 +263,7 @@ function startViewer() {
         const [x,y] = screenProjector(frame,width,height)(frame.origin);
         sketchSurface.setAttribute("transform",
             `matrix(${a} ${b} ${c} ${d} ${x-110*(a+c)} ${y-110*(b+d)})`);
+        paintProjectionTargets(frame,width,height);
     }
 
     function draw() {
@@ -639,8 +640,18 @@ function startViewer() {
     }
     function replayFeatureHistory(history) {
         let parts = history.Base.slice();
+        const moves = new Map();
+        const trackMove = (step,sign) => {
+            if (step.Type !== "move") return;
+            for (const id of step.Args.Targets) {
+                const before = moves.get(id) ?? [0,0,0];
+                moves.set(id,before.map((value,i) => value+sign*step.Args.Offset[i]));
+            }
+        };
+        for (const step of history.Steps) trackMove(step,1);
         for (const [index,step] of history.Steps.entries()) {
-            try { parts = applyHistoryFeature(parts,step); }
+            trackMove(step,-1);
+            try { parts = applyHistoryFeature(parts,step,moves); }
             catch (error) { throw new Error(`Step ${index+1} (${step.Label}) failed. ${error.message}`); }
         }
         return parts;
@@ -650,7 +661,7 @@ function startViewer() {
         if (index < 0) throw new Error("A required sketch or body is missing.");
         return index;
     }
-    function applyHistoryFeature(parts,step) {
+    function applyHistoryFeature(parts,step,moves) {
         const { Args:args,Type:type } = step;
         if (type === "capture") {
             if (featureFingerprint(parts) !== step.Input)
@@ -669,11 +680,14 @@ function startViewer() {
             return [...parts,Kind === "Cylinder" ? { ...args.Part,Depth:Width } : args.Part];
         }
         if (type === "sketch") {
-            if (!args.Anchor) return [...parts,args.Part];
-            const { Anchor:anchor,Part:sketch } = args;
-            const face = replayPlanarFace(parts[featureIndex(parts,anchor.Target)],anchor.Point,anchor.Frame);
-            const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
-            return [...parts,{ ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z }];
+            let sketch = args.Part;
+            if (args.Anchor) {
+                const anchor = args.Anchor;
+                const face = replayPlanarFace(parts[featureIndex(parts,anchor.Target)],anchor.Point,anchor.Frame);
+                const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
+                sketch = { ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z };
+            }
+            return [...parts,updateProjectedSketch(sketch,parts,moves)];
         }
         if (type === "extrude") {
             let result = [...parts];
@@ -820,7 +834,7 @@ function startViewer() {
             if (!triangles.length) throw new Error("The operation leaves no solid geometry.");
             updated = meshBody(part.Name,triangles);
         } else {
-            updated = applyRecordedTool(type,part,args);
+            updated = applyRecordedTool(type,part,args,step.Id);
         }
         return parts.flatMap((item,i) => i === consumed ? [] : [i === index ?
             { ...updated,WebFeatureId:part.WebFeatureId } : item]);
@@ -828,9 +842,17 @@ function startViewer() {
     function commitFeature(type,label,args,nextSelection,minimumVersion = 11) {
         const step = { Id:crypto.randomUUID(),Type:type,Label:label,Args:args };
         if (type === "primitive" || type === "sketch") step.Args.Part = { ...args.Part,WebFeatureId:step.Id };
-        const parts = applyHistoryFeature(project.Parts,step);
-        return changeParts(parts,typeof nextSelection === "function" ? nextSelection(parts) : nextSelection,
-            minimumVersion,project.Bed,appendFeature(step));
+        try {
+            const history = appendFeature(step);
+            const affectsProjection = ["move","delete"].includes(type) && project.Parts.some(part =>
+                part.SketchProjections?.length && (type === "move" && args.Targets.includes(part.WebFeatureId) ||
+                    !args.Targets.includes(part.WebFeatureId) && part.SketchProjections.some(ref => args.Targets.includes(ref.Target))));
+            if (type === "delete" && affectsProjection)
+                throw new Error("Remove the sketch projections that use this body before deleting it.");
+            const parts = affectsProjection ? replayFeatureHistory(history) : applyHistoryFeature(project.Parts,step);
+            return changeParts(parts,typeof nextSelection === "function" ? nextSelection(parts) : nextSelection,
+                minimumVersion,project.Bed,history);
+        } catch (error) { status.textContent = error.message; return false; }
     }
     function historyFields(step) {
         const args = step.Args;
@@ -851,6 +873,9 @@ function startViewer() {
                 [["add","Join"],["subtract","Cut"],["intersect","Intersect"]]]];
             case "hole": return [
                 ["Amount","Diameter",args.Amount],
+                ...["X","Y","Z"].filter(axis => Number.isFinite(args.Request.Point?.[axis]) &&
+                    Math.abs(args.Request.Frame?.Horizontal?.[axis] ?? 0)+Math.abs(args.Request.Frame?.Vertical?.[axis] ?? 0) > 1e-7)
+                    .map(axis => ["Point"+axis,"Center "+axis,args.Request.Point[axis]]),
                 ...(args.Request.Through ? [] : [["Depth","Depth",args.Request.Depth]]),
                 ...(args.Request.HoleType === "Straight" ? [] : [["SeatDiameter","Opening diameter",args.Request.SeatDiameter],
                     ["SeatSize",args.Request.HoleType === "Countersink" ? "Included angle (°)" : "Seat depth",
@@ -938,6 +963,7 @@ function startViewer() {
                     if (step.Type === "primitive") args.Part[key] = value;
                     else if (step.Type === "scale") args.Factors[Number(key)] = value;
                     else if ((step.Type === "move" || step.Type === "linear-pattern") && /^\d$/.test(key)) args.Offset[Number(key)] = value;
+                    else if (step.Type === "hole" && key.startsWith("Point")) args.Request.Point[key.at(-1)] = value;
                     else if (step.Type === "hole" && key !== "Amount") args.Request[key] = value;
                     else args[key] = value;
                 }
@@ -1531,7 +1557,7 @@ function startViewer() {
             dot(u,worldPoint(face.Frame.Vertical))*dot(v,worldPoint(face.Frame.Horizontal)) > .9999) return face;
         throw new Error("The recorded point no longer lies on the required face.");
     }
-    function applyRecordedTool(type,part,args) {
+    function applyRecordedTool(type,part,args,stepId) {
         if (!geometryEngine) throw new Error("The geometry engine is still loading.");
         if (type === "thread") {
             const thread = (target,surface,reverse) => JSON.parse(geometryEngine.thread(JSON.stringify(target),surface,args.Metric,
@@ -1563,8 +1589,11 @@ function startViewer() {
             if (part.Kind !== "Mesh") return JSON.parse(geometryEngine.hole(JSON.stringify(request),args.Amount));
             if (!booleanEngine) throw new Error("The solid modeling engine is still loading.");
             const feature = { part,request,detail:{ face } };
-            meshHolePreview(feature,args.Amount);
-            return meshBody(part.Name,feature.editedMesh);
+            const { Origin } = meshHolePreview(feature,args.Amount);
+            const offset = [part.X,part.Y,part.Z];
+            const centers = (part.WebHoleCenters ?? []).map(center => ({ ...center,
+                Point:center.Point.map((value,i) => value+offset[i]) }));
+            return { ...meshBody(part.Name,feature.editedMesh),WebHoleCenters:[...centers,{ Id:stepId,Point:worldPoint(Origin) }] };
         }
         if (type !== "bevel") throw new Error("Unsupported feature type.");
         try { return JSON.parse(geometryEngine.bevel(JSON.stringify(request),args.Amount,args.Rounded)); }
@@ -2225,8 +2254,8 @@ function startViewer() {
         const [X,Y,Z] = modelPoint(part, [0,0,readLength(byId("plane-offset")) || 0]);
         return { ...part, X, Y, Z };
     }
-    byId("plane-choice").onchange = fit;
-    byId("plane-offset").oninput = redraw;
+    byId("plane-choice").onchange = () => { fit(); paintSketchProjections(); };
+    byId("plane-offset").oninput = () => { redraw(); paintSketchProjections(); };
     const outline = document.querySelector("#outline");
     const preview = byId("sketch-preview");
     const vertices = document.querySelector("#vertices");
@@ -2246,6 +2275,227 @@ function startViewer() {
     const canceledGeometryPointers = new Set();
     let rules = [];
     let drawingLocks = null;
+    let sketchProjections = [], drawingProjectionPins = [], projectionHover = null, projectionSnap = null;
+    const projectGeometryButton = byId("project-geometry");
+    const projectionOverlay = byId("sketch-projections");
+    const projectionTargets = byId("sketch-projection-targets");
+    const projectionRows = byId("sketch-projection-list");
+    const sourceProjectionCache = new WeakMap();
+    function projectionLocal(frame, world) {
+        const origin = modelPoint(frame,[0,0,0]);
+        const delta = subtract(world,origin);
+        return [[1,0,0],[0,1,0]].map(axis => dot(delta,subtract(modelPoint(frame,axis),origin)));
+    }
+    function projectionCandidates(part) {
+        if (sourceProjectionCache.has(part)) return sourceProjectionCache.get(part);
+        const at = [part.X,part.Y,part.Z], candidates = [];
+        const near = (a,b) => Math.hypot(...subtract(a,b)) < 1e-5;
+        const boxVertex = signs => [part.Width*signs[0]/2,part.Depth*signs[1]/2,part.Height*signs[2]];
+        if (part.Kind === "Sketch") {
+            const closed = sketchProfiles(part);
+            const profiles = [...closed,...(part.OpenPaths ?? [])];
+            profiles.forEach((points,profile) => {
+                const open = profile >= closed.length;
+                const control = part.SketchControls?.[profile]?.Key;
+                const loop = part.LoopProfiles?.find(item => item.Profile === profile)?.Signature;
+                for (let i = 0; i < points.length-(open ? 1 : 0); i++) {
+                    const world = [points[i],points[(i+1)%points.length]].map(({X,Y}) => modelPoint(part,[X,Y,0]));
+                    const identifier = control ? { Control:control } : loop ? { Loop:loop } :
+                        { Profile:profile,Local:world.map(point => subtract(point,at)) };
+                    candidates.push({ locator:{ Type:"SketchEdge",Edge:i,...identifier },world });
+                }
+            });
+        } else {
+            const mesh = solidMesh(part.Hidden ? { ...part,Hidden:false } : part);
+            const { creases,centers } = buildMeasurementGeometry(mesh);
+            const labeled = new Map();
+            const labelVertex = point => {
+                const key = point.map(value => Math.round(value*1e5)).join(",");
+                return labeled.get(key);
+            };
+            function recordVertex(point, label) {
+                labeled.set(point.map(value => Math.round(value*1e5)).join(","),label);
+            }
+            if (part.Kind === "Box") for (const x of [-1,1]) for (const y of [-1,1]) for (const z of [0,1])
+                recordVertex(boxVertex([x,y,z]).map((value,i) => value+at[i]),[x,y,z]);
+            if (part.Kind === "Extrusion") part.Profile.forEach(({X,Y},i) => {
+                for (const z of [0,1]) recordVertex(modelPoint(part,[X,Y,z*part.Height]),[i,z]);
+            });
+            for (const { a,b } of creases) {
+                // Keep endpoint order stable so a point snapped at a fraction of the edge can follow it.
+                let world = [a.point,b.point].map(point => point.slice());
+                world.sort((a,b) => a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);
+                let locator = { Type:"Edge",Local:world.map(point => subtract(point,at)) };
+                const labels = world.map(labelVertex);
+                if (labels.every(Boolean)) {
+                    const paired = labels.map((label,i) => ({ label,point:world[i] }))
+                        .sort((a,b) => a.label.join(",").localeCompare(b.label.join(",")));
+                    locator = { Type:part.Kind === "Box" ? "BoxEdge" : "ExtrusionEdge",Vertices:paired.map(item => item.label) };
+                    world = paired.map(item => item.point);
+                }
+                candidates.push({ locator,world });
+            }
+            for (const [index,hole] of (part.Holes ?? []).entries()) {
+                const { X:u,Y:v } = hole.Center;
+                const ends = hole.Through ? [false,true] : [!!hole.FromEnd];
+                for (const end of ends) {
+                    const world = hole.Axis === "Profile" && part.Kind === "Extrusion" ?
+                        modelPoint(part,[u,v,end ? part.Height : 0]) :
+                        hole.Axis === "X" ? [part.X+(end ? 1 : -1)*part.Width/2,part.Y+u,part.Z+part.Height/2+v] :
+                        hole.Axis === "Y" ? [part.X+u,part.Y+(end ? -1 : 1)*part.Depth/2,part.Z+part.Height/2+v] :
+                        [part.X+u,part.Y+v,part.Z+(end ? part.Height : 0)];
+                    candidates.push({ locator:{ Type:"Hole",Index:index,Axis:hole.Axis,End:end },world:[world] });
+                }
+            }
+            for (const hole of part.WebHoleCenters ?? [])
+                candidates.push({ locator:{ Type:"MeshHole",Id:hole.Id },world:[hole.Point.map((value,i) => value+at[i])] });
+            for (const { center } of centers) {
+                if (candidates.some(item => ["Hole","MeshHole"].includes(item.locator.Type) && near(item.world[0],center))) continue;
+                candidates.push({ locator:{ Type:"Rim",Local:[subtract(center,at)] },world:[center] });
+            }
+        }
+        sourceProjectionCache.set(part,candidates);
+        return candidates;
+    }
+    function projectionWorld(parts,ref) {
+        const part = parts[featureIndex(parts,ref.Target)], locator = ref.Locator;
+        const key = JSON.stringify(locator);
+        const feature = projectionCandidates(part).find(item => item.locator.Type === locator.Type &&
+            (locator.Local ? item.locator.Local?.every((point,i) => Math.hypot(...subtract(point,locator.Local[i])) < 1e-5) :
+                JSON.stringify(item.locator) === key));
+        if (!feature) throw new Error(`A projected reference on ${part.Name} is missing. Restore the source or remove the projection.`);
+        return feature.world;
+    }
+    function projectReferences(refs,parts,frame,moves) {
+        const sketchMove = moves?.get(frame.WebFeatureId) ?? [0,0,0];
+        return refs.map(ref => {
+            const bodyMove = moves?.get(ref.Target) ?? [0,0,0];
+            const points = projectionWorld(parts,ref).map(point => projectionLocal(frame,
+                point.map((value,i) => value+bodyMove[i]-sketchMove[i])));
+            return { ...ref,Points:points };
+        });
+    }
+    function projectionPinRelations(items,refs) {
+        const byId = new Map(refs.map(ref => [ref.Id,ref.Points]));
+        return items.flatMap(drawing => (drawing.projectionPins ?? []).map(({ Vertex,Id,T }) => {
+            const chart = byId.get(Id);
+            if (!chart?.length || !drawing.points[Vertex]) throw new Error("A projected sketch point is missing.");
+            const Position = chart[0].map((value,i) => chart[1] ? value+(chart[1][i]-value)*T : value);
+            return { Kind:"Fix", A:{ Drawing:drawing.key,Point:Vertex },Position };
+        }));
+    }
+    function projectionSourceAllowed(part) {
+        if (part.Hidden || part === project.Parts[editing] || !part.WebFeatureId) return false;
+        if (editing < 0) return true;
+        const history = project.FeatureHistory, sketch = project.Parts[editing];
+        const sketchStep = history?.Steps.findIndex(step => step.Id === sketch.WebFeatureId) ?? -1;
+        if (sketchStep < 0) return false;
+        if (history.Base.some(item => item.WebFeatureId === part.WebFeatureId)) return true;
+        const sourceStep = history.Steps.findIndex(step =>
+            part.WebFeatureId === step.Id || part.WebFeatureId.startsWith(step.Id+":"));
+        return sourceStep >= 0 && sourceStep < sketchStep;
+    }
+    function projectionHit(event) {
+        const bounds = canvas.getBoundingClientRect(), frame = cameraFrame();
+        const screen = screenProjector(frame,bounds.width,bounds.height);
+        const cursor = [event.clientX-bounds.left,event.clientY-bounds.top];
+        const tolerance = event.pointerType === "touch" ? 17 : 10, planeFrame = sketchFrame();
+        let best;
+        for (const part of project.Parts) {
+            if (!projectionSourceAllowed(part)) continue;
+            let candidates;
+            try { candidates = projectionCandidates(part); } catch { continue; }
+            for (const { locator,world } of candidates) {
+                const [a,b] = world.map(screen), delta = b ? subtract(b,a) : [0,0];
+                const length = delta[0]**2+delta[1]**2, offset = subtract(cursor,a);
+                const fraction = length ? Math.max(0,Math.min(1,(offset[0]*delta[0]+offset[1]*delta[1])/length)) : 0;
+                const distance = Math.hypot(...offset.map((value,i) => value-delta[i]*fraction));
+                if (distance > tolerance) continue;
+                const local = world.map(point => projectionLocal(planeFrame,point));
+                if (b && Math.hypot(...subtract(local[0],local[1])) < 1e-7) continue;
+                const depth = dot(frame.rows[2],subtract(world[0].map((value,i) =>
+                    b ? value+(world[1][i]-value)*fraction : value),frame.target));
+                const priority = !b ? 0 : 1;
+                if (best && (priority > best.priority || priority === best.priority && (distance > best.distance+.1 ||
+                    Math.abs(distance-best.distance) <= .1 && depth >= best.depth))) continue;
+                best = { Target:part.WebFeatureId,Locator:locator,Points:local,distance,depth,priority };
+            }
+        }
+        return best;
+    }
+    function projectionLabel(ref) {
+        const type = ref.Locator.Type;
+        return ["Hole","MeshHole"].includes(type) ? "Hole center" : type === "Rim" ? "Circle center" : "Edge";
+    }
+    function paintSketchProjections() {
+        projectionOverlay.replaceChildren();
+        for (const ref of [...sketchProjections,...(projectionHover ? [projectionHover] : [])]) {
+            const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+            const [[x,y],end] = ref.Points;
+            const a = 110+x, b = 110-y;
+            path.setAttribute("d",end ? `M${a},${b} L${110+end[0]},${110-end[1]}` :
+                `M${a-2},${b}h4 M${a},${b-2}v4 M${a-1.5},${b}a1.5,1.5 0 1 0 3,0a1.5,1.5 0 1 0 -3,0`);
+            if (ref === projectionHover) path.classList.add("hover");
+            projectionOverlay.append(path);
+        }
+    }
+    function paintProjectionTargets(frame,width,height) {
+        if (sketchModify !== "project") {
+            if (projectionTargets.firstChild) projectionTargets.replaceChildren();
+            return;
+        }
+        const screen = screenProjector(frame,width,height), marks = new Set();
+        for (const part of project.Parts) if (projectionSourceAllowed(part)) {
+            let candidates;
+            try { candidates = projectionCandidates(part); } catch { continue; }
+            for (const { world } of candidates) {
+                if (world.length !== 1) continue;
+                const [x,y] = screen(world[0]).map(Math.round);
+                if (x < 0 || y < 0 || x > width || y > height) continue;
+                marks.add(`M${x-3},${y}h6 M${x},${y-3}v6`);
+            }
+        }
+        const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+        path.setAttribute("d",[...marks].join(" "));
+        projectionTargets.replaceChildren(path);
+    }
+    function drawProjectionList() {
+        projectionRows.hidden = !sketchProjections.length;
+        projectionRows.replaceChildren(...sketchProjections.map(ref => {
+            const row = document.createElement("li"), remove = document.createElement("button");
+            row.append(document.createTextNode(projectionLabel(ref)+" · "+
+                (project.Parts.find(part => part.WebFeatureId === ref.Target)?.Name ?? "Source")));
+            remove.type = "button";
+            remove.textContent = "Remove";
+            remove.onclick = () => {
+                try {
+                    const before = allDrawings();
+                    const updated = before.map(drawing => ({ ...drawing,projectionPins:drawing.projectionPins?.filter(pin => pin.Id !== ref.Id) }));
+                    commitRelationEdit(before,updated,relations,-1,sketchProjections.filter(item => item !== ref));
+                    status.textContent = "Projection removed.";
+                } catch (error) { status.textContent = error.message; }
+            };
+            row.append(remove);
+            return row;
+        }));
+    }
+    projectGeometryButton.onclick = () => {
+        projectGeometryButton.closest("details").open = false;
+        if (sketchModify === "project") { setSketchModify(null); sketchHint(); return; }
+        if (startDrawing()) setSketchModify("project");
+    };
+    function addSketchProjection(event) {
+        const hit = projectionHit(event);
+        if (!hit) { status.textContent = "Pick an edge or hole center on an earlier body or sketch."; return; }
+        const { Target,Locator,Points } = hit;
+        if (sketchProjections.some(ref => ref.Target === Target && JSON.stringify(ref.Locator) === JSON.stringify(Locator))) return;
+        topologyUndo.push(snapshot());
+        topologyRedo.length = 0;
+        sketchProjections = [...sketchProjections,{ Id:crypto.randomUUID(),Target,Locator,Points }];
+        projectionHover = null;
+        drawSketch();
+        status.textContent = projectionLabel(hit)+" projected. Press Esc, then snap a drawing point to it to link the point.";
+    }
     let relations = [], relationPicks = [], relationHover = null;
     let failedConstraint = null;
     const relationButtons = Object.fromEntries(["Coincident","Tangent","Equal","Parallel","Perpendicular","Concentric","Symmetry","Fix"].map(kind =>
@@ -2257,9 +2507,9 @@ function startViewer() {
     const mobilityPaths = [...byId("sketch-mobility").children];
     const mobilityKey = byId("sketch-mobility-key");
     let constraintStatusFrame = 0;
-    const related = drawing => drawing?.key && relations.some(relation =>
+    const related = drawing => !!drawing?.projectionPins?.length || drawing?.key && relations.some(relation =>
         sketchRelationReferences(relation).some(ref => ref.Drawing === drawing.key));
-    const snapshot = (items = drawings) => ({ drawings:items.slice(),relations });
+    const snapshot = (items = drawings) => ({ drawings:items.slice(),relations,projections:sketchProjections });
     const rulePicker = byId("constraint-rule");
     const vertexPicker = byId("constraint-vertex");
     rulePicker.onchange = () => {
@@ -2408,7 +2658,7 @@ function startViewer() {
             open, points: points.slice(), outline: outline.map(([X,Y]) => ({X,Y})), shape: tool, rules,
             originalProfile: drawings[activeDrawing]?.originalProfile, dimensions:drawings[activeDrawing]?.dimensions,
             axisAligned:drawings[activeDrawing]?.axisAligned, loopSource:drawings[activeDrawing]?.loopSource,
-            locks:drawingLocks };
+            locks:drawingLocks,projectionPins:drawingProjectionPins };
     }
     function allDrawings(closePolyline = false) {
         const result = [...drawings];
@@ -2496,6 +2746,7 @@ function startViewer() {
         shape.value = drawing?.shape ?? tool;
         rules = drawing?.rules ?? [];
         drawingLocks = drawing?.locks ?? null;
+        drawingProjectionPins = drawing?.projectionPins ?? [];
         points.splice(0,points.length,...(drawing?.points ?? []));
         redoPoints.length = 0;
         drawSketch();
@@ -2552,6 +2803,10 @@ function startViewer() {
     }
     function setSketchModify(mode) {
         sketchModify = mode;
+        projectionHover = projectionSnap = null;
+        projectGeometryButton.setAttribute("aria-pressed",mode === "project");
+        paintSketchProjections();
+        redraw();
         failedConstraint = null;
         relationPicks = [];
         relationHover = null;
@@ -2567,6 +2822,7 @@ function startViewer() {
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select a closed profile to offset.";
+        if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
         if (relationButtons[mode]) showRelationHint();
         drawRelationList();
     }
@@ -2582,7 +2838,7 @@ function startViewer() {
     }
     function restoreSketchDrawing(drawing,saved) {
         const key = typeof saved?.Key === "string" ? saved.Key : crypto.randomUUID();
-        drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true };
+        drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true,projectionPins:saved?.Pins ?? [] };
         if (saved?.Shape && shapePointCount(saved.Shape) &&
             (saved.Shape === "Arc" || saved.Shape === "Line") === drawing.open &&
             saved.Points?.length === shapePointCount(saved.Shape) && Array.isArray(saved.Points) &&
@@ -2606,6 +2862,7 @@ function startViewer() {
     }
     function saveSketchControls(drawing) {
         return { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
+            Pins:drawing.projectionPins?.length ? drawing.projectionPins : undefined,
             ...(drawing.shape && shapePointCount(drawing.shape) && { Shape:drawing.shape, Points:drawing.points }) };
     }
     function readSketchRelations(saved,items) {
@@ -2635,15 +2892,17 @@ function startViewer() {
                 [A.Edge,(A.Edge+1)%a.points.length].includes(A.Point) && b.shape === "Arc" && [0,1].includes(B.Point);
         });
     }
-    function resolveRelations(items,next,pin) {
-        if (!next.length) return items;
-        return solveSketchRelations(items,next,pin).map((drawing,i) =>
+    function resolveRelations(items,next,pin,refs = sketchProjections) {
+        const constraints = [...next,...projectionPinRelations(items,refs)];
+        if (!constraints.length) return items;
+        return solveSketchRelations(items,constraints,pin).map((drawing,i) =>
             drawing === items[i] ? drawing : regenerateDrawing(drawing));
     }
-    function commitRelationEdit(before,next,nextRelations,index = -1) {
+    function commitRelationEdit(before,next,nextRelations,index = -1,nextProjections = sketchProjections) {
         topologyUndo.push(snapshot(before));
         topologyRedo.length = 0;
         relations = nextRelations;
+        sketchProjections = nextProjections;
         failedConstraint = null;
         drawings.splice(0,drawings.length,...next);
         activateDrawing(index);
@@ -2663,7 +2922,9 @@ function startViewer() {
     }
     function relationEntity(drawing) {
         if (!["Rectangle","Triangle"].includes(drawing.shape)) return drawing;
+        if (drawing.shape === "Triangle" && drawing.projectionPins?.length) return drawing;
         return { ...drawing,shape:"Polygon",axisAligned:drawing.shape === "Rectangle",
+            projectionPins:drawing.projectionPins?.map(pin => ({ ...pin,Vertex:pin.Vertex === 1 ? 2 : pin.Vertex })),
             points:drawing.outline.map(({X,Y}) => [X,Y]) };
     }
     for (const [kind,button] of Object.entries(relationButtons)) button.onclick = () => {
@@ -2970,6 +3231,7 @@ function startViewer() {
         return -1;
     }
     function applySketchModify(event) {
+        if (sketchModify === "project") { addSketchProjection(event); return; }
         if (relationButtons[sketchModify]) { applySketchRelation(event); return; }
         try {
             if (sketchModify === "offset") {
@@ -3032,6 +3294,7 @@ function startViewer() {
         const previous = from.pop();
         drawings.splice(0,drawings.length,...previous.drawings);
         relations = previous.relations;
+        sketchProjections = previous.projections ?? [];
         setSketchModify(sketchModify);
         activateDrawing(-1);
         return true;
@@ -3199,6 +3462,7 @@ function startViewer() {
         const group = connectedDrawings(index);
         const groupKeys = new Set(group.map(i => drawings[i]?.key));
         if (group.some(i => (i === activeDrawing ? rules : drawings[i].rules).some(rule => Number(rule.Kind) === 2)) ||
+            group.some(i => (i === activeDrawing ? drawingProjectionPins : drawings[i].projectionPins)?.length) ||
             relations.some(relation => relation.Kind === "Fix" && groupKeys.has(relation.A.Drawing))) {
             status.textContent = "Clear the fixed point or origin constraint before moving these drawings.";
             return;
@@ -3247,6 +3511,8 @@ function startViewer() {
         drawingDrag = null;
     });
     function drawSketch() {
+        paintSketchProjections();
+        drawProjectionList();
         sketchOrigin.classList.remove("snapped");
         drawingSnap.setAttribute("hidden","");
         preview.removeAttribute("points");
@@ -3313,10 +3579,13 @@ function startViewer() {
         const count = shapePointCount() || (straightPath(shape.value) ? 2 : 3);
         const drawingInProgress = points.length && points.length < count;
         if (points.length && !drawingInProgress) indexed.push({ index:activeDrawing < 0 ? drawings.length : activeDrawing,
-            drawing:{ ...drawings[activeDrawing],points,shape:shape.value,open:straightPath(shape.value) ||
-                shape.value === "Arc",locks:drawingLocks,rules } });
+            drawing:{ ...drawings[activeDrawing],key:drawings[activeDrawing]?.key ?? "draft",points,shape:shape.value,
+                open:straightPath(shape.value) || shape.value === "Arc",locks:drawingLocks,rules,projectionPins:drawingProjectionPins } });
         if (indexed.length) {
-            try { analysis = analyzeSketchFreedom(indexed.map(entry => entry.drawing),relations,true); }
+            try {
+                const items = indexed.map(entry => entry.drawing);
+                analysis = analyzeSketchFreedom(items,[...relations,...projectionPinRelations(items,sketchProjections)],true);
+            }
             catch { analysis = null; }
             const degrees = analysis?.degrees;
             label = degrees === undefined ? "Constraint status unavailable" : degrees === 0 ? "Fully constrained" :
@@ -3443,7 +3712,7 @@ function startViewer() {
                 drawing.points.map(point => point.map((value,i) => center[i]+(value-center[i])*factor)));
         }
         const vertices = drawing.outline.map(({X,Y}) => [X,Y]);
-        let resized, dimensions = drawing.dimensions;
+        let resized, resizedControls, dimensions = drawing.dimensions;
         if (drawing.open && vertices.length === 2 || locks && segmentDimensions(locks.Tool)) {
             const delta = subtract(vertices[axis+1],vertices[axis]);
             const factor = size/Math.hypot(...delta)-1;
@@ -3457,11 +3726,14 @@ function startViewer() {
             const round = !locks && (drawing.shape === "Circle" || vertices.length >= 96 &&
                 radii.every(value => Math.abs(value-radii[0]) <= radii[0]*1e-8));
             const desired = span.map((value,i) => i === axis || round ? size : value);
-            resized = vertices.map(point => point.map((value,i) => {
+            const resize = point => point.map((value,i) => {
                 const anchor = dimensions?.Centered || round || radial ? center[i] :
                     low[i]+(locks?.FromMax?.[i] ? span[i] : 0);
                 return anchor+(value-anchor)*(radial ? size/locks.Values[0] : desired[i]/span[i]);
-            }));
+            });
+            resized = vertices.map(resize);
+            if (drawing.projectionPins?.length && ["Rectangle","Triangle","Ellipse"].includes(drawing.shape))
+                resizedControls = drawing.points.map(resize);
             if (!locks || dimensions) dimensions = { ...dimensions,
                 Width:radial ? span[0]*size/locks.Values[0] : desired[0],
                 Height:radial ? span[1]*size/locks.Values[0] : desired[1] };
@@ -3471,6 +3743,7 @@ function startViewer() {
             throw new Error("That size would collapse a path segment.");
         const Values = locks?.Values.slice();
         if (Values) Values[axis] = size;
+        if (resizedControls) return regenerateDrawing({ ...drawing,dimensions,locks:locks ? { ...locks,Values } : null },resizedControls);
         return { ...drawing, points:resized, outline:resized.map(([X,Y])=>({X,Y})),
             shape:drawing.open ? drawing.shape : "Polygon", dimensions, locks:locks ? { ...locks,Values } : null };
     }
@@ -3562,6 +3835,8 @@ function startViewer() {
         editing = -1;
         rules = [];
         drawingLocks = null;
+        sketchProjections = [];
+        drawingProjectionPins = [];
         relations = [];
         shape.value = "Open path";
         faceSketch = face;
@@ -3598,18 +3873,9 @@ function startViewer() {
         refreshParts();
         status.textContent = "Plane selection canceled.";
     };
-    byId("edit-sketch").onclick = () => {
-        ++loadSequence;
-        editing = selected;
-        faceSketch = null;
-        pickingFace = false;
-        const part = project.Parts[selected];
-        byId("plane-choice").value = part.Plane ?? "XY";
-        writeLength(byId("plane-offset"),part.Plane === "XZ" ? -part.Y : part.Plane === "YZ" ? part.X : part.Z);
-        byId("plane-choice").disabled = byId("plane-offset").disabled = true;
+    function restoreSketchEntries(part) {
         const closed = sketchProfiles(part);
         const paths = part.OpenPaths ?? [];
-        topologyUndo.length = topologyRedo.length = 0;
         const storedLoops = new Map((part.LoopProfiles ?? []).map(loop => [loop.Profile,loop.Keys]));
         function restore(outline,open,rules,dimensions,locks,controls,originalProfile) {
             return restoreSketchDrawing({ open,outline,points:outline.map(({X,Y}) => [X,Y]),
@@ -3620,11 +3886,65 @@ function startViewer() {
             index, drawing:restore(outline,index >= closed.length,part.Constraints?.[index],part.Dimensions?.[index],
                 part.LockedDimensions?.[index],part.SketchControls?.[index],index < closed.length ? index : undefined)
         }]);
-        for (const source of part.LoopSources ?? []) {
+        for (const [loopIndex,source] of (part.LoopSources ?? []).entries()) {
             if (!Array.isArray(source.Outline) || source.Outline.length < 2) continue;
             const drawing = restore(source.Outline,true,source.Constraints,undefined,source.Locks,source.Controls);
-            entries.push({ index:-1,drawing:{ ...drawing,loopSource:true } });
+            entries.push({ index:-1,loopIndex,drawing:{ ...drawing,loopSource:true } });
         }
+        return { entries,storedLoops };
+    }
+    function updateProjectedSketch(part,upstream,moves) {
+        if (!part.SketchProjections?.length) return part;
+        const SketchProjections = projectReferences(part.SketchProjections,upstream,part,moves);
+        const { entries } = restoreSketchEntries(part);
+        const items = entries.map(entry => entry.drawing);
+        const explicit = readSketchRelations(part.SketchRelations,items);
+        const pins = projectionPinRelations(items,SketchProjections);
+        const seeds = items.map(drawing => {
+            const pin = pins.find(relation => relation.A.Drawing === drawing.key);
+            if (!pin) return drawing;
+            const delta = subtract(pin.Position,drawing.points[pin.A.Point]);
+            return { ...drawing,points:drawing.points.map(point => point.map((value,i) => value+delta[i])) };
+        });
+        const solved = resolveRelations(seeds,explicit,null,SketchProjections);
+        const profiles = sketchProfiles(part).slice(), paths = (part.OpenPaths ?? []).slice();
+        const controls = part.SketchControls?.slice() ?? [], sources = part.LoopSources?.slice() ?? [];
+        for (const [i,drawing] of solved.entries()) {
+            if (drawing === items[i]) continue;
+            const { index,loopIndex } = entries[i];
+            if (loopIndex !== undefined) {
+                sources[loopIndex] = { ...sources[loopIndex],Outline:drawing.outline,Controls:saveSketchControls(drawing) };
+                continue;
+            }
+            if (drawing.open) paths[index-profiles.length] = drawing.outline;
+            else profiles[index] = drawing.outline;
+            controls[index] = saveSketchControls(drawing);
+        }
+        if (part.LoopProfiles?.length) {
+            const loops = new Map(closedSketchLoops(solved.filter(drawing => drawing.open))
+                .map(loop => [JSON.stringify(loop.signature),loop.points]));
+            for (const { Profile,Signature } of part.LoopProfiles) {
+                const points = loops.get(JSON.stringify(Signature));
+                if (!points) throw new Error("A loop tied to projected geometry no longer closes.");
+                profiles[Profile] = points.map(([X,Y]) => ({ X,Y }));
+            }
+        }
+        return { ...part,SketchProjections,Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
+            OpenPaths:paths.length ? paths : undefined,SketchControls:controls.length ? controls : undefined,
+            LoopSources:sources.length ? sources : undefined };
+    }
+    byId("edit-sketch").onclick = () => {
+        ++loadSequence;
+        editing = selected;
+        faceSketch = null;
+        pickingFace = false;
+        const part = project.Parts[selected];
+        byId("plane-choice").value = part.Plane ?? "XY";
+        writeLength(byId("plane-offset"),part.Plane === "XZ" ? -part.Y : part.Plane === "YZ" ? part.X : part.Z);
+        byId("plane-choice").disabled = byId("plane-offset").disabled = true;
+        topologyUndo.length = topologyRedo.length = 0;
+        sketchProjections = part.SketchProjections ?? [];
+        const { entries,storedLoops } = restoreSketchEntries(part);
         const existing = entries.map(entry => entry.drawing);
         relations = readSketchRelations(part.SketchRelations,existing);
         const joined = closeSketchPaths(existing);
@@ -3718,6 +4038,12 @@ function startViewer() {
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         const local = [point.x-110,110-point.y];
         if (snap) {
+            projectionSnap = findProjectionSnap(local,event.pointerType);
+            if (projectionSnap) {
+                sketchOrigin.classList.remove("snapped");
+                showDrawingSnap(projectionSnap);
+                return projectionSnap.candidate;
+            }
             if (shape.value === "Open path" && points.length >= 3 &&
                 withinSketchSnapRange(subtract(local,points[0]),event.pointerType)) {
                 const atOrigin = points[0].every(value => value === 0);
@@ -3737,6 +4063,31 @@ function startViewer() {
         }
         const step = units === "in" ? 1.27 : 1;
         return local.map(value => Math.round(value/step)*step);
+    }
+    function findProjectionSnap(local,pointerType) {
+        const matrix = sketchSurface.getScreenCTM(), tolerance = pointerType === "touch" ? 16 : 10;
+        const screen = ([x,y]) => [matrix.a*x-matrix.c*y,matrix.b*x-matrix.d*y];
+        const pointer = screen(local), last = points.at(-1);
+        let vertex, edge;
+        function offer(candidate,Id,T,point) {
+            const distance = Math.hypot(...subtract(screen(candidate),pointer));
+            if (distance > tolerance || last && (Math.hypot(...subtract(last,candidate)) < 1e-7 ||
+                points.length === 1 && requiresBothAxes() && candidate.some((value,i) => Math.abs(value-last[i]) < 1e-7))) return;
+            const hit = { candidate,Id,T,distance,kind:point ? "vertex" : "edge" };
+            if (point && (!vertex || distance < vertex.distance)) vertex = hit;
+            else if (!point && (!edge || distance < edge.distance)) edge = hit;
+        }
+        for (const { Id,Points:[a,b] } of sketchProjections) {
+            offer(a,Id,0,true);
+            if (!b) continue;
+            offer(b,Id,1,true);
+            const delta = subtract(screen(b),screen(a)), offset = subtract(pointer,screen(a));
+            const length = delta[0]**2+delta[1]**2;
+            if (!length) continue;
+            const t = Math.max(0,Math.min(1,(offset[0]*delta[0]+offset[1]*delta[1])/length));
+            offer(a.map((value,i) => value+(b[i]-value)*t),Id,t,false);
+        }
+        return vertex ?? edge;
     }
     function canStartGeometryDrag(event) {
         const completing = activeDrawing < 0 && points.length && points.length !== shapePointCount();
@@ -3801,7 +4152,7 @@ function startViewer() {
                 start:[event.clientX,event.clientY], latest:before, moving:false, target:null,
                 fromCenter:!!event.target.closest("[data-drawing]"),
                 editor:{ drawings:drawings.slice(), index:activeDrawing, points:points.slice(), tool:shape.value,
-                    rules,locks:drawingLocks } };
+                    rules,locks:drawingLocks,pins:drawingProjectionPins } };
             plane.focus({ preventScroll:true });
         } catch { /* An unfinished profile can still use its normal drawing controls. */ }
     });
@@ -3814,7 +4165,8 @@ function startViewer() {
         try {
             let next = drag.before;
             if (Math.hypot(...subtract(target,drag.origin)) > 1e-7) {
-                next = projectSketchDrag(drag.latest,relations,drag.key,drag.handle,target,items => {
+                next = projectSketchDrag(drag.latest,[...relations,...projectionPinRelations(drag.latest,sketchProjections)],
+                    drag.key,drag.handle,target,items => {
                     try { for (const item of items) regenerateDrawing(item); return true; }
                     catch { return false; }
                 });
@@ -3828,6 +4180,7 @@ function startViewer() {
             shape.value = drawing.shape;
             rules = drawing.rules;
             drawingLocks = drawing.locks;
+            drawingProjectionPins = drawing.projectionPins ?? [];
             points.splice(0,points.length,...drawing.points);
             drawSketch();
         } catch { /* Keep the last valid geometry while the pointer is beyond its allowed motion. */ }
@@ -3861,6 +4214,7 @@ function startViewer() {
             shape.value = state.tool;
             rules = state.rules;
             drawingLocks = state.locks;
+            drawingProjectionPins = state.pins;
             points.splice(0,points.length,...state.points);
             drawSketch();
         }
@@ -3879,6 +4233,11 @@ function startViewer() {
         }
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
         if (sketchModify) {
+            if (sketchModify === "project") {
+                projectionHover = projectionHit(event);
+                paintSketchProjections();
+                return;
+            }
             if (relationButtons[sketchModify]) {
                 const target = relationAt(event);
                 if (JSON.stringify(target) !== JSON.stringify(relationHover)) {
@@ -3926,6 +4285,7 @@ function startViewer() {
     plane.addEventListener("pointerleave", () => {
         if (sketchModify === "trim") modifyPreview.removeAttribute("points");
         relationHover = null;
+        projectionHover = null;
         drawSketch();
     });
     plane.addEventListener("pointerup", event => {
@@ -3963,14 +4323,15 @@ function startViewer() {
         }
         if (points.length >= 256 || rules.length) return;
         plane.focus({ preventScroll:true });
-        addSketchPoint(sketchPoint(event,true));
+        const location = sketchPoint(event,true);
+        addSketchPoint(location,projectionSnap);
     });
     for (const type of ["pointercancel","lostpointercapture"]) plane.addEventListener(type,event => {
         if (geometryDrag?.id === event.pointerId && (type === "pointercancel" ||
             geometryDrag.moving && !plane.hasPointerCapture(event.pointerId))) stopGeometryDrag(false);
     });
     window.addEventListener("blur", () => { if (geometryDrag) stopGeometryDrag(false); });
-    function addSketchPoint(next) {
+    function addSketchPoint(next,projection = null) {
         if (points.length >= 256 || rules.length || lockedOutline() || related(drawings[activeDrawing])) return;
         next = lockedEndpoint(next);
         if (next.some(value => Math.abs(value) > 110)) return;
@@ -4005,6 +4366,8 @@ function startViewer() {
                     FromMax:next.map((value,i) => value < last[i]) };
             }
         }
+        if (projection && Math.hypot(...subtract(next,projection.candidate)) < 1e-7)
+            drawingProjectionPins = [...drawingProjectionPins,{ Vertex:points.length,Id:projection.Id,T:projection.T }];
         points.push(next);
         resetPlacement();
         if (activeDrawing < 0 && shape.value === "Line" && points.length === 2 && startDrawing()) return;
@@ -4057,9 +4420,10 @@ function startViewer() {
             applyDrawingPositions(drawingMove.after);
             drawingMove.undone = false;
         } else if (redoPoints.length && !rules.length) {
-            const { point,locks } = redoPoints.pop();
+            const { point,locks,pins } = redoPoints.pop();
             points.push(point);
             drawingLocks = locks;
+            drawingProjectionPins = pins ?? [];
         } else if (stepSketchTopology(topologyRedo,topologyUndo)) return;
         drawSketch();
     };
@@ -4076,7 +4440,8 @@ function startViewer() {
             return;
         }
         drawingMove = null;
-        redoPoints.push({ point:points.pop(), locks:drawingLocks });
+        redoPoints.push({ point:points.pop(), locks:drawingLocks,pins:drawingProjectionPins });
+        drawingProjectionPins = drawingProjectionPins.filter(pin => pin.Vertex < points.length);
         if (drawingLocks) {
             const Values = segmentDimensions(drawingLocks.Tool) ? drawingLocks.Values.slice(0,Math.max(0,points.length-1)) : [];
             drawingLocks = Values.some(Boolean) ? { ...drawingLocks,Values } : null;
@@ -4108,7 +4473,7 @@ function startViewer() {
             event.preventDefault();
             if (labels.length && event.target.validity.valid && (!event.target.value || readLength(event.target) > 0)) {
                 const start = points.at(-1);
-                addSketchPoint(placementPointer ?? start.map(value => value+1));
+                addSketchPoint(placementPointer ?? start.map(value => value+1),placementPointer ? projectionSnap : null);
                 plane.focus({ preventScroll:true });
             }
             return;
@@ -4184,7 +4549,8 @@ function startViewer() {
             const drawingsToSave = split === next && activeDrawing < 0 && points.length ?
                 joinSketchDrawing(next,next.length-1) : split;
             if (!drawingsToSave.length) throw new Error("Draw at least one profile or open path.");
-            const closed = drawingsToSave.filter(drawing => !drawing.open);
+            const closed = drawingsToSave.filter(drawing => !drawing.open).map(drawing =>
+                drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
             const allPaths = drawingsToSave.filter(drawing => drawing.open).map(drawing =>
                 drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });
             const previous = project.Parts[editing];
@@ -4206,9 +4572,7 @@ function startViewer() {
             const constraints = [...closed,...paths].map(drawing => drawing.rules.length ? drawing.rules : null);
             const dimensions = closed.map(drawing => drawing.dimensions ?? null);
             const locks = [...closed,...paths].map(drawing => drawing.locks ?? null);
-            const controls = [...closed,...paths].map(drawing => drawing.shape &&
-                (shapePointCount(drawing.shape) || related(drawing) || drawing.axisAligned) ?
-                saveSketchControls(drawing) : null);
+            const controls = [...closed,...paths].map(drawing => drawing.shape ? saveSketchControls(drawing) : null);
             const plane = byId("plane-choice").value;
             const offset = readLength(byId("plane-offset"));
             if (editing < 0 && (!Number.isFinite(offset) || Math.abs(offset) > 10000))
@@ -4228,6 +4592,7 @@ function startViewer() {
                 LockedDimensions:locks.some(Boolean) ? locks : undefined,
                 SketchControls:controls.some(Boolean) ? controls : undefined,
                 SketchRelations:relations.length ? relations : undefined,
+                SketchProjections:sketchProjections.length ? sketchProjections : undefined,
                 LoopProfiles:loopProfiles.length ? loopProfiles : undefined,
                 LoopSources:loopSources.length ? loopSources : undefined };
             if (previous?.SketchId) {
