@@ -204,6 +204,13 @@ main { border: 0; }
 #sketch-relations { padding: 0; margin: 4px 0; list-style: none; }
 #sketch-relations li { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px; }
 #sketch-relations button { padding: 4px; }
+#sketch-projections { pointer-events: none; }
+#sketch-projections path { fill: none; stroke: #c4a6ff; stroke-width: 2; stroke-dasharray: 4 2; vector-effect: non-scaling-stroke; }
+#sketch-projections .hover { stroke: #f0ddff; stroke-width: 3; }
+#sketch-projection-targets { pointer-events: none; }
+#sketch-projection-targets path { fill: none; stroke: #c4a6ff; stroke-width: 1.5; opacity: .85; }
+#sketch-projection-list { padding: 0; margin: 4px 0; list-style: none; }
+#sketch-projection-list li { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px; color: #d4bbff; }
 #sketch-mobility { pointer-events: none; }
 #sketch-mobility :is(.fixed-lines,.free-lines) { fill: none; stroke-width: 1.6; vector-effect: non-scaling-stroke; }
 #sketch-mobility .fixed-lines { stroke: #a9bccf; }
