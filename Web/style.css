@@ -198,6 +198,16 @@ main { border: 0; }
 .sketch-select-mode #sketch-plane { cursor: default; }
 .sketch-select-mode :is(#sketch-mobility, #drawing-centers, #sketch-dimensions) { visibility: hidden; }
 .sketch-select-mode #sketch-plane.dragging-selection { cursor: grabbing; }
+#sketch-overlap-picker:not([hidden]) { position: absolute; bottom: 48px; right: 10px; z-index: 4;
+  display: flex; align-items: center; gap: 4px; max-width: calc(100% - 20px); padding: 4px 5px 4px 9px;
+  color: #ffe0a0; background: #172435; border: 1px solid #8f744f; border-radius: 6px; font-size: 12px;
+}
+#sketch-overlap-picker button { flex: none; min-width: 28px; padding-inline: 6px; }
+#sketch-overlap-highlight { pointer-events: none; }
+#sketch-overlap-highlight[hidden], #sketch-overlap-highlight circle[hidden] { display: none; }
+#sketch-overlap-highlight :is(polyline,circle) { fill: none; stroke: #ffe0a0; vector-effect: non-scaling-stroke; stroke-width: 3; stroke-linecap: round; }
+#sketch-overlap-highlight .owner { stroke-width: 1.5; stroke-dasharray: 3 4; opacity: .75; }
+#sketch-overlap-highlight circle { fill: #172435; }
 #part-menu { position: fixed; z-index: 20; padding: 5px; border: 1px solid #52647a; border-radius: 5px; background: #172435; }
 #part-menu:not([hidden]) { display: grid; gap: 3px; }
 #part-menu button { text-align: left; }
