@@ -3495,7 +3495,7 @@ function startViewer() {
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
-        if (mode === "extend") status.textContent = "Click near the end of a line or open polyline to extend it to the nearest intersection.";
+        if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, or arc to extend it to the nearest intersection.";
         if (cornerMode) status.textContent = "Enter a size and click a corner between two straight edges.";
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
         if (mode === "dimension") sketchDimensionHint();
@@ -5041,19 +5041,27 @@ function startViewer() {
         plane.focus({ preventScroll:true });
     };
     function extendEditAt(event) {
-        const hit = sketchEdgeHit(event,item => item.open && isSketchStraight(item) && !item.instance);
+        const hit = sketchEdgeHit(event,item => item.open && !item.instance && (isSketchStraight(item) || item.shape === "Arc"));
         if (!hit) return null;
         const source = drawings[hit.index], last = source.points.length-1;
-        const vertex = last === 1 ? Number(hit.t >= .5) : hit.edge === 0 ? 0 : hit.edge === last-1 ? last : -1;
+        const arc = source.shape === "Arc";
+        const vertex = arc ? Number(hit.edge+hit.t >= (source.outline.length-1)/2) :
+            last === 1 ? Number(hit.t >= .5) : hit.edge === 0 ? 0 : hit.edge === last-1 ? last : -1;
         if (vertex < 0) return null;
         const key = source.key + ":" + vertex;
-        if (!extendCache.has(key))
-            extendCache.set(key,extendSketchEnd(source,vertex,drawings.filter(item => item !== source)));
-        const end = extendCache.get(key);
-        return { index:hit.index,source,vertex,end };
+        if (!extendCache.has(key)) {
+            const targets = drawings.filter(item => item !== source);
+            if (arc) extendCache.set(key,extendSketchArc(source,vertex,targets));
+            else {
+                const end = extendSketchEnd(source,vertex,targets);
+                extendCache.set(key,end && { end,preview:[source.points[vertex],end] });
+            }
+        }
+        const landing = extendCache.get(key);
+        return landing && { index:hit.index,source,vertex,...landing };
     }
-    function paintExtendLanding({ source,vertex,end }) {
-        editPreview.setAttribute("points",svgPoints([source.points[vertex],end]));
+    function paintExtendLanding({ end,preview }) {
+        editPreview.setAttribute("points",svgPoints(preview));
         extendLanding.setAttribute("cx",110+end[0]);
         extendLanding.setAttribute("cy",110-end[1]);
         extendLanding.removeAttribute("hidden");
@@ -5184,7 +5192,7 @@ function startViewer() {
             const { index,source,vertex,end } = hit;
             const points = source.points.map((point,i) => i === vertex ? end : point);
             const piece = { shape:source.shape,points,pointMap:identitySketchIndices(points.length),
-                edgeMap:identitySketchIndices(points.length-1) };
+                edgeMap:source.shape === "Arc" ? new Map() : identitySketchIndices(points.length-1) };
             const result = prepareSketchEdits([{ index,source,pieces:[piece] }],() => []);
             paintExtendLanding(hit);
             applyOrReviewSketchCut(result,"Extended to the nearest intersection.",{ landing:end });
