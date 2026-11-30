@@ -756,7 +756,8 @@ function findSketchConflict(drawings,relations,attempted,accepts) {
     for (const drawing of drawings) if (connected.has(drawing.key)) {
         drawing.rules.forEach(rule => candidates.push({ drawing:drawing.key,rule }));
         drawing.locks?.Values.forEach((value,axis) => {
-            if (value) candidates.push({ drawing:drawing.key,axis,tool:drawing.locks.Tool });
+            if (value && !(attempted.A.Drawing === drawing.key && attempted.ProtectedLock === axis))
+                candidates.push({ drawing:drawing.key,axis,tool:drawing.locks.Tool });
         });
     }
     const retained = new Set(candidates);

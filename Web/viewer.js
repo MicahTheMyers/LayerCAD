@@ -2704,7 +2704,7 @@ function startViewer() {
             const chart = byId.get(Id);
             if (!chart?.length || !drawing.points[Vertex]) throw new Error("A projected sketch point is missing.");
             const Position = chart[0].map((value,i) => chart[1] ? value+(chart[1][i]-value)*T : value);
-            return { Kind:"Fix", A:{ Drawing:drawing.key,Point:Vertex },Position };
+            return { Kind:"Fix", A:{ Drawing:drawing.key,Point:Vertex },Position,ProjectionId:Id };
         }));
     }
     function projectionSourceAllowed(part) {
@@ -2786,6 +2786,7 @@ function startViewer() {
         projectionRows.hidden = !sketchProjections.length;
         projectionRows.replaceChildren(...sketchProjections.map(ref => {
             const row = document.createElement("li"), remove = document.createElement("button");
+            row.dataset.projectionId = ref.Id;
             row.append(document.createTextNode(projectionLabel(ref)+" · "+
                 (project.Parts.find(part => part.WebFeatureId === ref.Target)?.Name ?? "Source")));
             remove.type = "button";
@@ -2825,7 +2826,8 @@ function startViewer() {
     const dimensionDialog = byId("sketch-dimension-dialog"), dimensionForm = byId("sketch-dimension-form");
     const dimensionValue = byId("sketch-dimension-value"), dimensionReference = byId("sketch-dimension-reference");
     const dimensionError = byId("sketch-dimension-error"), drivingDimensions = byId("sketch-driving-dimensions");
-    let dimensionEdit = null;
+    const dimensionBlockers = byId("sketch-dimension-blockers"), dragLimit = byId("sketch-drag-limit");
+    let dimensionEdit = null, dimensionInspecting = false;
     makePopupDraggable(dimensionDialog);
     const relationButtons = Object.fromEntries(["Coincident","Midpoint","PointOnCurve","Tangent","Equal","Parallel","Perpendicular","Concentric","Symmetry","Fix"].map(kind =>
         [kind,byId("constraint-"+kind.toLowerCase())]));
@@ -2853,9 +2855,7 @@ function startViewer() {
         const rule = rulePicker.value;
         rulePicker.value = "";
         if (!rule || vertexPicker.selectedIndex < 0) return;
-        failedConstraint = null;
-        drawRelationList();
-        paintRelationMarkers();
+        displaySketchConflict(null);
         let before, attempted, candidates;
         try {
             before = allDrawings();
@@ -3261,6 +3261,7 @@ function startViewer() {
         paintSketchProjections();
         redraw();
         failedConstraint = null;
+        paintDragLimit(null);
         relationPicks = [];
         relationHover = null;
         for (const [kind,button] of Object.entries(relationButtons)) button.setAttribute("aria-pressed",mode === kind);
@@ -3396,6 +3397,7 @@ function startViewer() {
         relations = nextRelations;
         sketchProjections = nextProjections;
         failedConstraint = null;
+        paintDragLimit(null);
         drawings.splice(0,drawings.length,...next);
         if (sketchSelectionMode) {
             const keys = new Set(next.map(item => item.key));
@@ -3836,7 +3838,9 @@ function startViewer() {
                 const refs = item.relation ? sketchRelationReferences(item.relation) : [conflictReference(item)];
                 for (const ref of refs) markers.push([ref,"conflict"]);
             }
-            for (const ref of sketchRelationReferences(failedConstraint.attempted)) markers.push([ref,"attempted"]);
+            if (!failedConstraint.drag) {
+                for (const ref of sketchRelationReferences(failedConstraint.attempted)) markers.push([ref,"attempted"]);
+            }
         }
         for (const [ref,style] of markers) {
             if (!ref) continue;
@@ -3908,6 +3912,7 @@ function startViewer() {
         dimensionReference.checked = existing?.Reference === true;
         dimensionValue.disabled = dimensionReference.checked;
         dimensionError.hidden = true;
+        drawDimensionBlockers([]);
         updateSketchFormulaResult();
         dimensionDialog.showModal();
         if (!dimensionValue.disabled) {
@@ -3935,20 +3940,25 @@ function startViewer() {
     }
     dimensionValue.oninput = () => {
         dimensionError.hidden = true;
+        drawDimensionBlockers([]);
         updateSketchFormulaResult();
     };
     dimensionReference.onchange = () => {
         dimensionValue.disabled = dimensionReference.checked;
+        dimensionError.hidden = true;
+        drawDimensionBlockers([]);
         updateSketchFormulaResult();
     };
     byId("sketch-dimension-cancel").onclick = () => dimensionDialog.close();
     dimensionDialog.onclose = () => {
         dimensionEdit = null;
+        drawDimensionBlockers([]);
         relationPicks = [];
         relationHover = null;
         paintRelationMarkers();
         if (sketchModify === "dimension" && !failedConstraint) sketchDimensionHint();
-        plane.focus({ preventScroll:true });
+        if (!dimensionInspecting) plane.focus({ preventScroll:true });
+        dimensionInspecting = false;
     };
     dimensionForm.onsubmit = event => {
         event.preventDefault();
@@ -3985,6 +3995,7 @@ function startViewer() {
             showSketchConflict(candidates,relation,drawings,base);
             dimensionError.textContent = error.message;
             dimensionError.hidden = false;
+            drawDimensionBlockers(failedConstraint.items);
         }
     };
     function resizeTangentFillet(items,arc,size,relations) {
@@ -4128,18 +4139,28 @@ function startViewer() {
             status.textContent = error.message;
         }
     }
-    function showSketchConflict(candidates,attempted,sources = candidates,existing = relations) {
+    function showSketchConflict(candidates,attempted,sources = candidates,existing = relations,solve) {
         const rule = attempted.Rule;
         const opposite = rule && rule.Kind < 2 && candidates.find(drawing => drawing.key === attempted.A.Drawing)
             ?.rules.find(item => item.Vertex === rule.Vertex && Number(item.Kind) === 1-rule.Kind);
         const diagnosis = opposite ? { items:[{ drawing:attempted.A.Drawing,rule:opposite }],complete:true } :
-            findSketchConflict(candidates,existing,attempted,(items,next) => {
-            try { resolveRelations(items,next); return true; }
-            catch { return false; }
-            });
-        failedConstraint = { attempted,sources,...diagnosis };
+            findSketchConflict(candidates,[...existing,...projectionPinRelations(candidates,sketchProjections)],attempted,
+                (items,next) => {
+                    try {
+                        if (solve) solve(items,next.filter(item => item !== attempted),[]);
+                        else if (isSketchDimension(attempted)) solveDrivingDimension(items,next,attempted,
+                            next.filter(item => item !== attempted),[]);
+                        else resolveRelations(items,next,null,[]);
+                        return true;
+                    } catch { return false; }
+                });
+        displaySketchConflict({ attempted,sources,...diagnosis });
+    }
+    function displaySketchConflict(conflict) {
+        failedConstraint = conflict;
         relationPicks = [];
         relationHover = null;
+        paintDragLimit(conflict?.drag);
         drawRelationList();
         paintRelationMarkers();
         drawDrivingDimensions();
@@ -4150,7 +4171,8 @@ function startViewer() {
             { Drawing:item.drawing,Edge:item.rule.Vertex };
         return { Drawing:item.drawing,...(segmentDimensions(item.tool) && { Edge:item.axis }) };
     }
-    const constraintLabel = relation => relationButtons[relation.Kind]?.textContent ?? relation.Kind+" dimension";
+    const constraintLabel = relation => relation.ProjectionId ? "Projected point" :
+        relationButtons[relation.Kind]?.textContent ?? relation.Kind+" dimension";
     const constraintSelection = byId("sketch-constraint-selection");
     function selectConstraint(relation) {
         inspectedRelation = relation;
@@ -4165,6 +4187,57 @@ function startViewer() {
         const feature = ref.Center ? "Center" : ref.Edge !== undefined ? "Edge "+(ref.Edge+1) :
             ref.Point !== undefined || ref.ProfilePoint !== undefined ? "Point "+((ref.Point ?? ref.ProfilePoint)+1) : "";
         return feature ? name+" · "+feature : name;
+    }
+    function blockerText(item) {
+        const { relation,rule,tool,axis } = item;
+        const kind = relation ? constraintLabel(relation) : rule ? vertexRuleName(rule) :
+            "Locked "+(placementNames(tool)[segmentDimensions(tool) ? 0 : axis] ?? "Dimension").toLowerCase();
+        const refs = relation ? sketchRelationReferences(relation) : [conflictReference(item)];
+        return kind+" · "+refs.map(constraintGeometryLabel).join(" / ");
+    }
+    function inspectSketchBlocker(item) {
+        if (dimensionDialog.open) {
+            dimensionInspecting = true;
+            dimensionDialog.close();
+        }
+        const conflict = failedConstraint;
+        if (sketchModify) setSketchModify(null);
+        const { relation } = item;
+        if (relation && relations.includes(relation)) {
+            inspectedRelation = relation;
+            displaySketchConflict(conflict);
+            byId("sketch-constraint-edit").focus({ preventScroll:true });
+            return;
+        }
+        const ref = relation?.A ?? conflictReference(item);
+        const index = drawings.findIndex(drawing => drawing.key === ref.Drawing);
+        if (index >= 0 && !switchDrawing(index)) return;
+        displaySketchConflict(conflict);
+        if (relation?.ProjectionId) {
+            [...projectionRows.querySelectorAll("li")].find(row => row.dataset.projectionId === relation.ProjectionId)
+                ?.querySelector("button")?.focus();
+            status.textContent = "The highlighted point is tied to the source projection.";
+        } else {
+            if (Number.isInteger(ref.Point ?? ref.Edge)) vertexPicker.value = ref.Point ?? ref.Edge;
+            if (item.rule) vertexPicker.focus();
+            else {
+                const label = byId("sketch-dimensions").querySelector(`text[data-locked][data-placement-axis="${item.axis}"]`);
+                if (label) openPlacementDimension(label);
+            }
+            status.textContent = item.rule ? "The highlighted geometry uses a vertex constraint." :
+                "The highlighted geometry uses a locked placement dimension.";
+        }
+    }
+    function drawDimensionBlockers(items) {
+        dimensionBlockers.hidden = !items.length;
+        dimensionBlockers.replaceChildren(...items.map(item => {
+            const row = document.createElement("li"), button = document.createElement("button");
+            button.type = "button";
+            button.textContent = "Inspect "+blockerText(item);
+            button.onclick = () => inspectSketchBlocker(item);
+            row.append(button);
+            return row;
+        }));
     }
     const constraintSymbols = { Coincident:"●",Midpoint:"△",PointOnCurve:"×",Tangent:"⟋○",Equal:"=",Parallel:"∥",Perpendicular:"⊥",
         Concentric:"◎",Symmetry:"↔",Fix:"◆" };
@@ -4196,7 +4269,6 @@ function startViewer() {
             const group = svg("g"), rect = svg("rect"), text = svg("text"), title = svg("title");
             constraintBadgeAnchors.push({ group,x,y,position });
             group.setAttribute("role","button");
-            group.setAttribute("tabindex",sketchModify || sketchSelectionMode || placing ? -1 : 0);
             group.setAttribute("aria-label",constraintLabel(relation)+" constraint "+(index+1)+(relation.Suppressed ? ", disabled" : ""));
             group.setAttribute("aria-pressed",relation === inspectedRelation);
             group.classList.toggle("suppressed",!!relation.Suppressed);
@@ -4210,9 +4282,12 @@ function startViewer() {
             rect.setAttribute("rx",3);
             text.setAttribute("font-size",13);
             text.textContent = constraintSymbols[relation.Kind];
-            const canInspect = event => event.isPrimary && event.button === 0 && !sketchModify && !sketchSelectionMode && !placing &&
+            const inspectable = !sketchModify || conflicts.has(relation);
+            group.setAttribute("tabindex",!inspectable || sketchSelectionMode || placing ? -1 : 0);
+            const canInspect = event => event.isPrimary && event.button === 0 && inspectable && !sketchSelectionMode && !placing &&
                 !geometryDrag && !calibration && !panEnabled && !spaceHeld && event.pointerId !== dropdownDismissalPointer;
             const inspect = () => {
+                if (conflicts.has(relation)) { inspectSketchBlocker({ relation }); return; }
                 selectConstraint(relation);
                 byId("sketch-constraint-edit").focus({ preventScroll:true });
             };
@@ -4224,7 +4299,7 @@ function startViewer() {
                 else inspect();
             });
             group.onkeydown = event => {
-                if (!["Enter"," "].includes(event.key) || sketchModify || sketchSelectionMode || placing) return;
+                if (!["Enter"," "].includes(event.key) || !inspectable || sketchSelectionMode || placing) return;
                 event.preventDefault();
                 event.stopPropagation();
                 inspect();
@@ -4303,6 +4378,7 @@ function startViewer() {
                 (relation.Suppressed ? " · Disabled" : "");
             button.setAttribute("aria-pressed",relation === inspectedRelation);
             button.onclick = () => {
+                if (conflicts.has(relation)) { inspectSketchBlocker({ relation }); return; }
                 if (sketchModify) setSketchModify(null);
                 selectConstraint(relation);
                 byId("sketch-constraint-edit").focus({ preventScroll:true });
@@ -4313,10 +4389,12 @@ function startViewer() {
         conflictSummary.hidden = !failedConstraint;
         if (!failedConstraint) return;
         const { Kind,Rule } = failedConstraint.attempted;
-        const name = Rule ? vertexRuleName(Rule) : relationButtons[Kind]?.textContent ?? Kind.toLowerCase()+" dimension";
-        conflictSummary.textContent = `Couldn’t apply ${name}. ` + (failedConstraint.items.length ?
+        const name = Rule ? vertexRuleName(Rule) : Kind === "Resize" ? "the placement dimension" :
+            relationButtons[Kind]?.textContent ?? Kind.toLowerCase()+" dimension";
+        const opening = failedConstraint.drag ? "The sketch could only move to the highlighted position. " : `Couldn’t apply ${name}. `;
+        conflictSummary.textContent = opening + (failedConstraint.items.length ?
             (failedConstraint.complete ? "Conflicts highlighted below." : "Possible conflicts highlighted below.") :
-            "Check the highlighted geometry.");
+            failedConstraint.drag ? "Check the geometry at the drag limit." : "Check the highlighted geometry.");
         function addConflict(text, attempted = false) {
             const row = document.createElement("li");
             row.classList.add("conflict");
@@ -4324,12 +4402,16 @@ function startViewer() {
             row.textContent = text;
             relationList.append(row);
         }
-        addConflict(`Attempted ${name}`,true);
+        addConflict(failedConstraint.drag ? "Requested position" : `Attempted ${name}`,true);
         for (const item of failedConstraint.items) {
-            if (item.relation) continue;
-            const name = item.rule ? vertexRuleName(item.rule) :
-                "Locked " + (placementNames(item.tool)[segmentDimensions(item.tool) ? 0 : item.axis] ?? "Dimension").toLowerCase();
-            addConflict(`${name} · drawing ${number({ Drawing:item.drawing })}`);
+            if (item.relation && relations.includes(item.relation)) continue;
+            const row = document.createElement("li"), button = document.createElement("button");
+            row.className = "conflict";
+            button.type = "button";
+            button.textContent = blockerText(item);
+            button.onclick = () => inspectSketchBlocker(item);
+            row.append(button);
+            relationList.append(row);
         }
     }
     const sketchEditTools = ["trim","combine","break","offset","extend","fillet","chamfer"];
@@ -5974,6 +6056,7 @@ function startViewer() {
                     sketchModify && sketchModify !== "dimension") return;
                 event.preventDefault();
                 event.stopPropagation();
+                if (conflicts.has(relation)) { inspectSketchBlocker({ relation }); return; }
                 selectConstraint(relation);
                 editSketchDimension(relation);
             };
@@ -5981,6 +6064,7 @@ function startViewer() {
                 if (event.key !== "Enter" && event.key !== " ") return;
                 event.preventDefault();
                 event.stopPropagation();
+                if (conflicts.has(relation)) { inspectSketchBlocker({ relation }); return; }
                 selectConstraint(relation);
                 editSketchDimension(relation);
             };
@@ -5995,23 +6079,30 @@ function startViewer() {
         label.setAttribute("font-size",3.8);
         if (center) label.setAttribute("text-anchor","middle");
         if (locked) label.setAttribute("data-locked","");
+        label.dataset.placementAxis = axis;
+        label.dataset.placementIndex = index;
+        label.dataset.placementValue = distance;
         label.textContent = (locked ? "🔒 " : "") + (name ? name+" " : "") +
             shownLength(distance,units === "in" ? 3 : 2)+" "+units;
         label.addEventListener("pointerdown",event => {
             if (event.button !== 0 || sketchModify) return;
             event.stopPropagation();
             event.preventDefault();
-            const bounds = label.getBoundingClientRect();
-            inlineDimension.style.left = Math.max(0,Math.min(bounds.left,innerWidth-90)) + "px";
-            inlineDimension.style.top = Math.max(0,Math.min(bounds.top-6,innerHeight-32)) + "px";
-            writeLength(inlineDimension,distance);
-            inlineDimension.dataset.axis = axis;
-            inlineDimension.dataset.index = index;
-            inlineDimension.hidden = false;
-            inlineDimension.focus();
-            inlineDimension.select();
+            openPlacementDimension(label);
         });
         dimensionLayer.append(label);
+    }
+    function openPlacementDimension(label) {
+        const bounds = label.getBoundingClientRect();
+        inlineDimension.style.left = Math.max(0,Math.min(bounds.left,innerWidth-90)) + "px";
+        inlineDimension.style.top = Math.max(0,Math.min(bounds.top-6,innerHeight-32)) + "px";
+        const { placementValue,placementAxis,placementIndex } = label.dataset;
+        writeLength(inlineDimension,Number(placementValue));
+        inlineDimension.dataset.axis = placementAxis;
+        inlineDimension.dataset.index = placementIndex;
+        inlineDimension.hidden = false;
+        inlineDimension.focus();
+        inlineDimension.select();
     }
     function drawSketchDimensions(profile,open) {
         dimensionLayer.replaceChildren();
@@ -6139,10 +6230,21 @@ function startViewer() {
             const constrained = related(drawing);
             let updated = next;
             if (constrained) {
-                try { updated = resolveRelations(next,relations,{ drawing:drawing.key }); }
+                const solveResize = (items,active,refs) => {
+                    try { return resolveRelations(items,active,{ drawing:drawing.key },refs); }
+                    catch (error) {
+                        if (!next[target].locks) throw error;
+                        return resolveRelations(items,active,null,refs);
+                    }
+                };
+                try { updated = solveResize(next,relations,sketchProjections); }
                 catch (error) {
-                    if (!next[target].locks) throw error;
-                    updated = resolveRelations(next,relations);
+                    const lock = next[target].locks;
+                    const attempted = { Kind:"Resize", A:{ Drawing:drawing.key,
+                        ...(drawing.open && segmentDimensions(drawing.shape) && { Edge:axis }) },
+                        ProtectedLock:lock ? axis : undefined };
+                    showSketchConflict(next,attempted,before,relations,solveResize);
+                    throw error;
                 }
             }
             commitRelationEdit(before,updated,relations,drawing.locks || constrained ? target : -1);
@@ -6945,12 +7047,12 @@ function startViewer() {
                 nearest = { index,vertex:control ?? vertex,movable,reflected };
             }
         });
-        if (nearest) return nearest.movable ? nearest : null;
+        if (nearest) return nearest;
         best = touch ? 13 : 7;
         for (const { index,open,path,vertices,movable } of mobilityGeometry) {
             for (let edge = 0; edge < path.length-(open ? 1 : 0); edge++) {
                 const next = (edge+1)%path.length;
-                if (!(movable ?? (vertices[edge].movable || vertices[next].movable))) continue;
+                const free = movable ?? (vertices[edge].movable || vertices[next].movable);
                 const a = screen(path[edge]), b = screen(path[next]);
                 const delta = subtract(b,a), length = delta[0]**2+delta[1]**2;
                 if (!length) continue;
@@ -6960,7 +7062,7 @@ function startViewer() {
                 if (distance >= best) continue;
                 best = distance;
                 const contact = path[edge].map((value,i) => value+(path[next][i]-value)*fraction);
-                nearest = { index,edge,fraction,contact };
+                nearest = { index,edge,fraction,contact,movable:free };
             }
         }
         return nearest;
@@ -6969,6 +7071,48 @@ function startViewer() {
         const inverse = sketchSurface.getScreenCTM().inverse();
         const point = new DOMPoint(event.clientX,event.clientY).matrixTransform(inverse);
         return [point.x-110,110-point.y];
+    }
+    function paintDragLimit(limit) {
+        dragLimit.toggleAttribute("hidden",!limit);
+        if (!limit) return;
+        const { reached:[x,y], target:[u,v] } = limit;
+        const [leader,mark] = dragLimit.children;
+        leader.setAttribute("d",`M${110+x},${110-y} L${110+u},${110-v}`);
+        mark.setAttribute("cx",110+u);
+        mark.setAttribute("cy",110-v);
+    }
+    function trackGeometryLimit(drag,target,items) {
+        const reached = sketchDragPosition(items[drag.handle.index],drag.handle);
+        const [dx,dy] = subtract(target,reached), matrix = sketchSurface.getScreenCTM();
+        const distance = Math.hypot(matrix.a*dx-matrix.c*dy,matrix.b*dx-matrix.d*dy);
+        if (distance < 7 || !Number.isFinite(distance)) drag.limit = null;
+        else drag.limit = { reached,target };
+        paintDragLimit(drag.limit);
+    }
+    function validDraggedGeometry(items) {
+        try { for (const item of items) regenerateDrawing(item); return true; }
+        catch { return false; }
+    }
+    function explainGeometryLimit(drag) {
+        const { handle,key,latest,limit } = drag;
+        const attempted = { Kind:"Drag",A:{ Drawing:key } };
+        const delta = subtract(limit.target,limit.reached);
+        const length = Math.hypot(...delta), distance = Math.min(12,length);
+        const probe = limit.reached.map((value,i) => value+delta[i]*distance/length);
+        const diagnosis = findSketchConflict(latest,[...relations,...projectionPinRelations(latest,sketchProjections)],attempted,
+            (items,next) => {
+                try {
+                    const trial = projectSketchDrag(items,next.filter(relation => relation !== attempted),
+                        key,handle,probe,validDraggedGeometry);
+                    const reached = sketchDragPosition(trial[handle.index],handle);
+                    return Math.hypot(...subtract(probe,reached)) <= Math.max(.02,distance*.03);
+                } catch { return false; }
+            });
+        displaySketchConflict({ attempted,sources:latest,drag:limit,...diagnosis });
+        const moved = latest !== drag.before;
+        status.textContent = diagnosis.items.length ?
+            (moved ? "Sketch geometry moved within its constraints." : "Drag limited.")+" Select a highlighted constraint to inspect it." :
+            moved ? "Sketch geometry moved as far as it can." : "Drag limited by the sketch’s valid geometry.";
     }
     plane.addEventListener("pointerdown",event => {
         if (sketchSelectionMode) {
@@ -7002,16 +7146,15 @@ function startViewer() {
         const target = drag.target;
         drag.target = null;
         try {
-            let next = drag.before;
-            if (Math.hypot(...subtract(target,drag.origin)) > 1e-7) {
+            let next = drag.handle.movable ? drag.before : drag.latest;
+            if (drag.handle.movable && Math.hypot(...subtract(target,drag.origin)) > 1e-7) {
                 next = projectSketchDrag(drag.latest,[...relations,...projectionPinRelations(drag.latest,sketchProjections)],
-                    drag.key,drag.handle,target,items => {
-                    try { for (const item of items) regenerateDrawing(item); return true; }
-                    catch { return false; }
-                });
+                    drag.key,drag.handle,target,validDraggedGeometry);
+                trackGeometryLimit(drag,target,next);
                 if (next === drag.latest) return;
                 next = next.map((item,i) => item === drag.latest[i] ? item : regenerateDrawing(item));
-            }
+            } else trackGeometryLimit(drag,target,next);
+            if (next === drag.latest) return;
             drag.latest = next;
             drawings.splice(0,drawings.length,...next);
             activeDrawing = drag.handle.index;
@@ -7022,7 +7165,7 @@ function startViewer() {
             drawingProjectionPins = drawing.projectionPins ?? [];
             points.splice(0,points.length,...drawing.points);
             drawSketch();
-        } catch { /* Keep the last valid geometry while the pointer is beyond its allowed motion. */ }
+        } catch { trackGeometryLimit(drag,target,drag.latest); }
     }
     function setGeometryDragTarget(event) {
         const drag = geometryDrag;
@@ -7040,6 +7183,7 @@ function startViewer() {
         if (!commit) canceledGeometryPointers.add(drag.id);
         geometryDrag = null;
         plane.classList.remove("dragging-geometry");
+        paintDragLimit(null);
         if (!drag.moving) return false;
         const pointer = pointers.get(drag.id);
         if (pointer) pointer.moved = true;
@@ -7057,6 +7201,7 @@ function startViewer() {
             points.splice(0,points.length,...state.points);
             drawSketch();
         }
+        if (commit && drag.limit) explainGeometryLimit(drag);
         return true;
     }
     plane.addEventListener("pointermove", event => {
@@ -7068,6 +7213,7 @@ function startViewer() {
             if (!(event.buttons & 1)) return;
             const drag = geometryDrag;
             if (!drag.moving && Math.hypot(event.clientX-drag.start[0],event.clientY-drag.start[1]) < 4) return;
+            if (!drag.moving && failedConstraint) displaySketchConflict(null);
             drag.moving = true;
             plane.classList.add("dragging-geometry");
             setGeometryDragTarget(event);
@@ -7467,7 +7613,8 @@ function startViewer() {
                     () => byId("finish-sketch").click();
         } else if (key === "escape") {
             action = sketchModify ? () => { setSketchModify(null); sketchHint(); } :
-                inspectedRelation ? () => selectConstraint(null) : cancelSketchDrawing;
+                inspectedRelation ? () => selectConstraint(null) : failedConstraint ?
+                    () => displaySketchConflict(null) : cancelSketchDrawing;
         }
         if (!action) return;
         event.preventDefault();

@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-75">
+<link rel="stylesheet" href="style.css?v=workspace-76">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -191,6 +191,7 @@
       <g id="sketch-profile-markers" aria-hidden="true"></g>
       <g id="sketch-repair-preview" aria-hidden="true"></g>
       <g id="sketch-relation-markers" aria-hidden="true"/>
+      <g id="sketch-drag-limit" aria-hidden="true" hidden><path/><circle r="1.6"/></g>
       <circle id="drawing-snap" r="2.5" hidden aria-hidden="true"/>
       </g>
       <g id="sketch-constraint-badges" aria-label="Geometric constraints"></g>
@@ -246,7 +247,7 @@
     <button id="remove-vertex" type="button">Remove selected point</button>
     <label>Drawing <select id="sketch-drawing-choice"></select></label>
     <button id="add-sketch-drawing" type="button">Start another drawing</button>
-    <p id="sketch-conflict-summary" hidden></p>
+    <p id="sketch-conflict-summary" aria-live="polite" hidden></p>
     <ul id="sketch-projection-list" aria-label="Projected geometry" hidden></ul>
     <ul id="sketch-copy-list" aria-label="Linked sketch copies" hidden></ul>
     <ul id="sketch-relations" aria-label="Sketch constraints" hidden></ul>
@@ -280,6 +281,7 @@
     <output id="sketch-formula-result" aria-live="polite"></output>
     <label class="dimension-reference"><input id="sketch-dimension-reference" type="checkbox"> Reference only</label>
     <p id="sketch-dimension-error" role="alert" hidden></p>
+    <ul id="sketch-dimension-blockers" aria-label="Constraints blocking this dimension" hidden></ul>
     <div class="history-actions"><button id="sketch-dimension-cancel" type="button">Cancel</button><button type="submit">Apply</button></div>
   </form>
 </dialog>
@@ -357,6 +359,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-27" defer></script><script src="viewer.js?v=workspace-75" defer></script>
+<script src="sketch.js?v=editor-28" defer></script><script src="viewer.js?v=workspace-76" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
