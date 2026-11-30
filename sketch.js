@@ -1106,20 +1106,154 @@ function sketchCurveCuts(drawing,others) {
 
 function extendSketchEnd(drawing,endpoint,targets) {
     const a = drawing.points[endpoint], neighbor = drawing.points[endpoint === 0 ? 1 : endpoint-1];
-    const direction = sketchDelta(neighbor,a), ray = { at:t => a.map((value,i) => value+direction[i]*t) };
-    let best = Infinity;
-    for (const target of targets) {
-        const curve = sketchEditCurve(target);
-        for (let i = 0; i < curve.count; i++) {
-            const c = curve.outline[i], d = curve.outline[(i+1)%curve.outline.length];
-            const hit = sketchLineIntersection(a,ray.at(1),c,d);
-            if (!hit || hit[0] <= 1e-7 || hit[1] < -1e-7 || hit[1] > 1+1e-7) continue;
-            const exact = refineSketchIntersection(ray,curve,hit[0],curve.station(i,hit[1]));
-            if (exact && exact[0] > 1e-7 && exact[1] >= -1e-7 && exact[1] <= curve.end+1e-7)
-                best = Math.min(best,exact[0]);
+    return extendSketchRay(a,sketchDelta(neighbor,a),targets);
+}
+
+function bezierStationCuts([p0,p1,p2,p3]) {
+    const u = p1-p0, v = p2-p1, w = p3-p2;
+    const a = u-2*v+w, b = 2*(v-u), c = u;
+    const tolerance = 1e-12*Math.max(Math.abs(a),Math.abs(b),Math.abs(c));
+    const d = b*b-4*a*c;
+    const candidates = Math.abs(a) <= tolerance ? (Math.abs(b) > tolerance ? [-c/b] : []) :
+        d >= 0 ? [(-b-Math.sqrt(d))/(2*a),(-b+Math.sqrt(d))/(2*a)] : [];
+    return [0,...candidates.filter(t => t > 0 && t < 1).sort((x,y) => x-y),1];
+}
+
+function splineRayDistances(target,origin,unit,joinCollinear) {
+    const distance = point => sketchCross2(unit,sketchDelta(origin,point));
+    const along = point => {
+        const [x,y] = sketchDelta(origin,point);
+        return x*unit[0]+y*unit[1];
+    };
+    const tolerance = 1e-9, hits = [], intervals = [], { points } = target;
+    for (let i = 0; i < points.length/2-Number(target.open); i++) {
+        const next = (2*i+2)%points.length;
+        const a = points[2*i], b = points[2*i+1], d = points[next];
+        const c = d.map((value,axis) => 2*value-points[next+1][axis]);
+        const polygon = [a,b,c,d], signed = polygon.map(distance);
+        const at = t => splineAt(points,i,t);
+        if (signed.every(value => Math.abs(value) <= tolerance)) {
+            if (joinCollinear) {
+                const extent = bezierStationCuts(polygon.map(along)).map(t => along(at(t)));
+                intervals.push([Math.min(...extent),Math.max(...extent)]);
+            }
+            continue;
         }
+        // Each interval is monotone in signed distance. Its ends also catch tangential contact.
+        const cuts = bezierStationCuts(signed);
+        const values = cuts.map(t => distance(at(t)));
+        cuts.forEach((t,j) => {
+            if (Math.abs(values[j]) <= tolerance) hits.push(along(at(t)));
+            if (j === 0 || values[j]*values[j-1] >= 0) return;
+            let lo = cuts[j-1], hi = t;
+            const sign = Math.sign(values[j-1]);
+            for (let step = 0; step < 46; step++) {
+                const mid = (lo+hi)/2;
+                if (sign*distance(at(mid)) > 0) lo = mid;
+                else hi = mid;
+            }
+            hits.push(along(at((lo+hi)/2)));
+        });
+    }
+    return { hits,intervals };
+}
+
+function extendSketchRay(a,direction,targets,joinCollinear = false) {
+    const length = Math.hypot(...direction);
+    if (length < 1e-8) return null;
+    const unit = direction.map(value => value/length);
+    const ray = { at:t => a.map((value,i) => value+unit[i]*t) };
+    const ahead = ray.at(1);
+    const along = ([x,y]) => x*unit[0]+y*unit[1];
+    const tolerance = 1e-7;
+    let best = Infinity;
+    function consider(distance) {
+        if (distance > tolerance) best = Math.min(best,distance);
+    }
+    function join(intervals) {
+        if (!intervals.some(([start,end]) => start <= tolerance && end > tolerance))
+            for (const [start] of intervals) consider(start);
+    }
+    for (const target of targets) {
+        if (splineShape(target.shape)) {
+            const { hits,intervals } = splineRayDistances(target,a,unit,joinCollinear);
+            hits.forEach(consider);
+            join(intervals);
+            continue;
+        }
+        if (["Arc","Circle","Three-point circle"].includes(target.shape)) {
+            const center = sketchCurveCenter(target.points);
+            const rim = target.points[target.shape === "Circle" ? 1 : 0];
+            const radius = Math.hypot(...sketchDelta(center,rim));
+            const offset = sketchDelta(a,center);
+            const foot = along(offset);
+            const height2 = radius**2-sketchCross2(unit,offset)**2;
+            if (height2 < -1e-12*radius**2) continue;
+            const height = Math.sqrt(Math.max(0,height2));
+            for (const t of height ? [foot-height,foot+height] : [foot]) {
+                if (t <= tolerance || t >= best) continue;
+                if (target.shape === "Arc") {
+                    const [start,sweep] = sketchArcAngles(target.points,center), turn = 2*Math.PI;
+                    const [x,y] = sketchDelta(center,ray.at(t));
+                    const angle = ((Math.sign(sweep)*(Math.atan2(y,x)-start))%turn+turn)%turn;
+                    if (angle > Math.abs(sweep)+tolerance && turn-angle > tolerance) continue;
+                }
+                best = t;
+            }
+            continue;
+        }
+        const outline = target.outline.map(({X,Y}) => [X,Y]);
+        const collinear = [];
+        for (let i = 0; i < outline.length-Number(target.open); i++) {
+            const c = outline[i], d = outline[(i+1)%outline.length];
+            const hit = sketchLineIntersection(a,ahead,c,d);
+            if (!hit) {
+                if (joinCollinear) {
+                    const offsets = [c,d].map(point => sketchDelta(a,point));
+                    if (offsets.every(offset => Math.abs(sketchCross2(unit,offset)) <= tolerance))
+                        collinear.push(offsets.map(along).sort((x,y) => x-y));
+                }
+                continue;
+            }
+            const edgeTolerance = tolerance/Math.max(tolerance,Math.hypot(...sketchDelta(c,d)));
+            if (hit[1] >= -edgeTolerance && hit[1] <= 1+edgeTolerance) consider(hit[0]);
+        }
+        join(collinear);
     }
     return Number.isFinite(best) ? ray.at(best) : null;
+}
+
+function extendSketchSpline(drawing,endpoint,targets) {
+    const original = drawing.points, first = endpoint === 0, origin = original[endpoint];
+    if (original.length >= 256) throw new Error("This spline has reached its 128-knot limit.");
+    const handle = sketchDelta(origin,original[endpoint+1]);
+    const handleLength = Math.hypot(...handle);
+    const neighbor = original[first ? 2 : endpoint-2];
+    // If the endpoint handle is collapsed, use the first distinct control of that span.
+    const tangent = handleLength > 1e-8 ? handle.map(value => first ? -value : value) :
+        first ? sketchDelta(original[2].map((value,i) => 2*value-original[3][i]),origin) :
+            sketchDelta(original[endpoint-1],origin);
+    const direction = Math.hypot(...tangent) > 1e-8 ? tangent : sketchDelta(neighbor,origin);
+    const end = extendSketchRay(origin,direction,targets,true);
+    if (!end) return null;
+    const delta = sketchDelta(origin,end), length = Math.hypot(...delta);
+    if (length < 1e-4) throw new Error("The intersection is too close to add a spline span.");
+    // The knot shares its handle with the original span. Shorten it only when the new span is too short.
+    const nextLength = Math.min(handleLength,length*.95);
+    const shortenedHandle = nextLength < handleLength-1e-8;
+    const controls = original.slice();
+    if (shortenedHandle) controls[endpoint+1] = sketchMix(origin,original[endpoint+1],nextLength/handleLength);
+    const handleRatio = (nextLength > 1e-8 ? nextLength : length/3)/length*(first ? -1 : 1);
+    const newHandle = end.map((value,i) => value+delta[i]*handleRatio);
+    const points = first ? [end,newHandle,...controls] : [...controls,end,newHandle];
+    const pointMap = new Map(original.map((_,i) => [i,first ? (i < 2 ? i : i+2) : i < endpoint ? i : i+2]));
+    let preview = [origin,end];
+    if (shortenedHandle) {
+        const span = first ? 1 : endpoint/2-1, steps = splineSteps("Spline",points);
+        const revised = Array.from({ length:steps+1 },(_,i) => splineAt(points,span,i/steps));
+        preview = first ? [end,...revised] : [...revised,end];
+    }
+    return { end,preview,points,pointMap,shortenedHandle };
 }
 
 function extendSketchArc(drawing,endpoint,targets) {
