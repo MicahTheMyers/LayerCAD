@@ -185,7 +185,7 @@ function sketchCurveCenter([a,b,c]) {
 const sketchRelationReferences = ({ A,B,Axis }) => [A,B,Axis].filter(Boolean);
 const sketchRelationActive = relation => !relation.Reference && !relation.Suppressed;
 
-const sketchDimensionKinds = ["Distance","Horizontal Distance","Vertical Distance","Length","Angle","Radius","Diameter"];
+const sketchDimensionKinds = ["Distance","Horizontal Distance","Vertical Distance","Length","Angle","Radius","Diameter","Chamfer Setback"];
 const sketchDimensionAxis = kind => kind === "Horizontal Distance" ? 0 : kind === "Vertical Distance" ? 1 : -1;
 const isSketchDimension = ({ Kind }) => sketchDimensionKinds.includes(Kind);
 const hasGeneratedDimensionEdges = ({ shape }) => ["Hexagon","Three-point rectangle"].includes(shape);
@@ -201,11 +201,33 @@ function sketchReferenceSegment(drawing,{ Edge }) {
     const points = sketchDimensionVertices(drawing);
     return [points[Edge],points[(Edge+1)%points.length]];
 }
+function sketchChamferLegs(drawings,A,B) {
+    return [A,B].map(ref => {
+        const drawing = drawings.get(ref.Drawing), segment = sketchReferenceSegment(drawing,ref);
+        const atStart = ref.Point === ref.Edge;
+        return { ref,segment,contact:segment[atStart ? 0 : 1],far:segment[atStart ? 1 : 0] };
+    });
+}
+function sketchChamferCorner(legs) {
+    const [a,b] = legs;
+    const hit = sketchLineIntersection(a.contact,a.far,b.contact,b.far);
+    return hit && sketchMix(a.contact,a.far,hit[0]);
+}
 
 function sketchDimensionGeometry(drawings,{ Kind,A,B }) {
     const first = drawings.get(A.Drawing), second = B && drawings.get(B.Drawing);
     const edge = sketchReferenceSegment;
     const edgeControls = (drawing,ref) => hasGeneratedDimensionEdges(drawing) ? drawing.points : edge(drawing,ref);
+    if (Kind === "Chamfer Setback") {
+        const legs = sketchChamferLegs(drawings,A,B);
+        const guides = () => {
+            const vertex = sketchChamferCorner(legs);
+            return vertex ? legs.map(({ contact }) => [vertex,contact]) : [];
+        };
+        const measures = () => guides().map(pair => Math.hypot(...sketchDelta(...pair)));
+        return { controls:[...edgeControls(first,A),...edgeControls(second,B)],guides,measures,
+            measure:() => measures()[0] ?? NaN };
+    }
     if (Kind === "Angle") {
         const guides = () => [edge(first,A),edge(second,B)];
         return { controls:[...edgeControls(first,A),...edgeControls(second,B)], guides, measure:() =>
@@ -259,7 +281,11 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
         if (!sketchRelationActive(relation)) continue;
         const { Kind,A,B,Axis,Position,Rule,Value,Sense } = relation;
         if (isSketchDimension(relation)) {
-            const { controls,measure } = sketchDimensionGeometry(byKey,relation);
+            const { controls,measure,measures } = sketchDimensionGeometry(byKey,relation);
+            if (Kind === "Chamfer Setback") {
+                for (const side of [0,1]) row(controls,() => (measures()[side] ?? NaN)-Value);
+                continue;
+            }
             const radial = Kind === "Radius" || Kind === "Diameter";
             const movable = radial && find(A).shape === "Circle" && !pinned.has(controls[1]) ?
                 controls.slice(1) : controls;
