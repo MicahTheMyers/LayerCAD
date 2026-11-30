@@ -289,6 +289,11 @@ main { border: 0; }
 #parameter-add { justify-self: start; }
 #parameters-error { margin: 0; color: #ffb2bf; }
 #parameters-changes { margin: 0; padding-left: 20px; }
+#parameter-usage { border-top: 1px solid #3b5069; padding-top: 7px; }
+#parameter-rename-hint { margin: 0; color: #b0c3d8; }
+#parameter-usage label { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+#parameter-usage-summary { margin: 5px 0; }
+#parameter-usage-list { max-height: 22vh; overflow: auto; margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
 #sketch-formula-result { color: #a9e4d4; }
 #sketch-formula-result:empty { display: none; }
 #sketch-driving-dimensions text[data-formula] { fill: #c6b4ff; }
