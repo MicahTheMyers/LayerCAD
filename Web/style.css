@@ -145,6 +145,8 @@ main { border: 0; }
 #build-extrude div { display: flex; justify-content: flex-end; gap: 6px; }
 #build-extrude button { min-height: 33px; padding: 4px 9px; }
 #extrude-error { color: #ffb2b2; }
+#extrude-regions { margin: 0; padding-inline-start: 18px; max-height: 6em; overflow: auto; color: #a5efcd; }
+#extrude-regions.cut { color: #ffabab; }
 #extrude-error:empty { display: none; }
 #sketch { position: absolute; inset: 0; display: block; padding: 0; background: transparent; }
 #sketch-plane, #detail-overlay { width: 100%; height: 100%; max-width: none; display: block; }
@@ -403,6 +405,8 @@ main { border: 0; }
 #sketch-drawings polygon.sketch-selected { fill: #ff9c493b; }
 #sketch-drawings polygon.construction.sketch-selected { fill: none; }
 #extrude-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#extrude-region-outlines path { fill: none; stroke: #83ffc1; stroke-width: 2; stroke-linejoin: round; }
+#extrude-region-outlines.cut path { stroke: #ff9298; }
 #extrude-arrow { fill: none; stroke: #83ffc1; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
 #extrude-arrow.cut { stroke: #ff9298; }
 #extrude-arrow.bevel-preview { stroke: #ffd9d9; stroke-width: 4; filter: drop-shadow(0 1px 2px #450c12); }
