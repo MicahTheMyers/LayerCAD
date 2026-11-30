@@ -1122,6 +1122,89 @@ function extendSketchEnd(drawing,endpoint,targets) {
     return Number.isFinite(best) ? ray.at(best) : null;
 }
 
+function extendSketchArc(drawing,endpoint,targets) {
+    const center = sketchCurveCenter(drawing.points), [start,sweep] = sketchArcAngles(drawing.points,center);
+    const radius = Math.hypot(...sketchDelta(center,drawing.points[0]));
+    const turn = 2*Math.PI, from = endpoint === 0 ? start : start+sweep;
+    const direction = Math.sign(sweep)*(endpoint === 0 ? -1 : 1);
+    const remaining = turn-Math.abs(sweep), tolerance = 1e-8;
+    const wrap = angle => ((angle%turn)+turn)%turn;
+    const angleOf = point => {
+        const [x,y] = sketchDelta(center,point);
+        return wrap(direction*(Math.atan2(y,x)-from));
+    };
+    const arc = { at:t => [center[0]+radius*Math.cos(from+direction*t),center[1]+radius*Math.sin(from+direction*t)] };
+    let best = remaining, end = null;
+    function consider(point) {
+        const angle = angleOf(point);
+        // A full revolution would overlap the original arc and collapse its endpoint controls.
+        if (angle <= tolerance || angle >= best || angle >= remaining-tolerance) return;
+        best = angle;
+        end = point;
+    }
+    function segmentRoots(a,b) {
+        const [dx,dy] = sketchDelta(a,b), [x,y] = sketchDelta(a,center);
+        const length = Math.hypot(dx,dy);
+        if (length < tolerance) return [];
+        const foot = (x*dx+y*dy)/length;
+        const perpendicular = (x*dy-y*dx)/length;
+        const height2 = radius**2-perpendicular**2;
+        if (height2 < -1e-12*radius**2) return [];
+        const height = Math.sqrt(Math.max(0,height2));
+        const roots = height ? [foot-height,foot+height] : [foot];
+        return roots.filter(distance => distance >= -tolerance && distance <= length+tolerance)
+            .map(distance => distance/length);
+    }
+    for (const target of targets) {
+        if (["Arc","Circle","Three-point circle"].includes(target.shape)) {
+            const other = sketchCurveCenter(target.points);
+            const rim = target.points[target.shape === "Circle" ? 1 : 0];
+            const r = Math.hypot(...sketchDelta(other,rim));
+            const [dx,dy] = sketchDelta(center,other), distance = Math.hypot(dx,dy);
+            const isArc = target.shape === "Arc";
+            let onTarget = () => true;
+            if (isArc) {
+                const [a,span] = sketchArcAngles(target.points,other);
+                onTarget = point => {
+                    const [x,y] = sketchDelta(other,point);
+                    const angle = wrap(Math.sign(span)*(Math.atan2(y,x)-a));
+                    return angle <= Math.abs(span)+tolerance || turn-angle <= tolerance;
+                };
+            }
+            if (distance <= tolerance && Math.abs(radius-r) <= tolerance) {
+                if (isArc && !onTarget(arc.at(10*tolerance))) {
+                    consider(target.points[0]);
+                    consider(target.points[1]);
+                }
+                continue;
+            }
+            if (distance <= tolerance || distance > radius+r+tolerance || distance < Math.abs(radius-r)-tolerance)
+                continue;
+            const along = (radius**2-r**2+distance**2)/(2*distance);
+            const height = Math.sqrt(Math.max(0,radius**2-along**2));
+            for (const side of height ? [height,-height] : [0]) {
+                const point = [center[0]+(along*dx-side*dy)/distance,center[1]+(along*dy+side*dx)/distance];
+                if (onTarget(point)) consider(point);
+            }
+            continue;
+        }
+        const curve = sketchEditCurve(target);
+        for (let i = 0; i < curve.count; i++) {
+            const a = curve.outline[i], b = curve.outline[(i+1)%curve.outline.length];
+            for (const t of segmentRoots(a,b)) {
+                const point = sketchMix(a,b,Math.max(0,Math.min(1,t)));
+                if (!splineShape(target.shape)) { consider(point); continue; }
+                const exact = refineSketchIntersection(arc,curve,angleOf(point),curve.station(i,t));
+                if (exact && exact[1] >= -tolerance && exact[1] <= curve.end+tolerance) consider(arc.at(exact[0]));
+            }
+        }
+    }
+    if (!end) return null;
+    const steps = Math.ceil(best/(turn/96));
+    const preview = [drawing.points[endpoint],...Array.from({ length:steps-1 },(_,i) => arc.at(best*(i+1)/steps)),end];
+    return { end,preview };
+}
+
 function trimmedSketchCurve(drawing,{ curve,cuts },edge,fraction) {
     const hit = curve.station(edge,fraction);
     const closed = !drawing.open;
