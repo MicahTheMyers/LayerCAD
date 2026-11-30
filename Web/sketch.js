@@ -1011,6 +1011,37 @@ function sketchLineIntersection(a,b,c,d) {
     return [sketchCross2(offset,v)/determinant,sketchCross2(offset,u)/determinant];
 }
 
+function offsetOpenSketchPath(points,distance) {
+    const directions = points.slice(1).map((point,i) => {
+        const delta = sketchDelta(points[i],point), length = Math.hypot(...delta);
+        if (length < 1e-7) throw new Error("The source path has a collapsed segment.");
+        return delta.map(value => value/length);
+    });
+    const normals = directions.map(([x,y]) => [-y,x]);
+    const dot = ([a,b],[c,d]) => a*c+b*d;
+    const result = points.map((point,i) => {
+        const a = normals[i-1] ?? normals[0], b = normals[i] ?? normals.at(-1);
+        const joint = 1+dot(a,b);
+        if (joint < 1e-5) throw new Error("The offset cannot follow a path that doubles back at a corner.");
+        return point.map((value,axis) => value+(a[axis]+b[axis])*distance/joint);
+    });
+    for (const [i,direction] of directions.entries()) {
+        const a = result[i], b = result[i+1];
+        if (dot(sketchDelta(a,b),direction) <= 1e-7)
+            throw new Error("The offset collapses a path segment. Use a smaller distance.");
+        for (let j = i+2; j < directions.length; j++) {
+            const c = result[j], d = result[j+1];
+            const hit = sketchLineIntersection(a,b,c,d);
+            const crossing = hit?.every(t => t >= -1e-9 && t <= 1+1e-9);
+            const collinear = !hit && Math.abs(sketchCross2(sketchDelta(a,c),direction)) < 1e-7;
+            const [lo,hi] = collinear ? [c,d].map(point => dot(sketchDelta(a,point),direction)).sort((x,y) => x-y) : [];
+            if (crossing || collinear && hi >= -1e-7 && lo <= dot(sketchDelta(a,b),direction)+1e-7)
+                throw new Error("The offset crosses itself. Try another distance.");
+        }
+    }
+    return result;
+}
+
 function refineSketchIntersection(first,second,t,u) {
     const derivative = (curve,x) => sketchDelta(curve.at(x-1e-5),curve.at(x+1e-5)).map(v => v/2e-5);
     for (let i = 0; i < 12; i++) {

@@ -862,7 +862,7 @@ function startViewer() {
             }
             const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values,true);
             if (parameterReplay && (rebuilt.SketchRelations !== args.Part.SketchRelations ||
-                updatedSketchPatterns(args.Part,parameterReplay.values).length)) {
+                updatedSketchCopies(args.Part,parameterReplay.values).length)) {
                 const { X,Y,Z } = args.Part;
                 parameterReplay.steps.set(step,{ ...step,Args:{ ...args,Part:{ ...rebuilt,X,Y,Z } } });
             }
@@ -3033,6 +3033,43 @@ function startViewer() {
         if (!start || !end) throw new Error("The linked mirror edge is missing.");
         return [[start.X,start.Y],[end.X,end.Y]];
     }
+    const sketchOffsetCache = new WeakMap();
+    function sketchOffsetGeometry(source,distance) {
+        let geometries = sketchOffsetCache.get(source.outline);
+        if (!geometries) sketchOffsetCache.set(source.outline,geometries = new Map());
+        if (geometries.has(distance)) return geometries.get(distance);
+        let shape, points, outline;
+        if (isSketchCurve(source)) {
+            const center = sketchCurveCenter(source.points);
+            const rim = source.shape === "Circle" ? source.points[1] : source.points[0];
+            const radius = Math.hypot(...subtract(rim,center));
+            const sweep = source.open ? sketchArcAngles(source.points,center)[1] : 0;
+            const next = radius+distance*(source.open ? -Math.sign(sweep) : 1);
+            if (!(next >= .01)) throw new Error("The offset collapses the curve. Use a smaller distance.");
+            shape = source.shape;
+            points = source.points.map(point => point.map((value,i) => center[i]+(value-center[i])*next/radius));
+            outline = shapeProfile(shape,points);
+        } else {
+            const original = source.outline.map(({X,Y}) => [X,Y]);
+            if (source.open) {
+                shape = source.shape === "Line" ? "Line" : "Open path";
+                points = offsetOpenSketchPath(original,distance);
+            } else {
+                if (!booleanEngine) throw new Error("The geometry engine is still loading.");
+                shape = "Polygon";
+                points = booleanEngine.offsetSketchProfile(original,distance);
+                extrudeProfile(points,1);
+            }
+            outline = points;
+        }
+        if (outline.length > 256) throw new Error("The offset exceeds 256 vertices.");
+        if (outline.some(point => point.some(value => !Number.isFinite(value) || Math.abs(value) > 5000)))
+            throw new Error("The offset must stay within 5,000 mm of the sketch origin.");
+        const geometry = { shape,points,outline:outline.map(([X,Y]) => ({ X,Y })) };
+        if (geometries.size >= 8) geometries.delete(geometries.keys().next().value);
+        geometries.set(distance,geometry);
+        return geometry;
+    }
     function regenerateLinkedDrawings(items) {
         if (!items.some(drawing => drawing.instance)) return items;
         const byKey = new Map(items.map(drawing => [drawing.key,drawing]));
@@ -3041,6 +3078,9 @@ function startViewer() {
             if (!rule) return drawing;
             const source = byKey.get(rule.Source);
             if (!source || source.instance) throw new Error("The original for a linked copy is missing.");
+            if (rule.Type === "Offset") return { ...drawing,...sketchOffsetGeometry(source,rule.Distance),
+                open:source.open,construction:source.construction,rules:[],locks:null,dimensions:undefined,
+                axisAligned:false,projectionPins:[] };
             let transform;
             if (rule.Type === "Mirror") {
                 const [a,b] = sketchMirrorLine(rule.Axis,byKey);
@@ -3278,7 +3318,7 @@ function startViewer() {
         if (mode === "trim") status.textContent = "Hover or tap a segment to trim it.";
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
-        if (mode === "offset") status.textContent = "Select a closed profile to offset.";
+        if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
         if (mode === "extend") status.textContent = "Click near the end of a line or open polyline to extend it to the nearest intersection.";
         if (cornerMode) status.textContent = "Enter a size and click a corner between two straight edges.";
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
@@ -3392,6 +3432,7 @@ function startViewer() {
             drawing === items[i] ? drawing : regenerateDrawing(drawing));
     }
     function commitRelationEdit(before,next,nextRelations,index = -1,nextProjections = sketchProjections) {
+        if (next.some(item => item.instance?.Type === "Offset")) next = regenerateLinkedDrawings(next);
         topologyUndo.push(snapshot(before));
         topologyRedo.length = 0;
         relations = nextRelations;
@@ -3413,24 +3454,35 @@ function startViewer() {
     const sketchPatternPreview = byId("sketch-pattern-preview"), sketchPatternSummary = byId("sketch-pattern-summary");
     makePopupDraggable(sketchCopyDialog);
     let sketchCopyEdit = null, sketchCopyMode = null, sketchMirrorAxes = [], sketchCopyGroup;
-    const linkedCopyName = type => ({ Mirror:"Mirror",Linear:"Linear pattern",Circular:"Circular pattern" })[type];
+    const linkedCopyName = type => ({ Mirror:"Mirror",Linear:"Linear pattern",Circular:"Circular pattern",Offset:"Offset" })[type];
     function sketchDrawingName(drawing,index) {
-        const name = drawing.instance ? linkedCopyName(drawing.instance.Type) + " copy " + drawing.instance.Index :
+        const name = drawing.instance ? drawing.instance.Type === "Offset" ? "Linked offset" :
+            linkedCopyName(drawing.instance.Type) + " copy " + drawing.instance.Index :
             `${index+1}. ${drawing.shape}`;
         return name + (drawing.construction ? " (Construction)" : "");
     }
     function syncSketchCopyForm() {
-        const mirror = sketchCopyMode === "Mirror", linear = !mirror && sketchCopyFields.Type.value === "Linear";
+        const mirror = sketchCopyMode === "Mirror", offset = sketchCopyMode === "Offset", pattern = sketchCopyMode === "Pattern";
+        const linear = pattern && sketchCopyFields.Type.value === "Linear";
         byId("sketch-copy-axis").hidden = !mirror;
-        byId("sketch-copy-pattern").hidden = mirror;
-        byId("sketch-copy-count").hidden = mirror;
+        byId("sketch-copy-pattern").hidden = !pattern;
+        byId("sketch-copy-count").hidden = !pattern;
         byId("sketch-copy-linear").hidden = !linear;
-        byId("sketch-copy-circular").hidden = mirror || linear;
+        byId("sketch-copy-circular").hidden = !pattern || linear;
+        byId("sketch-copy-offset").hidden = !offset;
+        const direction = byId("sketch-offset-direction");
+        direction.hidden = !offset;
+        if (offset) {
+            const source = drawings.find(drawing => drawing.key === sketchCopyFields.Source.value);
+            direction.textContent = source?.open ? "Positive offsets go to the left along the path from start to end." :
+                "Positive offsets go outward. Negative offsets go inward.";
+        }
         byId("sketch-pattern-hint").hidden = mirror;
-        sketchCopyFields.Count.disabled = mirror;
+        sketchCopyFields.Count.disabled = !pattern;
         sketchCopyFields.Axis.disabled = !mirror;
+        sketchCopyFields.Distance.disabled = !offset;
         for (const name of ["X","Y"]) sketchCopyFields[name].disabled = !linear;
-        for (const name of ["CenterX","CenterY","Radius","Angle"]) sketchCopyFields[name].disabled = mirror || linear;
+        for (const name of ["CenterX","CenterY","Radius","Angle"]) sketchCopyFields[name].disabled = !pattern || linear;
         sketchPatternSummary.hidden = mirror;
     }
     function previewSketchMirror() {
@@ -3444,8 +3496,7 @@ function startViewer() {
             axis.Kind === "Horizontal" ? [[-110,0],[110,0]] : [[0,-110],[0,110]];
         sketchMirrorPreview.setAttribute("d","M "+svgPoints([a,b]));
     }
-    function openSketchCopy(mode,rule = null) {
-        const preferred = drawings[activeDrawing]?.key;
+    function openSketchCopy(mode,rule = null,preferred = drawings[activeDrawing]?.key) {
         if (!startDrawing()) return;
         drawings.splice(0,drawings.length,...drawings.map(drawing => drawing.key ? drawing :
             { ...drawing,key:crypto.randomUUID() }));
@@ -3459,7 +3510,7 @@ function startViewer() {
         sketchCopyMode = mode;
         sketchCopyGroup = rule?.Group ?? crypto.randomUUID();
         byId("sketch-copy-apply").disabled = false;
-        byId("sketch-copy-title").textContent = mode === "Mirror" ? "Sketch Mirror" : "Sketch Pattern";
+        byId("sketch-copy-title").textContent = "Sketch "+mode;
         byId("sketch-copy-error").textContent = "";
         sketchCopyFields.Source.replaceChildren(...originals.map(drawing =>
             new Option(sketchDrawingName(drawing,drawings.indexOf(drawing)),drawing.key)));
@@ -3467,7 +3518,7 @@ function startViewer() {
         if (!sketchCopyFields.Source.value) sketchCopyFields.Source.value = originals.at(-1).key;
         sketchMirrorAxes = [{ Kind:"Horizontal" },{ Kind:"Vertical" }];
         const axes = [new Option("Horizontal sketch axis","0"),new Option("Vertical sketch axis","1")];
-        for (const drawing of originals) {
+        for (const drawing of mode === "Mirror" ? originals : []) {
             if (!isSketchStraight(drawing) && !["Rectangle","Triangle","Hexagon","Three-point rectangle"].includes(drawing.shape))
                 continue;
             const name = sketchDrawingName(drawing,drawings.indexOf(drawing));
@@ -3490,6 +3541,8 @@ function startViewer() {
             input.previousElementSibling.textContent = `${label} (${units})`;
         }
         sketchCopyFields.Angle.value = rule?.Expressions?.Angle?.Text ?? rule?.Angle ?? 90;
+        sketchCopyFields.Distance.value = rule?.Expressions?.Distance?.Text ?? shownLength(rule?.Distance ?? 2);
+        sketchCopyFields.Distance.previousElementSibling.textContent = "Distance ("+units+")";
         syncSketchCopyForm();
         sketchCopyDialog.showModal();
         previewSketchMirror();
@@ -3503,12 +3556,13 @@ function startViewer() {
     sketchCopyForm.onchange = () => { syncSketchCopyForm(); previewSketchMirror(); previewSketchPattern(); };
     sketchCopyForm.oninput = previewSketchPattern;
     sketchCopyDialog.addEventListener("close",() => { previewSketchMirror(); sketchPatternPreview.replaceChildren(); });
-    const patternFieldKinds = { Count:"scalar",X:"length",Y:"length",CenterX:"length",CenterY:"length",Radius:"length",Angle:"angle" };
-    function evaluatePatternRule(rule,count,values) {
+    const copyFieldKinds = { Count:"scalar",X:"length",Y:"length",CenterX:"length",CenterY:"length",
+        Radius:"length",Angle:"angle",Distance:"length" };
+    function evaluateSketchCopyRule(rule,count,values) {
         function field(name,fallback) {
             const expression = rule.Expressions?.[name];
             if (!expression) return fallback;
-            const kind = patternFieldKinds[name];
+            const kind = copyFieldKinds[name];
             try {
                 const result = evaluateSketchExpression(expression.Text,key => {
                     if (!values.has(key)) throw new Error(`Unknown parameter “${key}”.`);
@@ -3518,6 +3572,12 @@ function startViewer() {
                     throw new Error(kind === "scalar" ? "Use a unitless count." : `Use a ${kind}.`);
                 return result.value*(result.kind === "scalar" && kind === "length" && expression.Units === "in" ? 25.4 : 1);
             } catch (error) { throw new Error(`${name === "Count" ? "Copies" : name}: ${error.message}`); }
+        }
+        if (rule.Type === "Offset") {
+            const Distance = field("Distance",rule.Distance);
+            if (!(Math.abs(Distance) >= .01 && Math.abs(Distance) <= 10000))
+                throw new Error("Enter an offset of 0.01–10,000 mm in either direction.");
+            return { rule:{ ...rule,Distance },count:1 };
         }
         count = field("Count",count);
         if (!Number.isInteger(count) || count < 1 || count > 63) throw new Error("Enter a whole copy count from 1 to 63.");
@@ -3554,18 +3614,19 @@ function startViewer() {
     function sketchCopyPlan() {
         const before = allDrawings(), Source = sketchCopyFields.Source.value, Group = sketchCopyGroup;
         if (!before.some(drawing => !drawing.instance && drawing.key === Source)) throw new Error("Choose an original drawing.");
-        const Type = sketchCopyMode === "Mirror" ? "Mirror" : sketchCopyFields.Type.value;
+        const Type = sketchCopyMode === "Pattern" ? sketchCopyFields.Type.value : sketchCopyMode;
         let rule = { Type,Source,Group }, count = 1;
         if (Type === "Mirror") {
             rule.Axis = sketchMirrorAxes[Number(sketchCopyFields.Axis.value)];
             if (!rule.Axis) throw new Error("Choose a mirror line.");
         } else {
-            const names = Type === "Linear" ? ["Count","X","Y"] : ["Count","CenterX","CenterY","Radius","Angle"];
+            const names = Type === "Offset" ? ["Distance"] :
+                Type === "Linear" ? ["Count","X","Y"] : ["Count","CenterX","CenterY","Radius","Angle"];
             const fields = names.flatMap(name => {
                 const Text = sketchCopyFields[name].value.trim(), prior = sketchCopyEdit?.Expressions?.[name];
                 return name === "Radius" && !Text ? [] : [[name,{ Text,Units:prior?.Text === Text ? prior.Units : units }]];
             });
-            ({ rule,count } = evaluatePatternRule({ ...rule,Expressions:Object.fromEntries(fields) },0,
+            ({ rule,count } = evaluateSketchCopyRule({ ...rule,Expressions:Object.fromEntries(fields) },0,
                 evaluateSketchParameters(project.Parameters ?? [])));
             const expressions = fields.filter(([,entry]) => {
                 const bare = entry.Text.replace(/^[+-]/,"");
@@ -3586,12 +3647,12 @@ function startViewer() {
             }) };
     }
     function previewSketchPattern() {
-        if (!sketchCopyDialog.open || sketchCopyMode !== "Pattern") return;
+        if (!sketchCopyDialog.open || sketchCopyMode === "Mirror") return;
         sketchPatternPreview.replaceChildren();
         sketchPatternSummary.textContent = "";
         byId("sketch-copy-error").textContent = "";
         try {
-            const { before,next,Group } = sketchCopyPlan();
+            const { before,next,Type,Group } = sketchCopyPlan();
             const old = before.filter(item => item.instance?.Group === Group), after = next.filter(item => item.instance?.Group === Group);
             const { added,removed,moved } = sketchCopyDifference(old,after);
             const append = (item,style) => {
@@ -3603,7 +3664,9 @@ function startViewer() {
             };
             for (const item of after) append(item);
             for (const item of removed) append(item,"removed");
-            sketchPatternSummary.textContent = `${after.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`;
+            sketchPatternSummary.textContent = Type === "Offset" ?
+                "Offset "+shownLength(after[0].instance.Distance)+" "+units :
+                `${after.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`;
             byId("sketch-copy-apply").disabled = false;
         } catch (error) {
             byId("sketch-copy-error").textContent = error.message;
@@ -3616,7 +3679,8 @@ function startViewer() {
             const { before,next,Type } = sketchCopyPlan();
             commitRelationEdit(before,next,relations);
             sketchCopyDialog.close();
-            status.textContent = linkedCopyName(Type) + " updated. Edit the original to reshape the linked copies.";
+            status.textContent = Type === "Offset" ? "Linked offset updated." :
+                linkedCopyName(Type) + " updated. Edit the original to reshape the linked copies.";
         } catch (error) { byId("sketch-copy-error").textContent = error.message; }
     };
     function drawSketchCopyList() {
@@ -3630,9 +3694,12 @@ function startViewer() {
         sketchCopyList.replaceChildren(...[...groups.values()].map(items => {
             const { instance } = items[0], original = drawings.findIndex(drawing => drawing.key === instance.Source);
             const row = document.createElement("li"), label = document.createElement("span");
-            label.textContent = `${linkedCopyName(instance.Type)} · ${items.length} ${items.length === 1 ? "copy" : "copies"} of drawing ${original+1}`;
+            label.textContent = instance.Type === "Offset" ?
+                `Offset · ${shownLength(instance.Distance)} ${units} · Drawing ${original+1}` :
+                `${linkedCopyName(instance.Type)} · ${items.length} ${items.length === 1 ? "copy" : "copies"} of drawing ${original+1}`;
             row.append(label);
-            for (const [text,action] of [["Edit",() => openSketchCopy(instance.Type === "Mirror" ? "Mirror" : "Pattern",instance)],
+            const mode = ["Mirror","Offset"].includes(instance.Type) ? instance.Type : "Pattern";
+            for (const [text,action] of [["Edit",() => openSketchCopy(mode,instance)],
                 ["Remove",() => {
                     try {
                         const before = allDrawings();
@@ -4497,12 +4564,12 @@ function startViewer() {
             ...drawing, points:!!drawing.construction === construction ? drawing.outline.map(({X,Y})=>[X,Y]) : []
         })),nearest.index,nearest.edge,nearest.t) };
     }
-    function sketchProfileAt(event) {
+    function sketchProfileAt(event,eligible = () => true) {
         const local = new DOMPoint(event.clientX,event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         const x = local.x-110, y = 110-local.y;
         for (let i = drawings.length-1; i >= 0; i--) {
             const drawing = drawings[i];
-            if (drawing.open || drawing.construction || i === firstCombineProfile) continue;
+            if (drawing.open || drawing.construction || i === firstCombineProfile || !eligible(drawing)) continue;
             let inside = false;
             drawing.outline.forEach((a,j) => {
                 const b = drawing.outline[(j+1)%drawing.outline.length];
@@ -4511,6 +4578,10 @@ function startViewer() {
             if (inside) return i;
         }
         return -1;
+    }
+    function sketchOffsetSourceAt(event) {
+        const original = drawing => !drawing.instance;
+        return sketchEdgeHit(event,original)?.index ?? sketchProfileAt(event,original);
     }
     function straightEditSource(drawing) {
         const entity = relationEntity(drawing);
@@ -4799,18 +4870,9 @@ function startViewer() {
         try {
             if (["extend","fillet","chamfer"].includes(sketchModify)) { applyEdgeEdit(event); return; }
             if (sketchModify === "offset") {
-                if (!booleanEngine) throw new Error("The geometry engine is still loading.");
-                const index = sketchProfileAt(event);
+                const index = sketchOffsetSourceAt(event);
                 if (index < 0) return;
-                const answer = promptLengths("Offset distance (mm). Positive is outward, negative is inward.", "2");
-                if (answer === null) return;
-                const value = Number(answer);
-                if (!(Math.abs(value) >= .01 && Math.abs(value) <= 10000)) throw new Error("Enter an offset of 0.01–10,000 mm.");
-                const points = booleanEngine.offsetSketchProfile(drawings[index].outline.map(({X,Y}) => [X,Y]),value);
-                if (points.length > 256) throw new Error("The offset exceeds 256 vertices.");
-                extrudeProfile(points,1);
-                replaceSketchDrawings([...drawings,{ open:false,points,outline:points.map(([X,Y])=>({X,Y})),
-                    shape:"Polygon",rules:[] }],"Offset profile added.");
+                openSketchCopy("Offset",null,drawings[index].key);
                 return;
             }
             if (sketchModify === "combine") {
@@ -5123,8 +5185,13 @@ function startViewer() {
         if (splineShape(shape.value) && points.length === 2) profile = points.slice(0,1);
         const open = openSketchTool(shape.value) || fixedShape && points.length < fixedShape;
         if (drawings.some(drawing => drawing.instance)) {
-            const working = drawings.map((drawing,index) => index === activeDrawing ? { ...drawing,points,
-                outline:profile.map(([X,Y]) => ({X,Y})) } : drawing);
+            const working = drawings.map((drawing,index) => {
+                if (index !== activeDrawing || drawing.points.length === points.length &&
+                    points.every(([x,y],i) => drawing.points[i][0] === x && drawing.points[i][1] === y) &&
+                    drawing.outline.length === profile.length && profile.every(([x,y],i) =>
+                        drawing.outline[i].X === x && drawing.outline[i].Y === y)) return drawing;
+                return { ...drawing,points,outline:profile.map(([X,Y]) => ({X,Y})) };
+            });
             try {
                 regenerateLinkedDrawings(working).forEach((drawing,index) => {
                     if (drawing.instance) drawings[index] = drawing;
@@ -6397,7 +6464,7 @@ function startViewer() {
         });
         return changed ? evaluated : original;
     }
-    function savedSketchPatterns(part) {
+    function savedSketchCopies(part) {
         const groups = new Map();
         const outlines = [...sketchProfiles(part),...(part.OpenPaths ?? [])];
         const sources = [...(part.SketchControls ?? []).map((Controls,i) => ({ Controls,Outline:outlines[i] })),
@@ -6410,23 +6477,24 @@ function startViewer() {
         }
         return groups;
     }
-    function updatedSketchPatterns(part,values) {
+    function updatedSketchCopies(part,values) {
         if (!values || part.Kind !== "Sketch") return [];
         const updated = [];
-        for (const { rule,copies } of savedSketchPatterns(part).values()) {
+        for (const { rule,copies } of savedSketchCopies(part).values()) {
             if (!rule.Expressions) continue;
             const count = copies.length;
             try {
-                const next = evaluatePatternRule(rule,count,values);
-                const before = rule.Type === "Linear" ? rule.Step : [...rule.Center,rule.Angle,rule.Radius ?? 0];
-                const after = rule.Type === "Linear" ? next.rule.Step : [...next.rule.Center,next.rule.Angle,next.rule.Radius ?? 0];
+                const next = evaluateSketchCopyRule(rule,count,values);
+                const measures = item => item.Type === "Offset" ? [item.Distance] :
+                    item.Type === "Linear" ? item.Step : [...item.Center,item.Angle,item.Radius ?? 0];
+                const before = measures(rule), after = measures(next.rule);
                 if (next.count !== count || before.some((value,i) => Math.abs(value-after[i]) > 1e-9))
                     updated.push({ ...next,oldCount:count });
             } catch (error) { throw new Error(`${part.Name} · ${linkedCopyName(rule.Type)}: ${error.message}`); }
         }
         return updated;
     }
-    function savePatternGeometry(part,items) {
+    function saveSketchCopyGeometry(part,items) {
         const { closed,allPaths,loops } = sketchProfileBoundaries(items);
         const LoopProfiles = loops.map((loop,i) => ({ Profile:closed.length+i,Keys:loop.keys,Signature:loop.signature }));
         const loopKeys = new Set(loops.flatMap(loop => loop.keys));
@@ -6445,7 +6513,7 @@ function startViewer() {
             const original = part.LoopProfiles?.find(item => JSON.stringify(item.Signature) === JSON.stringify(loop.signature));
             SketchProfileIds.push(original ? sketchProfileIdentity(part,original.Profile) ?? null : null);
         }
-        if (records.length > 64) throw new Error("The pattern exceeds 64 profiles and paths.");
+        if (records.length > 64) throw new Error("The linked copies exceed 64 profiles and paths.");
         return { ...part,
             Profile:profiles[0] ?? null,AdditionalProfiles:profiles.length > 1 ? profiles.slice(1) : undefined,
             OpenPaths:paths.length ? paths.map(item => item.outline) : undefined,
@@ -6471,7 +6539,7 @@ function startViewer() {
             resolving.add(i);
             const part = rebuilt[i];
             if (part.Kind === "Sketch" && (!eligible || eligible.has(part.WebFeatureId))) {
-                let changed = evaluatePartDimensions(part,values) !== part.SketchRelations || updatedSketchPatterns(part,values).length > 0;
+                let changed = evaluatePartDimensions(part,values) !== part.SketchRelations || updatedSketchCopies(part,values).length > 0;
                 for (const ref of part.SketchProjections ?? []) {
                     const target = rebuilt.findIndex(item => item.WebFeatureId === ref.Target);
                     update(target);
@@ -6501,8 +6569,8 @@ function startViewer() {
     const parametersChanges = byId("parameters-changes"), parametersApply = byId("parameters-apply");
     const parameterUsage = byId("parameter-usage"), usageChoice = byId("parameter-usage-choice");
     const usageSummary = byId("parameter-usage-summary"), usageList = byId("parameter-usage-list");
-    const patternParameterLabels = { Count:"Copies",X:"Step X",Y:"Step Y",CenterX:"Center X",CenterY:"Center Y",
-        Radius:"Copy radius",Angle:"Angle per copy" };
+    const copyParameterLabels = { Count:"Copies",X:"Step X",Y:"Step Y",CenterX:"Center X",CenterY:"Center Y",
+        Radius:"Copy radius",Angle:"Angle per copy",Distance:"Distance" };
     let parameterPreview = null;
     makePopupDraggable(parametersDialog);
     function parameterSketchSources({ Parts,FeatureHistory }) {
@@ -6532,8 +6600,8 @@ function startViewer() {
             const Expressions = {};
             for (const [field,entry] of Object.entries(rule.Expressions)) {
                 if (typeof entry?.Text !== "string") continue;
-                const Text = edit(entry.Text,linkedCopyName(rule.Type)+" · "+patternParameterLabels[field],
-                    "pattern:"+rule.Group+":"+field);
+                const Text = edit(entry.Text,linkedCopyName(rule.Type)+" · "+copyParameterLabels[field],
+                    "copy:"+rule.Group+":"+field);
                 if (Text !== entry.Text) Expressions[field] = { ...entry,Text };
             }
             return Object.keys(Expressions).length ? { ...item,Instance:{ ...rule,Expressions:{ ...rule.Expressions,...Expressions } } } : item;
@@ -6672,9 +6740,9 @@ function startViewer() {
         const { Parts,FeatureHistory:priorHistory } = snapshot;
         let changed = false, patternTopology = false;
         for (const part of parameterSketchSources(snapshot)) {
-            const patterns = updatedSketchPatterns(part,values);
-            if (evaluatePartDimensions(part,values) !== part.SketchRelations || patterns.length) changed = true;
-            if (patterns.some(pattern => pattern.count !== pattern.oldCount)) patternTopology = true;
+            const copies = updatedSketchCopies(part,values);
+            if (evaluatePartDimensions(part,values) !== part.SketchRelations || copies.length) changed = true;
+            if (copies.some(copy => copy.count !== copy.oldCount)) patternTopology = true;
         }
         if (!changed) return { records,parts:Parts,history:priorHistory,rebuilt:false };
         if (!priorHistory) {
@@ -6729,7 +6797,7 @@ function startViewer() {
         records.forEach((item,i) => {
             if (item.Formula !== draft[i].Formula) changes.push(`${item.Name} · ${draft[i].Formula} → ${item.Formula}`);
         });
-        let dimensions = 0, bodies = 0, patterns = 0, sketches = 0;
+        let dimensions = 0, bodies = 0, patterns = 0, sketches = 0, offsets = 0;
         for (const part of preview.parts) {
             const prior = before.get(part.WebFeatureId);
             if (part === prior) continue;
@@ -6747,11 +6815,20 @@ function startViewer() {
                         changes.push(`${part.Name} · ${item.Kind} · ${dimensionCaption(original)} → ${dimensionCaption(item)}`);
                     }
                 });
-                const previousPatterns = prior ? savedSketchPatterns(prior) : new Map();
-                for (const [group,{ rule,copies }] of savedSketchPatterns(part)) {
-                    const original = previousPatterns.get(group)?.copies ?? [];
+                const previousCopies = prior ? savedSketchCopies(prior) : new Map();
+                for (const [group,{ rule,copies }] of savedSketchCopies(part)) {
+                    const previous = previousCopies.get(group);
+                    const original = previous?.copies ?? [];
                     const { added,removed,moved } = sketchCopyDifference(original,copies);
                     if (!added.length && !removed.length && !moved.length) continue;
+                    if (rule.Type === "Offset") {
+                        offsets++;
+                        const old = previous?.rule.Distance;
+                        const change = old === undefined || old === rule.Distance ? "Rebuilt" :
+                            `${shownLength(old)} → ${shownLength(rule.Distance)} ${units}`;
+                        changes.push(`${part.Name} · Offset · ${change}`);
+                        continue;
+                    }
                     patterns++;
                     changes.push(`${part.Name} · ${linkedCopyName(rule.Type)} · ${original.length} → ${copies.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`);
                 }
@@ -6773,8 +6850,9 @@ function startViewer() {
         parametersChanges.hidden = !changes.length;
         const sketchSummary = sketches ? ` · ${sketches} ${sketches === 1 ? "sketch" : "sketches"}` : "";
         const patternSummary = patterns ? ` · ${patterns} ${patterns === 1 ? "pattern" : "patterns"}` : "";
-        parametersSummary.textContent = dimensions || bodies || patterns || sketches ?
-            `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${sketchSummary}${patternSummary}.` :
+        const offsetSummary = offsets ? ` · ${offsets} ${offsets === 1 ? "offset" : "offsets"}` : "";
+        parametersSummary.textContent = dimensions || bodies || patterns || sketches || offsets ?
+            `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${sketchSummary}${patternSummary}${offsetSummary}.` :
             renames.size ? "No geometry changes. Formula references will update." : "No geometry changes.";
         parameterPreview = { ...preview,project };
         parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !preview.rebuilt && !renames.size;
@@ -6797,8 +6875,8 @@ function startViewer() {
             part.ConstructionGeometry?.some(guide => guide.Controls?.Instance);
         const SketchRelations = evaluatePartDimensions(part,values);
         const dimensionChanged = SketchRelations !== part.SketchRelations;
-        const patterns = updatedSketchPatterns(part,values);
-        if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged && !patterns.length) return part;
+        const copyUpdates = updatedSketchCopies(part,values);
+        if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged && !copyUpdates.length) return part;
         const SketchProjections = part.SketchProjections?.length &&
             projectReferences(part.SketchProjections,upstream,part,moves,recoverable);
         const { entries } = restoreSketchEntries(part);
@@ -6824,9 +6902,9 @@ function startViewer() {
         let solved = single ?
             solveDrivingDimension(seeds,explicit,single,explicit.filter(item => item !== single),SketchProjections || []) :
             resolveRelations(seeds,explicit,null,SketchProjections || []);
-        for (const { rule,count } of patterns) solved = resizeSketchCopyGroup(solved,rule,count);
+        for (const { rule,count } of copyUpdates) solved = resizeSketchCopyGroup(solved,rule,count);
         solved = regenerateLinkedDrawings(solved);
-        if (patterns.length) return savePatternGeometry({ ...part,SketchRelations,SketchProjections:SketchProjections || undefined },solved);
+        if (copyUpdates.length) return saveSketchCopyGeometry({ ...part,SketchRelations,SketchProjections:SketchProjections || undefined },solved);
         const profiles = sketchProfiles(part).slice(), paths = (part.OpenPaths ?? []).slice();
         const controls = part.SketchControls?.slice() ?? [], sources = part.LoopSources?.slice() ?? [];
         const guides = part.ConstructionGeometry?.slice() ?? [];
@@ -7155,6 +7233,7 @@ function startViewer() {
                 next = next.map((item,i) => item === drag.latest[i] ? item : regenerateDrawing(item));
             } else trackGeometryLimit(drag,target,next);
             if (next === drag.latest) return;
+            if (next.some(item => item.instance?.Type === "Offset")) next = regenerateLinkedDrawings(next);
             drag.latest = next;
             drawings.splice(0,drawings.length,...next);
             activeDrawing = drag.handle.index;
@@ -7238,6 +7317,14 @@ function startViewer() {
                 const hit = sketchSegmentAt(event);
                 if (hit?.removed.length) modifyPreview.setAttribute("points",svgPoints(hit.removed));
                 else modifyPreview.removeAttribute("points");
+            }
+            if (sketchModify === "offset") {
+                const source = drawings[sketchOffsetSourceAt(event)];
+                if (!source) editPreview.removeAttribute("points");
+                else {
+                    const outline = source.outline.map(({X,Y}) => [X,Y]);
+                    editPreview.setAttribute("points",svgPoints(source.open ? outline : [...outline,outline[0]]));
+                }
             }
             if (["extend","fillet","chamfer"].includes(sketchModify)) paintEdgeEditPreview(event);
             return;
@@ -7440,16 +7527,18 @@ function startViewer() {
         if (i < 0 || !next.every(value => Number.isFinite(value) && Math.abs(value) <= 110)) return;
         if (twoPointShape() && points.length === 2 &&
             next.filter((value, axis) => value === points[1-i][axis]).length >= (requiresBothAxes() ? 1 : 2)) return;
-        if (related(drawings[activeDrawing])) {
+        const original = drawings[activeDrawing], constrained = related(original);
+        if (constrained || original && drawings.some(item => item.instance?.Type === "Offset" && item.instance.Source === original.key)) {
             try {
                 const before = allDrawings(), updated = [...before];
                 const drawing = before[activeDrawing];
                 const controls = drawing.shape === "Circle" && i === 0 ?
                     drawing.points.map(point => point.map((value,axis) => value+next[axis]-drawing.points[0][axis])) :
                     drawing.points.map((point,j) => i === j ? next : point);
-                updated[activeDrawing] = { ...drawing,points:controls };
-                commitRelationEdit(before,resolveRelations(updated,relations,{ drawing:drawing.key,point:i }),relations,activeDrawing);
-                status.textContent = "Vertex moved and sketch constraints updated.";
+                updated[activeDrawing] = constrained ? { ...drawing,points:controls } : regenerateDrawing(drawing,controls);
+                const solved = constrained ? resolveRelations(updated,relations,{ drawing:drawing.key,point:i }) : updated;
+                commitRelationEdit(before,solved,relations,constrained ? activeDrawing : -1);
+                status.textContent = constrained ? "Vertex moved and sketch constraints updated." : "Vertex moved and linked offset updated.";
             } catch (error) { status.textContent = error.message; }
             return;
         }
