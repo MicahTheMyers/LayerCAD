@@ -1429,6 +1429,53 @@ function sketchCornerPoints(vertex,previous,next,size,rounded) {
     return [a,b,vertex.map((value,i) => value+direction[i]*offset)];
 }
 
+function filletSketchLineArc(corner,lineEnd,arc,endpoint,radius) {
+    if (!(radius >= .01 && radius <= 10000)) throw new Error("Enter a fillet radius between 0.01 and 10,000 mm.");
+    const center = sketchCurveCenter(arc.points), [start,sweep] = sketchArcAngles(arc.points,center);
+    const radialAtCorner = sketchDelta(center,arc.points[endpoint]);
+    const arcRadius = Math.hypot(...radialAtCorner);
+    const from = endpoint === 0 ? start : start+sweep, direction = Math.sign(sweep)*(endpoint === 0 ? 1 : -1);
+    const line = sketchDelta(corner,lineEnd), length = Math.hypot(...line), tolerance = 1e-7;
+    const unit = line.map(value => value/length), normal = [-unit[1],unit[0]], turn = 2*Math.PI;
+    const dot = ([x,y],[u,v]) => x*u+y*v;
+    if (Math.abs(dot(unit,radialAtCorner)) <= tolerance*arcRadius)
+        throw new Error("Pick a line and arc that meet at a non-tangent corner.");
+    let best;
+    for (const side of [-1,1]) {
+        const offset = corner.map((value,i) => value+side*radius*normal[i]);
+        const relative = sketchDelta(offset,center);
+        const base = dot(relative,unit), separation = dot(relative,normal);
+        for (const distance of [arcRadius+radius,arcRadius-radius]) {
+            if (Math.abs(distance) < tolerance || Math.abs(separation) > Math.abs(distance)) continue;
+            const step = Math.sqrt(Math.max(0,distance**2-separation**2));
+            for (const position of [base-step,base+step]) {
+                if (position <= tolerance || position >= length-tolerance) continue;
+                const linePoint = corner.map((value,i) => value+position*unit[i]);
+                const filletCenter = linePoint.map((value,i) => value+side*radius*normal[i]);
+                const radial = sketchDelta(center,filletCenter).map(value => value/distance);
+                const arcPoint = center.map((value,i) => value+arcRadius*radial[i]);
+                const angle = direction*(Math.atan2(radial[1],radial[0])-from);
+                const progress = ((angle%turn)+turn)%turn;
+                if (progress*arcRadius <= tolerance || (Math.abs(sweep)-progress)*arcRadius <= tolerance) continue;
+                const a = sketchDelta(filletCenter,linePoint), b = sketchDelta(filletCenter,arcPoint);
+                const bend = sketchScalarAngle(a,b), sign = Math.sign(bend);
+                const lineTangent = [-sign*a[1],sign*a[0]], arcTangent = [-sign*b[1],sign*b[0]];
+                const continuation = [-direction*radial[1],direction*radial[0]];
+                if (Math.abs(bend) < 1e-7 || dot(lineTangent,unit) > -.999999*radius ||
+                    dot(arcTangent,continuation) < .999999*radius) continue;
+                const score = position+progress*arcRadius;
+                if (best && best.score <= score) continue;
+                const middle = Math.atan2(a[1],a[0])+bend/2;
+                const via = [filletCenter[0]+radius*Math.cos(middle),filletCenter[1]+radius*Math.sin(middle)];
+                const fraction = progress/Math.abs(sweep);
+                best = { score,controls:[linePoint,arcPoint,via],station:endpoint === 0 ? fraction : 1-fraction };
+            }
+        }
+    }
+    if (!best) throw new Error("The fillet radius must fit on both edges at a non-tangent corner.");
+    return best;
+}
+
 function sketchProfileArcs(profile, start, end) {
     const length = profile.length;
     function station(point) {

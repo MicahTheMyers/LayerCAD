@@ -3496,7 +3496,9 @@ function startViewer() {
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
         if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, arc, or spline to extend it to the nearest intersection.";
-        if (cornerMode) status.textContent = "Enter a size and click a corner between two straight edges.";
+        if (cornerMode) status.textContent = mode === "fillet" ?
+            "Enter a radius and click a corner where two lines, or a line and an arc, meet." :
+            "Enter a setback and click a corner between two straight edges.";
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
         if (mode === "dimension") sketchDimensionHint();
         if (relationButtons[mode]) showRelationHint();
@@ -5075,6 +5077,9 @@ function startViewer() {
         const candidates = [];
         const sources = drawings.flatMap((drawing,index) => cornerShape(drawing) && !drawing.instance ?
             [{ index,source:straightEditSource(drawing) }] : []);
+        const arcs = sketchModify === "fillet" ? drawings.flatMap((source,index) => source.open &&
+            source.shape === "Arc" && !source.instance ? [{ index,source }] : []) : [];
+        const peers = [...sources,...arcs];
         for (const { index,source } of sources) {
             const points = source.points;
             for (const [vertex,point] of points.entries()) {
@@ -5085,10 +5090,10 @@ function startViewer() {
                 const atEnd = source.open && (vertex === 0 || vertex === points.length-1);
                 let peer;
                 if (atEnd) {
-                    peer = sources.flatMap(other => {
+                    peer = peers.flatMap(other => {
                         const b = other.source;
                         if (other.index === index || !b.open || !!b.construction !== !!source.construction) return [];
-                        return [0,b.points.length-1].filter(i => sketchPointsMatch(b.points[i],point))
+                        return [0,b.shape === "Arc" ? 1 : b.points.length-1].filter(i => sketchPointsMatch(b.points[i],point))
                             .map(vertex => ({ ...other,vertex }));
                     });
                     if (peer.length !== 1) continue;
@@ -5099,12 +5104,65 @@ function startViewer() {
         }
         return sketchOverlapChoice(event,sketchModify,candidates) ?? null;
     }
+    function planLineArcFillet({ index,source,vertex,peer },radius) {
+        const corner = source.points[vertex], end = vertex === 0 ? 0 : 1;
+        const edge = end ? vertex-1 : 0;
+        const neighbor = source.points[end ? vertex-1 : 1];
+        const { controls,station } = filletSketchLineArc(corner,neighbor,peer.source,peer.vertex,radius);
+        const trimmedLine = { shape:source.shape,points:source.points.map((point,i) => i === vertex ? controls[0] : point),
+            pointMap:identitySketchIndices(source.points.length),edgeMap:identitySketchIndices(source.points.length-1) };
+        const curve = sketchEditCurve(peer.source);
+        const [trimmedArc] = sketchCurvePieces(peer.source,curve,[peer.vertex === 0 ? [station,1] : [0,station]]);
+        trimmedArc.points[peer.vertex] = controls[1];
+        trimmedArc.pointMap.set(peer.vertex,peer.vertex);
+        const connector = { shape:"Arc",points:controls };
+        const from = peer.vertex, steps = Math.max(1,Math.ceil(Math.abs(station-from)*curve.count));
+        const trimmed = [controls[0],corner,...Array.from({ length:steps-1 },(_,i) =>
+            curve.at(from+(station-from)*(i+1)/steps)),controls[1]];
+        return { preview:shapeProfile("Arc",controls),trimmed,plans:[
+            { index,source,pieces:[trimmedLine,connector] },
+            { index:peer.index,source:peer.source,pieces:[trimmedArc] }
+        ],addRelations:existing => {
+            const Drawing = connector.drawing.key;
+            const next = [
+                { Kind:"Tangent",A:{ Drawing:trimmedLine.drawing.key,Point:vertex,Edge:edge },B:{ Drawing,Point:0 } },
+                { Kind:"Tangent",A:{ Drawing:trimmedArc.drawing.key,Point:peer.vertex },B:{ Drawing,Point:1 } },
+                { Kind:"Radius",A:{ Drawing },Value:radius }
+            ];
+            const remaining = drawings.filter((item,i) => i !== index && i !== peer.index);
+            remaining.push(trimmedLine.drawing,trimmedArc.drawing);
+            const knots = remaining.flatMap(item => {
+                if (!item.open || item.instance || !!item.construction !== !!source.construction) return [];
+                return item.points.flatMap((point,Point) => (item.shape === "Arc" ? Point < 2 :
+                    item.shape === "Spline" ? Point%2 === 0 : isSketchStraight(item)) ?
+                    [{ point,ref:{ Drawing:item.key,Point } }] : []);
+            });
+            const joinKey = (a,b) => [a,b].map(({ Drawing,Point }) => JSON.stringify([Drawing,Point])).sort().join("|");
+            const joins = new Set(existing.filter(relation => sketchRelationActive(relation) &&
+                ["Coincident","Tangent"].includes(relation.Kind)).map(({ A,B }) => joinKey(A,B)));
+            // Existing shared knots stay joined when a later radius edit moves either of the fillet's neighbors.
+            for (const [leg,replaced] of [[trimmedLine.drawing,vertex],[trimmedArc.drawing,peer.vertex]]) {
+                for (const { point,ref:A } of knots) {
+                    if (A.Drawing !== leg.key || A.Point === replaced) continue;
+                    for (const { point:other,ref:B } of knots) {
+                        if (A.Drawing === B.Drawing || !sketchPointsMatch(point,other)) continue;
+                        const key = joinKey(A,B);
+                        if (joins.has(key)) continue;
+                        joins.add(key);
+                        next.push({ Kind:"Coincident",A,B });
+                    }
+                }
+            }
+            return next;
+        } };
+    }
     function planSketchCorner(target) {
         const { index,source,vertex,peer } = target;
+        const Value = readLength(cornerSize);
+        if (peer?.source.shape === "Arc") return planLineArcFillet(target,Value);
         const points = source.points, rounded = sketchModify === "fillet";
         const previous = peer ? points[vertex ? vertex-1 : 1] : points[(vertex-1+points.length)%points.length];
         const next = peer ? peer.source.points[peer.vertex ? peer.vertex-1 : 1] : points[(vertex+1)%points.length];
-        const Value = readLength(cornerSize);
         const controls = sketchCornerPoints(points[vertex],previous,next,Value,rounded);
         const [a,b] = controls;
         const connector = { shape:rounded ? "Arc" : "Line",points:controls };
@@ -5168,8 +5226,13 @@ function startViewer() {
     function reviewSketchCorner(target) {
         const plan = planSketchCorner(target);
         const result = preparePartitionRepair(plan.plans,[],[],{ connectCurves:plan.addRelations });
-        editPreview.setAttribute("points",svgPoints(plan.preview));
+        paintSketchCornerPreview(plan);
         applyOrReviewSketchCut(result,sketchModify === "fillet" ? "Rounded the sketch corner." : "Chamfered the sketch corner.",{ corner:target });
+    }
+    function paintSketchCornerPreview({ preview,trimmed }) {
+        editPreview.setAttribute("points",svgPoints(preview));
+        if (trimmed) modifyPreview.setAttribute("points",svgPoints(trimmed));
+        else modifyPreview.removeAttribute("points");
     }
     cornerSize.oninput = () => {
         const plan = sketchCutPlan;
@@ -5185,6 +5248,7 @@ function startViewer() {
             listIncompatibleConstraints(byId("sketch-cut-constraints"),[]);
             byId("sketch-cut-apply").disabled = true;
             editPreview.removeAttribute("points");
+            modifyPreview.removeAttribute("points");
             paintRelationMarkers();
         }
     };
@@ -5203,11 +5267,16 @@ function startViewer() {
             return;
         }
         const target = sketchCornerAt(event);
-        if (!target) { status.textContent = "Pick a corner where two straight edges meet."; return; }
+        if (!target) {
+            status.textContent = sketchModify === "fillet" ?
+                "Pick a corner where two lines, or a line and an arc, meet." : "Pick a corner where two straight edges meet.";
+            return;
+        }
         reviewSketchCorner(target);
     }
     function paintEdgeEditPreview(event) {
         editPreview.removeAttribute("points");
+        if (sketchModify === "fillet") modifyPreview.removeAttribute("points");
         extendLanding.setAttribute("hidden","");
         try {
             if (sketchModify === "extend") {
@@ -5215,7 +5284,7 @@ function startViewer() {
                 if (hit?.end) paintExtendLanding(hit);
             } else {
                 const target = sketchCornerAt(event);
-                if (target) editPreview.setAttribute("points",svgPoints(planSketchCorner(target).preview));
+                if (target) paintSketchCornerPreview(planSketchCorner(target));
             }
         } catch { /* A radius or setback that does not fit has no preview. */ }
     }
@@ -7786,7 +7855,7 @@ function startViewer() {
     }
     plane.addEventListener("pointerleave", () => {
         if (!sketchCutPlan) {
-            if (sketchModify === "trim") modifyPreview.removeAttribute("points");
+            if (sketchModify === "trim" || sketchModify === "fillet") modifyPreview.removeAttribute("points");
             editPreview.removeAttribute("points");
             extendLanding.setAttribute("hidden","");
         }
