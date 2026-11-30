@@ -3497,7 +3497,7 @@ function startViewer() {
         if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
         if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, arc, or spline to extend it to the nearest intersection.";
         if (cornerMode) status.textContent = mode === "fillet" ?
-            "Enter a radius and click a corner where two lines, or a line and an arc, meet." :
+            "Enter a radius and click a shared corner between lines or arcs." :
             "Enter a setback and click a corner where two lines, or a line and an arc, meet.";
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
         if (mode === "dimension") sketchDimensionHint();
@@ -4264,17 +4264,41 @@ function startViewer() {
             if (relation.Kind !== "Tangent" || !sketchRelationActive(relation)) return [];
             const [curve,edge] = relation.A.Drawing === arc.key ? [relation.A,relation.B] :
                 relation.B.Drawing === arc.key ? [relation.B,relation.A] : [];
-            if (!curve || edge.Edge === undefined || curve.Point > 1) return [];
+            if (!curve || ![0,1].includes(curve.Point)) return [];
             const drawing = items.find(item => item.key === edge.Drawing);
+            if (edge.Edge === undefined) return drawing?.shape === "Arc" ?
+                [{ end:curve.Point,drawing,point:edge.Point,circular:true }] : [];
             const other = edge.Point === edge.Edge ? (edge.Edge+1)%drawing.points.length : edge.Edge;
             return [{ end:curve.Point, drawing, point:edge.Point, near:drawing.points[edge.Point], far:drawing.points[other] }];
         }).sort((a,b) => a.end-b.end);
         if (legs.length !== 2 || legs[0].end !== 0 || legs[1].end !== 1) return null;
         const [a,b] = legs;
+        const radius = Math.hypot(...sketchDelta(sketchCurveCenter(arc.points),arc.points[0]));
+        if (a.circular && b.circular) {
+            const supports = legs.map(({ drawing }) => {
+                const center = sketchCurveCenter(drawing.points);
+                return [center,Math.hypot(...sketchDelta(center,drawing.points[0]))];
+            });
+            const args = legs.map(({ drawing,point }) => ({ points:drawing.points,vertex:point }));
+            for (const corner of sketchCircleIntersections(...supports.flat())) {
+                try {
+                    const old = filletSketchArcs(...args,corner,radius).controls;
+                    if (!old.every((point,i) => sketchPointsMatch(point,i === 2 ? sketchEditCurve(arc).at(.5) : arc.points[i])))
+                        continue;
+                    const points = filletSketchArcs(...args,corner,size).controls;
+                    return items.map(item => {
+                        if (item === arc) return { ...item,points };
+                        const leg = legs.find(entry => entry.drawing === item);
+                        return leg ? { ...item,points:moveSketchArcEndpoint(item.points,leg.point,points[leg.end]) } : item;
+                    });
+                } catch { /* The other intersection may be the original corner. */ }
+            }
+            return null;
+        }
+        if (a.circular || b.circular) return null;
         const hit = sketchLineIntersection(a.near,a.far,b.near,b.far);
         if (!hit) return null;
         const vertex = sketchMix(a.near,a.far,hit[0]);
-        const radius = Math.hypot(...sketchDelta(sketchCurveCenter(arc.points),arc.points[0]));
         try {
             const old = sketchCornerPoints(vertex,a.far,b.far,radius,true);
             if (!sketchPointsMatch(old[0],arc.points[0]) || !sketchPointsMatch(old[1],arc.points[1]) ||
@@ -4302,15 +4326,12 @@ function startViewer() {
             const contacts = arc ? chamferSketchLineArc(corner,legs[0].far,arc,B.Point,Value).controls :
                 sketchCornerPoints(corner,...legs.map(leg => leg.far),Value,false);
             const seed = candidates.map(item => {
+                if (arc && item.key === B.Drawing)
+                    return { ...item,points:moveSketchArcEndpoint(item.points,B.Point,contacts[1]) };
                 const changes = legs.flatMap(({ ref },i) => ref.Drawing === item.key ? [[ref.Point,contacts[i]]] : []);
                 if (!changes.length) return item;
                 const points = item.points.slice();
                 for (const [index,point] of changes) points[index] = point;
-                if (arc && item.key === B.Drawing) {
-                    const run = sketchArcRun(arc.points,B.Point,contacts[1],legs[1].far);
-                    const via = sketchArcRun(arc.points,B.Point,contacts[1],points[2]).length;
-                    if (via <= 1e-7 || via >= run.length-1e-7) points[2] = run.at(run.length/2);
-                }
                 return { ...item,points };
             });
             return resolve(seed);
@@ -5089,14 +5110,16 @@ function startViewer() {
         const arcs = drawings.flatMap((source,index) => source.open &&
             source.shape === "Arc" && !source.instance ? [{ index,source }] : []);
         const peers = [...sources,...arcs];
-        for (const { index,source } of sources) {
+        for (const { index,source } of sketchModify === "fillet" ? peers : sources) {
             const points = source.points;
+            const arc = source.shape === "Arc";
             for (const [vertex,point] of points.entries()) {
+                if (arc && vertex > 1) continue;
                 const x = 110+point[0], y = 110-point[1];
                 const distance = Math.hypot(matrix.a*x+matrix.c*y+matrix.e-event.clientX,
                     matrix.b*x+matrix.d*y+matrix.f-event.clientY);
                 if (distance >= tolerance) continue;
-                const atEnd = source.open && (vertex === 0 || vertex === points.length-1);
+                const atEnd = source.open && (arc || vertex === 0 || vertex === points.length-1);
                 let peer;
                 if (atEnd) {
                     peer = peers.flatMap(other => {
@@ -5106,6 +5129,7 @@ function startViewer() {
                             .map(vertex => ({ ...other,vertex }));
                     });
                     if (peer.length !== 1) continue;
+                    if (arc && (peer[0].source.shape !== "Arc" || peer[0].index < index)) continue;
                 }
                 const value = { index,source,vertex,peer:peer?.[0] };
                 candidates.push({ source:drawings[index],key:vertex,distance,value,samples:[point],label:`Corner ${vertex+1}` });
@@ -5113,29 +5137,41 @@ function startViewer() {
         }
         return sketchOverlapChoice(event,sketchModify,candidates) ?? null;
     }
-    function planLineArcCorner({ index,source,vertex,peer },size,rounded) {
-        const corner = source.points[vertex], end = vertex === 0 ? 0 : 1;
-        const edge = end ? vertex-1 : 0;
-        const neighbor = source.points[end ? vertex-1 : 1];
-        const { controls,station,sense } = rounded ? filletSketchLineArc(corner,neighbor,peer.source,peer.vertex,size) :
+    function planCurvedSketchCorner({ index,source,vertex,peer },size,rounded) {
+        const corner = source.points[vertex], bothArcs = source.shape === "Arc";
+        const edge = vertex === 0 ? 0 : vertex-1;
+        const neighbor = source.points[vertex === 0 ? 1 : vertex-1];
+        const geometry = bothArcs ? filletSketchArcs({ points:source.points,vertex },
+            { points:peer.source.points,vertex:peer.vertex },corner,size) : rounded ?
+            filletSketchLineArc(corner,neighbor,peer.source,peer.vertex,size) :
             chamferSketchLineArc(corner,neighbor,peer.source,peer.vertex,size);
-        const trimmedLine = { shape:source.shape,points:source.points.map((point,i) => i === vertex ? controls[0] : point),
-            pointMap:identitySketchIndices(source.points.length),edgeMap:identitySketchIndices(source.points.length-1) };
-        const curve = sketchEditCurve(peer.source);
-        const [trimmedArc] = sketchCurvePieces(peer.source,curve,[peer.vertex === 0 ? [station,1] : [0,station]]);
-        trimmedArc.points[peer.vertex] = controls[1];
-        trimmedArc.pointMap.set(peer.vertex,peer.vertex);
+        const { controls,sense } = geometry;
+        function trimArc(drawing,end,station,contact) {
+            const curve = sketchEditCurve(drawing);
+            const [piece] = sketchCurvePieces(drawing,curve,[end === 0 ? [station,1] : [0,station]]);
+            piece.points[end] = contact;
+            piece.pointMap.set(end,end);
+            const steps = Math.max(1,Math.ceil(Math.abs(station-end)*curve.count));
+            const trim = [corner,...Array.from({ length:steps-1 },(_,i) => curve.at(end+(station-end)*(i+1)/steps)),contact];
+            return { piece,trim };
+        }
+        const stations = geometry.fractions?.map((fraction,i) => [vertex,peer.vertex][i] === 0 ? fraction : 1-fraction);
+        const first = bothArcs ? trimArc(source,vertex,stations[0],controls[0]) : {
+            piece:{ shape:source.shape,points:source.points.map((point,i) => i === vertex ? controls[0] : point),
+                pointMap:identitySketchIndices(source.points.length),edgeMap:identitySketchIndices(source.points.length-1) },
+            trim:[corner,controls[0]]
+        };
+        const second = trimArc(peer.source,peer.vertex,stations?.[1] ?? geometry.station,controls[1]);
+        const trimmedFirst = first.piece, trimmedArc = second.piece;
         const connector = { shape:rounded ? "Arc" : "Line",points:controls };
-        const from = peer.vertex, steps = Math.max(1,Math.ceil(Math.abs(station-from)*curve.count));
-        const trimmed = [controls[0],corner,...Array.from({ length:steps-1 },(_,i) =>
-            curve.at(from+(station-from)*(i+1)/steps)),controls[1]];
+        const trimmed = [...first.trim.slice(1).reverse(),...second.trim];
         const note = rounded ? "" : `Line setback ${shownLength(size)} ${units} · Arc length setback ${shownLength(size)} ${units}`;
         return { preview:rounded ? shapeProfile("Arc",controls) : controls,trimmed,note,plans:[
-            { index,source,pieces:[trimmedLine,connector] },
+            { index,source,pieces:[trimmedFirst,connector] },
             { index:peer.index,source:peer.source,pieces:[trimmedArc] }
         ],addRelations:existing => {
             const Drawing = connector.drawing.key;
-            const a = { Drawing:trimmedLine.drawing.key,Point:vertex,Edge:edge };
+            const a = { Drawing:trimmedFirst.drawing.key,Point:vertex,Edge:bothArcs ? undefined : edge };
             const b = { Drawing:trimmedArc.drawing.key,Point:peer.vertex };
             const Kind = rounded ? "Tangent" : "Coincident";
             const next = [
@@ -5145,7 +5181,7 @@ function startViewer() {
                     { Kind:"Chamfer Setback",A:a,B:b,Value:size,Sense:sense }
             ];
             const remaining = drawings.filter((item,i) => i !== index && i !== peer.index);
-            remaining.push(trimmedLine.drawing,trimmedArc.drawing);
+            remaining.push(trimmedFirst.drawing,trimmedArc.drawing);
             const knots = remaining.flatMap(item => {
                 if (!item.open || item.instance || !!item.construction !== !!source.construction) return [];
                 return item.points.flatMap((point,Point) => (item.shape === "Arc" ? Point < 2 :
@@ -5156,7 +5192,7 @@ function startViewer() {
             const joins = new Set(existing.filter(relation => sketchRelationActive(relation) &&
                 ["Coincident","Tangent"].includes(relation.Kind)).map(({ A,B }) => joinKey(A,B)));
             // Existing shared knots stay joined when editing the corner size moves its neighbors.
-            for (const [leg,replaced] of [[trimmedLine.drawing,vertex],[trimmedArc.drawing,peer.vertex]]) {
+            for (const [leg,replaced] of [[trimmedFirst.drawing,vertex],[trimmedArc.drawing,peer.vertex]]) {
                 for (const { point,ref:A } of knots) {
                     if (A.Drawing !== leg.key || A.Point === replaced) continue;
                     for (const { point:other,ref:B } of knots) {
@@ -5175,7 +5211,7 @@ function startViewer() {
         const { index,source,vertex,peer } = target;
         const Value = readLength(cornerSize);
         const points = source.points, rounded = sketchModify === "fillet";
-        if (peer?.source.shape === "Arc") return planLineArcCorner(target,Value,rounded);
+        if (peer?.source.shape === "Arc") return planCurvedSketchCorner(target,Value,rounded);
         const previous = peer ? points[vertex ? vertex-1 : 1] : points[(vertex-1+points.length)%points.length];
         const next = peer ? peer.source.points[peer.vertex ? peer.vertex-1 : 1] : points[(vertex+1)%points.length];
         const controls = sketchCornerPoints(points[vertex],previous,next,Value,rounded);
@@ -5284,7 +5320,8 @@ function startViewer() {
         }
         const target = sketchCornerAt(event);
         if (!target) {
-            status.textContent = "Pick a corner where two lines, or a line and an arc, meet.";
+            status.textContent = sketchModify === "fillet" ? "Pick a shared corner between lines or arcs." :
+                "Pick a corner where two lines, or a line and an arc, meet.";
             return;
         }
         reviewSketchCorner(target);

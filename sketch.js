@@ -653,6 +653,15 @@ function sketchArcRun(points,endpoint,from,to) {
     } };
 }
 
+function moveSketchArcEndpoint(points,endpoint,contact) {
+    const run = sketchArcRun(points,endpoint,contact,points[1-endpoint]);
+    const via = sketchArcRun(points,endpoint,contact,points[2]).length;
+    const result = points.slice();
+    result[endpoint] = contact;
+    if (via <= 1e-7 || via >= run.length-1e-7) result[2] = run.at(run.length/2);
+    return result;
+}
+
 function sketchDragAnchor(drawing,contact) {
     if (!["Circle","Three-point circle","Arc"].includes(drawing.shape)) return null;
     const center = sketchCurveCenter(drawing.points);
@@ -1514,6 +1523,58 @@ function filletSketchLineArc(corner,lineEnd,arc,endpoint,radius) {
         }
     }
     if (!best) throw new Error("The fillet radius must fit on both edges at a non-tangent corner.");
+    return best;
+}
+
+function sketchCircleIntersections(a,r,b,s) {
+    const [x,y] = sketchDelta(a,b), distance = Math.hypot(x,y);
+    if (distance < 1e-8 || distance > r+s || distance < Math.abs(r-s)) return [];
+    const along = (r*r-s*s+distance*distance)/(2*distance);
+    const height = Math.sqrt(Math.max(0,r*r-along*along));
+    return (height ? [height,-height] : [0]).map(sign => [
+        a[0]+(along*x-sign*y)/distance,a[1]+(along*y+sign*x)/distance
+    ]);
+}
+
+function filletSketchArcs(first,second,corner,size) {
+    if (!(size >= .01 && size <= 10000)) throw new Error("Enter a fillet radius between 0.01 and 10,000 mm.");
+    const legs = [first,second].map(({ points,vertex }) => {
+        const center = sketchCurveCenter(points), radius = Math.hypot(...sketchDelta(center,points[0]));
+        const direction = Math.sign(sketchArcAngles(points,center)[1])*(vertex === 0 ? 1 : -1);
+        const run = sketchArcRun(points,vertex,corner,points[1-vertex]);
+        return { points,vertex,center,radius,direction,run };
+    });
+    const [a,b] = legs, dot = ([x,y],[u,v]) => x*u+y*v, tolerance = 1e-7;
+    const tangents = legs.map(({ center,radius,direction }) => {
+        const [x,y] = sketchDelta(center,corner);
+        return [-direction*y/radius,direction*x/radius];
+    });
+    if (Math.abs(sketchCross2(...tangents)) < tolerance)
+        throw new Error("Pick two arcs that meet at a non-tangent corner.");
+    let best;
+    for (const r of [a.radius+size,a.radius-size]) for (const s of [b.radius+size,b.radius-size]) {
+        if (Math.min(Math.abs(r),Math.abs(s)) < tolerance) continue;
+        for (const center of sketchCircleIntersections(a.center,Math.abs(r),b.center,Math.abs(s))) {
+            const contacts = legs.map((leg,i) =>
+                leg.center.map((value,axis) => value+(center[axis]-value)*leg.radius/[r,s][i]));
+            const distances = legs.map((leg,i) => sketchArcRun(leg.points,leg.vertex,corner,contacts[i]).length);
+            if (distances.some((length,i) => length <= tolerance || length >= legs[i].run.length-tolerance)) continue;
+            const radii = contacts.map(point => sketchDelta(center,point));
+            const bend = sketchScalarAngle(...radii), sign = Math.sign(bend);
+            if (Math.abs(bend) < tolerance || legs.some((leg,i) => {
+                const [x,y] = radii[i], [u,v] = sketchDelta(leg.center,contacts[i]);
+                const direction = (i === 0 ? -1 : 1)*leg.direction;
+                return dot([-sign*y,sign*x],[-direction*v,direction*u]) < .999999*size*leg.radius;
+            })) continue;
+            const score = distances[0]+distances[1];
+            if (best && score >= best.score) continue;
+            const angle = Math.atan2(radii[0][1],radii[0][0])+bend/2;
+            const via = [center[0]+size*Math.cos(angle),center[1]+size*Math.sin(angle)];
+            const fractions = legs.map((leg,i) => distances[i]/leg.run.length);
+            best = { score,controls:[...contacts,via],fractions };
+        }
+    }
+    if (!best) throw new Error("The fillet radius must fit on both arcs.");
     return best;
 }
 
