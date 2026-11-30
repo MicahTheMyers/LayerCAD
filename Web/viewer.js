@@ -3495,7 +3495,7 @@ function startViewer() {
         if (mode === "combine") status.textContent = "Select two closed profiles to combine.";
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
-        if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, or arc to extend it to the nearest intersection.";
+        if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, arc, or spline to extend it to the nearest intersection.";
         if (cornerMode) status.textContent = "Enter a size and click a corner between two straight edges.";
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
         if (mode === "dimension") sketchDimensionHint();
@@ -5001,14 +5001,14 @@ function startViewer() {
         commitRelationEdit(drawings,result.drawings,result.relations);
         status.textContent = message+(result.discarded ? ` Removed ${result.discarded} incompatible constraint${result.discarded === 1 ? "" : "s"}.` : "");
     }
-    function applyOrReviewSketchCut(result,message,{ corner = null,landing = null } = {}) {
+    function applyOrReviewSketchCut(result,message,{ corner = null,landing = null,note = "" } = {}) {
         if (!result.discarded && !corner && !landing) { commitSketchCut(result,message); return; }
         sketchCutPlan = { result,message,corner,landing,base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections };
         const title = byId("sketch-cut-title"), apply = byId("sketch-cut-apply"), location = byId("sketch-cut-location");
         location.hidden = !landing;
         if (landing) {
             title.textContent = result.discarded ? "These constraints block the extension" : "Review extension";
-            location.textContent = `Landing point (${landing.map(value => shownLength(value)).join(", ")}) ${units}`;
+            location.textContent = `Landing point (${landing.map(value => shownLength(value)).join(", ")}) ${units}`+note;
             apply.textContent = result.discarded ? "Remove & Extend" : "Apply Extend";
         } else {
             title.textContent = result.discarded ? "This edit removes the highlighted constraints" : "This edit keeps the existing constraints";
@@ -5041,17 +5041,20 @@ function startViewer() {
         plane.focus({ preventScroll:true });
     };
     function extendEditAt(event) {
-        const hit = sketchEdgeHit(event,item => item.open && !item.instance && (isSketchStraight(item) || item.shape === "Arc"));
+        const hit = sketchEdgeHit(event,item => item.open && !item.instance &&
+            (isSketchStraight(item) || item.shape === "Arc" || item.shape === "Spline"));
         if (!hit) return null;
         const source = drawings[hit.index], last = source.points.length-1;
-        const arc = source.shape === "Arc";
-        const vertex = arc ? Number(hit.edge+hit.t >= (source.outline.length-1)/2) :
+        const arc = source.shape === "Arc", spline = source.shape === "Spline";
+        const secondHalf = hit.edge+hit.t >= (source.outline.length-1)/2;
+        const vertex = spline ? (secondHalf ? last-1 : 0) : arc ? Number(secondHalf) :
             last === 1 ? Number(hit.t >= .5) : hit.edge === 0 ? 0 : hit.edge === last-1 ? last : -1;
         if (vertex < 0) return null;
         const key = source.key + ":" + vertex;
         if (!extendCache.has(key)) {
             const targets = drawings.filter(item => item !== source);
             if (arc) extendCache.set(key,extendSketchArc(source,vertex,targets));
+            else if (spline) extendCache.set(key,extendSketchSpline(source,vertex,targets));
             else {
                 const end = extendSketchEnd(source,vertex,targets);
                 extendCache.set(key,end && { end,preview:[source.points[vertex],end] });
@@ -5190,12 +5193,13 @@ function startViewer() {
             const hit = extendEditAt(event);
             if (!hit?.end) { status.textContent = "No intersection ahead of this endpoint."; return; }
             const { index,source,vertex,end } = hit;
-            const points = source.points.map((point,i) => i === vertex ? end : point);
-            const piece = { shape:source.shape,points,pointMap:identitySketchIndices(points.length),
-                edgeMap:source.shape === "Arc" ? new Map() : identitySketchIndices(points.length-1) };
+            const points = hit.points ?? source.points.map((point,i) => i === vertex ? end : point);
+            const piece = { shape:source.shape,points,pointMap:hit.pointMap ?? identitySketchIndices(points.length),
+                edgeMap:isSketchStraight(source) ? identitySketchIndices(points.length-1) : undefined };
             const result = prepareSketchEdits([{ index,source,pieces:[piece] }],() => []);
             paintExtendLanding(hit);
-            applyOrReviewSketchCut(result,"Extended to the nearest intersection.",{ landing:end });
+            const note = hit.shortenedHandle ? ". The nearby landing shortens the original end handle." : "";
+            applyOrReviewSketchCut(result,"Extended to the nearest intersection.",{ landing:end,note });
             return;
         }
         const target = sketchCornerAt(event);
