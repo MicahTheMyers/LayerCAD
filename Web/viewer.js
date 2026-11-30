@@ -2698,16 +2698,25 @@ function startViewer() {
         return [[1,0,0],[0,1,0]].map(axis => dot(delta,subtract(modelPoint(frame,axis),origin)));
     }
     // A full circle stores its center and two radius vectors as points. Projection can turn it into an ellipse.
-    function projectionPoint([a,b,c],t) {
+    function projectionPoint(points,t,curve) {
+        if (curve?.Kind === "Spline") {
+            const spans = points.length/2-Number(!curve.Closed);
+            const station = t*spans, span = Math.min(spans-1,Math.floor(station));
+            return splineAt(points,span,station-span);
+        }
+        const [a,b,c] = points;
         if (!b || c && t === -1) return a;
         if (!c) return a.map((value,i) => value+(b[i]-value)*t);
-        const angle = t*2*Math.PI, u = Math.cos(angle), v = Math.sin(angle);
+        const angle = t*(curve?.Sweep ?? 2*Math.PI), u = Math.cos(angle), v = Math.sin(angle);
         return a.map((value,i) => value+(b[i]-value)*u+(c[i]-value)*v);
     }
-    function projectionOutline(points) {
-        return points.length === 3 ? Array.from({ length:97 },(_,i) => projectionPoint(points,i/96)) : points;
+    function projectionOutline(points,curve) {
+        if (points.length < 3) return points;
+        const count = curve?.Kind === "Spline" ? (points.length/2-Number(!curve.Closed))*
+            splineSteps(curve.Closed ? "Closed spline" : "Spline",points) : 96;
+        return Array.from({ length:count+1 },(_,i) => projectionPoint(points,i/count,curve));
     }
-    function nearestProjection(points,cursor,limit) {
+    function nearestProjection(points,cursor,limit,curve) {
         const [a,b,c] = points;
         if (!b) return { t:0,distance:Math.hypot(...subtract(cursor,a)) };
         function segment(start,end) {
@@ -2717,12 +2726,34 @@ function startViewer() {
         }
         if (!c) return segment(a,b);
         const u = subtract(b,a), v = subtract(c,a);
-        if (cursor.some((value,i) => Math.abs(value-a[i]) > Math.hypot(u[i],v[i])+limit)) return null;
-        const samples = projectionOutline(points);
+        if (curve?.Kind === "Spline") {
+            // The control polygon, including reflected handles, bounds every span.
+            if (cursor.some((value,axis) => {
+                let min = Infinity, max = -Infinity;
+                for (let i = 0; i < points.length; i += 2) {
+                    const knot = points[i][axis], reach = Math.abs(points[i+1][axis]-knot);
+                    min = Math.min(min,knot-reach);
+                    max = Math.max(max,knot+reach);
+                }
+                return value < min-limit || value > max+limit;
+            })) return null;
+        } else if (cursor.some((value,i) => Math.abs(value-a[i]) > Math.hypot(u[i],v[i])+limit)) return null;
+        const samples = projectionOutline(points,curve), count = samples.length-1;
         let best = { t:0,distance:Infinity };
-        for (let i = 0; i < samples.length-1; i++) {
+        for (let i = 0; i < count; i++) {
             const hit = segment(samples[i],samples[i+1]);
-            if (hit.distance < best.distance) best = { t:(i+hit.t)/96,distance:hit.distance };
+            if (hit.distance < best.distance) best = { t:(i+hit.t)/count,distance:hit.distance };
+        }
+        if (curve) {
+            const distance = t => Math.hypot(...subtract(projectionPoint(points,t,curve),cursor));
+            let lo = Math.max(0,best.t-1/count), hi = Math.min(1,best.t+1/count);
+            for (let i = 0; i < 36; i++) {
+                const a = (2*lo+hi)/3, b = (lo+2*hi)/3;
+                if (distance(a) > distance(b)) lo = a;
+                else hi = b;
+            }
+            return [best.t,lo,hi,0,1].map(t => ({ t,distance:distance(t) }))
+                .reduce((a,b) => a.distance <= b.distance ? a : b);
         }
         if (best.distance > limit+.5) return null;
         let angle = best.t*2*Math.PI;
@@ -2742,6 +2773,22 @@ function startViewer() {
         const t = ((angle/(2*Math.PI))%1+1)%1;
         return { t,distance:Math.hypot(...subtract(projectionPoint(points,t),cursor)) };
     }
+    function sketchProjectionCurve(part,controls) {
+        if (!controls?.Key || !Array.isArray(controls.Points) || !controls.Points.every(point =>
+            Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) return null;
+        const { Key:Control,Shape,Points } = controls;
+        const world = points => points.map(([x,y]) => modelPoint(part,[x,y,0]));
+        if (Shape === "Arc" && Points.length === 3) {
+            const center = sketchCurveCenter(Points), [start,sweep] = sketchArcAngles(Points,center);
+            const [x,y] = subtract(Points[0],center);
+            if (!Number.isFinite(start) || !Number.isFinite(sweep) || Math.abs(sweep) < 1e-8) return null;
+            return { locator:{ Type:"SketchArc",Control },curve:{ Kind:"Arc",Sweep:sweep },
+                world:world([center,Points[0],[center[0]-y,center[1]+x]]) };
+        }
+        if (splineShape(Shape) && Points.length >= (Shape === "Closed spline" ? 6 : 4) && Points.length%2 === 0)
+            return { locator:{ Type:"SketchSpline",Control },curve:{ Kind:"Spline",Closed:Shape === "Closed spline" },world:world(Points) };
+        return null;
+    }
     function projectionRoundFrame(center,radius,normal) {
         const axis = Math.abs(normal[0]) < .95 ? [1,0,0] : [0,1,0];
         const sign = Math.sign(normal.find(value => Math.abs(value) > 1e-6));
@@ -2759,11 +2806,21 @@ function startViewer() {
         if (part.Kind === "Sketch") {
             const closed = sketchProfiles(part);
             const profiles = [...closed,...(part.OpenPaths ?? [])];
+            const edgeKey = (a,b) => [a,b].map(({ X,Y }) => `${Math.round(X*1e6)},${Math.round(Y*1e6)}`).sort().join("/");
+            const curveEdges = new Set();
+            for (const { Controls,Outline } of part.LoopSources ?? []) {
+                const curve = sketchProjectionCurve(part,Controls);
+                if (!curve || !Outline?.length) continue;
+                candidates.push(curve);
+                for (let i = 1; i < Outline.length; i++) curveEdges.add(edgeKey(Outline[i-1],Outline[i]));
+            }
             profiles.forEach((points,profile) => {
                 const open = profile >= closed.length;
                 const control = part.SketchControls?.[profile]?.Key;
                 const sketch = part.SketchControls?.[profile];
-                let wholeCircle = false;
+                const curve = sketchProjectionCurve(part,sketch);
+                if (curve) candidates.push(curve);
+                let wholeCurve = !!curve;
                 if (!open && (["Circle","Three-point circle"].includes(sketch?.Shape) || !sketch?.Shape && points.length >= 48)) {
                     const analytic = ["Circle","Three-point circle"].includes(sketch?.Shape) && sketch.Points?.length >= 2;
                     const circle = analytic ? null : fitMeasurementCircle(points.map(({X,Y}) => [X,Y,0]));
@@ -2772,7 +2829,7 @@ function startViewer() {
                         const radius = analytic ? Math.hypot(...subtract(
                             sketch.Points[sketch.Shape === "Circle" ? 1 : 0],center)) : circle.radius;
                         if (radius > 1e-7) {
-                            wholeCircle = true;
+                            wholeCurve = true;
                             const identity = sketchProfileIdentity(part,profile);
                             candidates.push({ profileIndex:profile,
                                 locator:{ Type:"SketchCircle",...(identity === undefined ? { Profile:profile } : { Identity:identity }) },
@@ -2786,7 +2843,8 @@ function startViewer() {
                     const world = [points[i],points[(i+1)%points.length]].map(({X,Y}) => modelPoint(part,[X,Y,0]));
                     const identifier = control ? { Control:control } : loop ? { Loop:loop } :
                         { Profile:profile,Local:world.map(point => subtract(point,at)) };
-                    candidates.push({ locator:{ Type:"SketchEdge",Edge:i,...identifier },world,segmentOfCircle:wholeCircle });
+                    candidates.push({ locator:{ Type:"SketchEdge",Edge:i,...identifier },world,
+                        segmentOfCurve:wholeCurve || !!loop && curveEdges.has(edgeKey(points[i],points[(i+1)%points.length])) });
                 }
             });
         } else {
@@ -2830,8 +2888,8 @@ function startViewer() {
                     locator = { Type:part.Kind === "Box" ? "BoxEdge" : "ExtrusionEdge",Vertices:paired.map(item => item.label) };
                     world = paired.map(item => item.point);
                 }
-                const segmentOfCircle = rimNeighbors.get(a.point)?.has(b.point) || rimNeighbors.get(b.point)?.has(a.point);
-                candidates.push({ locator,world,segmentOfCircle });
+                const segmentOfCurve = rimNeighbors.get(a.point)?.has(b.point) || rimNeighbors.get(b.point)?.has(a.point);
+                candidates.push({ locator,world,segmentOfCurve });
             }
             for (const [index,hole] of (part.Holes ?? []).entries()) {
                 const { X:u,Y:v } = hole.Center;
@@ -2894,12 +2952,12 @@ function startViewer() {
             const message = `A projected reference on ${part.Name} is missing. Restore the source or replace the projection.`;
             if (!recoverable || !ref.Points?.length) throw new Error(message);
             const [x,y] = ref.Points[0];
-            const choices = candidates.flatMap(({ locator,world }) => {
-                if (world.length !== ref.Points.length) return [];
+            const choices = candidates.flatMap(({ locator,world,curve }) => {
+                if (ref.Curve ? curve?.Kind !== ref.Curve.Kind : curve || world.length !== ref.Points.length) return [];
                 const points = world.map(projectPoint);
                 if (points.length > 1 && points.slice(1).every(point => Math.hypot(...subtract(point,points[0])) < 1e-7))
                     return [];
-                return [{ locator,paths:[projectionOutline(points)],points,
+                return [{ locator,paths:[projectionOutline(points,curve)],points,
                     distance:Math.min(...points.map(([u,v]) => Math.hypot(u-x,v-y))) }];
             }).sort((a,b) => a.distance-b.distance).slice(0,64).map((choice,i) => ({
                 ...choice,label:`${projectionLabel({ Locator:choice.locator })} ${i+1} · ${choice.points.slice(0,choice.points.length === 3 ? 1 : 2)
@@ -2910,23 +2968,23 @@ function startViewer() {
                     item.Id === ref.Id ? { ...item,Locator:choice.locator } : item) } }
             }));
         }
-        return feature.world;
+        return feature;
     }
     function projectReferences(refs,parts,frame,moves,recoverable) {
         const sketchMove = moves?.get(frame.WebFeatureId) ?? [0,0,0];
         return refs.map(ref => {
             const bodyMove = moves?.get(ref.Target) ?? [0,0,0];
             const projectPoint = point => projectionLocal(frame,point.map((value,i) => value+bodyMove[i]-sketchMove[i]));
-            const points = projectionWorld(parts,ref,projectPoint,recoverable).map(projectPoint);
-            return { ...ref,Points:points };
+            const feature = projectionWorld(parts,ref,projectPoint,recoverable);
+            return { ...ref,Points:feature.world.map(projectPoint),Curve:feature.curve };
         });
     }
     function projectionPinRelations(items,refs) {
-        const byId = new Map(refs.map(ref => [ref.Id,ref.Points]));
+        const byId = new Map(refs.map(ref => [ref.Id,ref]));
         return items.flatMap(drawing => (drawing.projectionPins ?? []).map(({ Vertex,Id,T }) => {
             const chart = byId.get(Id);
-            if (!chart?.length || !drawing.points[Vertex]) throw new Error("A projected sketch point is missing.");
-            const Position = projectionPoint(chart,T);
+            if (!chart?.Points?.length || !drawing.points[Vertex]) throw new Error("A projected sketch point is missing.");
+            const Position = projectionPoint(chart.Points,T,chart.Curve);
             return { Kind:"Fix", A:{ Drawing:drawing.key,Point:Vertex },Position,ProjectionId:Id };
         }));
     }
@@ -2951,18 +3009,18 @@ function startViewer() {
             if (!projectionSourceAllowed(part)) continue;
             let candidates;
             try { candidates = projectionCandidates(part); } catch { continue; }
-            for (const { locator,world,segmentOfCircle } of candidates) {
-                if (segmentOfCircle) continue;
-                const hit = nearestProjection(world.map(screen),cursor,tolerance);
+            for (const { locator,world,curve,segmentOfCurve } of candidates) {
+                if (segmentOfCurve) continue;
+                const hit = nearestProjection(world.map(screen),cursor,tolerance,curve);
                 if (!hit || hit.distance > tolerance) continue;
                 const local = world.map(point => projectionLocal(planeFrame,point));
                 if (local.length > 1 && local.slice(1).every(point => Math.hypot(...subtract(point,local[0])) < 1e-7))
                     continue;
-                const depth = dot(frame.rows[2],subtract(projectionPoint(world,hit.t),frame.target));
+                const depth = dot(frame.rows[2],subtract(projectionPoint(world,hit.t,curve),frame.target));
                 const priority = world.length === 2 ? 1 : 0;
                 const score = hit.distance+priority*.75;
                 if (best && (score > best.score+.1 || Math.abs(score-best.score) <= .1 && depth >= best.depth)) continue;
-                best = { Target:part.WebFeatureId,Locator:locator,Points:local,score,depth };
+                best = { Target:part.WebFeatureId,Locator:locator,Points:local,Curve:curve,score,depth };
             }
         }
         return best;
@@ -2971,6 +3029,8 @@ function startViewer() {
         const type = ref.Locator.Type;
         if (["HoleCurve","MeshHoleCurve"].includes(type)) return "Hole rim";
         if (["SketchCircle","RimCurve"].includes(type)) return "Circle";
+        if (type === "SketchArc") return "Arc";
+        if (type === "SketchSpline") return "Spline";
         return ["Hole","MeshHole"].includes(type) ? "Hole center" : type === "Rim" ? "Circle center" : "Edge";
     }
     function paintSketchProjections() {
@@ -2979,7 +3039,8 @@ function startViewer() {
             const path = document.createElementNS("http://www.w3.org/2000/svg","path");
             const [[x,y],end] = ref.Points;
             const a = 110+x, b = 110-y;
-            path.setAttribute("d",ref.Points.length === 3 ? "M "+svgPoints(projectionOutline(ref.Points))+" Z" :
+            const closed = ref.Curve ? ref.Curve.Closed : ref.Points.length === 3;
+            path.setAttribute("d",ref.Points.length >= 3 ? "M "+svgPoints(projectionOutline(ref.Points,ref.Curve))+(closed ? " Z" : "") :
                 end ? `M${a},${b} L${110+end[0]},${110-end[1]}` :
                 `M${a-2},${b}h4 M${a},${b-2}v4 M${a-1.5},${b}a1.5,1.5 0 1 0 3,0a1.5,1.5 0 1 0 -3,0`);
             if (ref === projectionHover) path.classList.add("hover");
@@ -3034,12 +3095,12 @@ function startViewer() {
     };
     function addSketchProjection(event) {
         const hit = projectionHit(event);
-        if (!hit) { status.textContent = "Pick an edge, circle, rim, or hole center on an earlier body or sketch."; return; }
-        const { Target,Locator,Points } = hit;
+        if (!hit) { status.textContent = "Pick an edge, curve, or hole center on an earlier body or sketch."; return; }
+        const { Target,Locator,Points,Curve } = hit;
         if (sketchProjections.some(ref => ref.Target === Target && JSON.stringify(ref.Locator) === JSON.stringify(Locator))) return;
         topologyUndo.push(snapshot());
         topologyRedo.length = 0;
-        sketchProjections = [...sketchProjections,{ Id:crypto.randomUUID(),Target,Locator,Points }];
+        sketchProjections = [...sketchProjections,{ Id:crypto.randomUUID(),Target,Locator,Points,Curve }];
         projectionHover = null;
         drawSketch();
         status.textContent = projectionLabel(hit)+" projected. Press Esc, then snap a drawing point to it to link the point.";
@@ -3626,7 +3687,7 @@ function startViewer() {
         if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
         if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, arc, or spline to extend it to the nearest intersection.";
         if (cornerMode) status.textContent = `Enter a ${mode === "fillet" ? "radius" : "setback"} and click a shared corner between lines or arcs.`;
-        if (mode === "project") status.textContent = "Click an existing edge, circle, rim, or hole center to project it. Press Esc to draw.";
+        if (mode === "project") status.textContent = "Click an existing edge, curve, or hole center to project it. Press Esc to draw.";
         if (mode === "dimension") sketchDimensionHint();
         if (relationButtons[mode]) showRelationHint();
         drawRelationList();
@@ -7747,13 +7808,19 @@ function startViewer() {
             if (point && (!vertex || distance < vertex.distance)) vertex = hit;
             else if (!point && (!edge || distance < edge.distance)) edge = hit;
         }
-        for (const { Id,Points:chart } of sketchProjections) {
+        for (const { Id,Points:chart,Curve } of sketchProjections) {
             const [a,b,c] = chart;
             if (c) {
-                const hit = nearestProjection(chart.map(screen),pointer,tolerance);
-                if (hit) offer(projectionPoint(chart,hit.t),Id,hit.t,false);
-                const centerDistance = Math.hypot(...subtract(screen(a),pointer));
-                if (!hit || centerDistance <= hit.distance+.1) offer(a,Id,-1,true);
+                const hit = nearestProjection(chart.map(screen),pointer,tolerance,Curve);
+                if (hit) offer(projectionPoint(chart,hit.t,Curve),Id,hit.t,false);
+                if (!Curve) {
+                    const centerDistance = Math.hypot(...subtract(screen(a),pointer));
+                    if (!hit || centerDistance <= hit.distance+.1) offer(a,Id,-1,true);
+                } else if (!Curve.Closed) for (const t of [0,1]) {
+                    const endpoint = projectionPoint(chart,t,Curve);
+                    const distance = Math.hypot(...subtract(screen(endpoint),pointer));
+                    if (!hit || distance <= hit.distance+.1) offer(endpoint,Id,t,true);
+                }
                 continue;
             }
             offer(a,Id,0,true);
