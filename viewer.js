@@ -6042,8 +6042,111 @@ function startViewer() {
     const parametersDialog = byId("parameters-dialog"), parametersRows = byId("parameters-rows");
     const parametersSummary = byId("parameters-summary"), parametersError = byId("parameters-error");
     const parametersChanges = byId("parameters-changes"), parametersApply = byId("parameters-apply");
+    const parameterUsage = byId("parameter-usage"), usageChoice = byId("parameter-usage-choice");
+    const usageSummary = byId("parameter-usage-summary"), usageList = byId("parameter-usage-list");
+    const patternParameterLabels = { Count:"Copies",X:"Step X",Y:"Step Y",CenterX:"Center X",CenterY:"Center Y",
+        Radius:"Copy radius",Angle:"Angle per copy" };
     let parameterPreview = null;
     makePopupDraggable(parametersDialog);
+    function parameterSketchSources({ Parts,FeatureHistory }) {
+        const sources = new Set([...Parts,...(FeatureHistory?.Base ?? [])]);
+        for (const step of FeatureHistory?.Steps ?? []) {
+            if (step.Type === "sketch") sources.add(step.Args.Part);
+            else if (step.Type === "capture") step.Changes.forEach(part => sources.add(part));
+        }
+        return [...sources].filter(part => part.Kind === "Sketch");
+    }
+    function mapParameterFormulas(part,edit) {
+        const result = {};
+        function mapField(field,change) {
+            const items = part[field];
+            if (!items?.length) return;
+            const next = items.map(change);
+            if (next.some((item,i) => item !== items[i])) result[field] = next;
+        }
+        mapField("SketchRelations",(relation,i) => {
+            if (!relation?.Formula) return relation;
+            const Formula = edit(relation.Formula,relation.Kind+" dimension "+(i+1),"dimension:"+i);
+            return Formula === relation.Formula ? relation : { ...relation,Formula };
+        });
+        function controls(item) {
+            const rule = item?.Instance;
+            if (!rule?.Expressions) return item;
+            const Expressions = {};
+            for (const [field,entry] of Object.entries(rule.Expressions)) {
+                if (typeof entry?.Text !== "string") continue;
+                const Text = edit(entry.Text,linkedCopyName(rule.Type)+" · "+patternParameterLabels[field],
+                    "pattern:"+rule.Group+":"+field);
+                if (Text !== entry.Text) Expressions[field] = { ...entry,Text };
+            }
+            return Object.keys(Expressions).length ? { ...item,Instance:{ ...rule,Expressions:{ ...rule.Expressions,...Expressions } } } : item;
+        }
+        mapField("SketchControls",controls);
+        for (const field of ["LoopSources","ConstructionGeometry"]) mapField(field,source => {
+            const Controls = controls(source?.Controls);
+            return Controls === source?.Controls ? source : { ...source,Controls };
+        });
+        return Object.keys(result).length ? { ...part,...result } : part;
+    }
+    function parameterUses(snapshot,records) {
+        const uses = new Map();
+        function record(formula,owner,label,key) {
+            const names = new Set();
+            editSketchFormulaNames(formula,name => { names.add(name); });
+            for (const name of names) {
+                if (!uses.has(name)) uses.set(name,new Map());
+                uses.get(name).set(key+":"+formula,{ owner,text:label+" · "+formula });
+            }
+        }
+        for (const { Name,Formula } of records) record(Formula,Name,"Parameter "+Name,"parameter:"+Name);
+        for (const part of parameterSketchSources(snapshot)) mapParameterFormulas(part,(formula,label,key) => {
+            record(formula,null,part.Name+" · "+label,part.WebFeatureId+":"+key);
+            return formula;
+        });
+        return uses;
+    }
+    function renderParameterUsage() {
+        const records = project.Parameters ?? [], name = usageChoice.value;
+        const uses = parameterUses(project,records), seen = new Set([name]), items = new Map();
+        const queue = [name];
+        for (const parent of queue) for (const [key,entry] of uses.get(parent) ?? []) {
+            if (!items.has(key)) items.set(key,entry.text+(parent === name ? "" : " (via "+parent+")"));
+            if (entry.owner && !seen.has(entry.owner)) {
+                seen.add(entry.owner);
+                queue.push(entry.owner);
+            }
+        }
+        usageSummary.textContent = items.size ? `${items.size} saved ${items.size === 1 ? "use" : "uses"} of ${name}` : "No saved formulas use "+name+".";
+        usageList.replaceChildren(...[...items.values()].map(text => {
+            const item = document.createElement("li");
+            item.textContent = text;
+            return item;
+        }));
+        usageList.hidden = !items.size;
+    }
+    function renameParameterSources(renames) {
+        if (!renames.size) return project;
+        const rewritten = new Map();
+        function renamePart(part) {
+            if (!rewritten.has(part)) rewritten.set(part,part.Kind === "Sketch" ?
+                mapParameterFormulas(part,formula => editSketchFormulaNames(formula,name => renames.get(name))) : part);
+            return rewritten.get(part);
+        }
+        const Parts = project.Parts.map(renamePart);
+        const history = project.FeatureHistory;
+        if (!history) return Parts.some((part,i) => part !== project.Parts[i]) ?
+            { ...project,Parts,FeatureHistory:{ Schema:1,Base:Parts,Steps:[] } } : project;
+        const trace = new Map();
+        if (history.Steps.some(step => step.Type === "capture") &&
+            parameterSketchSources(project).some(part => renamePart(part) !== part)) replayFeatureHistory(history,null,trace);
+        const Steps = history.Steps.map(step => {
+            if (step.Type === "sketch") return { ...step,Args:{ ...step.Args,Part:renamePart(step.Args.Part) } };
+            if (step.Type === "capture" && trace.has(step)) return { ...step,
+                Input:featureFingerprint(trace.get(step).before.map(renamePart)),Changes:step.Changes.map(renamePart) };
+            return step;
+        });
+        return { ...project,Parts,FeatureHistory:{ ...history,Base:history.Base.map(renamePart),Steps } };
+    }
     function invalidateParameterPreview() {
         parameterPreview = null;
         parametersApply.disabled = true;
@@ -6054,6 +6157,7 @@ function startViewer() {
     function parameterRow({ Name = "",Formula = "" } = {}) {
         const row = document.createElement("div");
         row.className = "parameter-row";
+        row.dataset.originalName = Name;
         for (const [text,value,placeholder,maxLength] of [["Name",Name,"wall",48],["Formula",Formula,"2 mm",256]]) {
             const label = document.createElement("label"), input = document.createElement("input");
             input.name = text;
@@ -6072,6 +6176,11 @@ function startViewer() {
             row.remove();
             invalidateParameterPreview();
             byId("parameter-add").disabled = false;
+            if (Name) {
+                usageChoice.value = Name;
+                parameterUsage.open = true;
+                renderParameterUsage();
+            }
         };
         row.append(document.createElement("output"),remove);
         parametersRows.append(row);
@@ -6083,6 +6192,9 @@ function startViewer() {
         parametersRows.replaceChildren();
         byId("parameter-add").disabled = false;
         for (const parameter of project.Parameters ?? []) parameterRow(parameter);
+        usageChoice.replaceChildren(...(project.Parameters ?? []).map(({ Name }) => new Option(Name,Name)));
+        parameterUsage.hidden = !usageChoice.options.length;
+        parameterUsage.open = false;
         invalidateParameterPreview();
         parametersDialog.showModal();
     };
@@ -6093,52 +6205,76 @@ function startViewer() {
     byId("parameters-cancel").onclick = () => parametersDialog.close();
     parametersDialog.onclose = invalidateParameterPreview;
     parametersRows.oninput = invalidateParameterPreview;
+    parameterUsage.ontoggle = () => { if (parameterUsage.open && usageChoice.value) renderParameterUsage(); };
+    usageChoice.onchange = renderParameterUsage;
     function formatParameter({ value,kind }) {
         return kind === "length" ? shownLength(value)+" "+units :
             Number(value.toPrecision(9))+(kind === "angle" ? "°" : "");
     }
-    function previewParameterChanges(records,values) {
-        const priorHistory = project.FeatureHistory;
-        const sources = new Set([...project.Parts,...(priorHistory?.Base ?? [])]);
-        for (const step of priorHistory?.Steps ?? []) {
-            if (step.Type === "sketch") sources.add(step.Args.Part);
-            else if (step.Type === "capture") step.Changes.forEach(part => sources.add(part));
-        }
+    function previewParameterChanges(records,values,snapshot) {
+        const { Parts,FeatureHistory:priorHistory } = snapshot;
         let changed = false, patternTopology = false;
-        for (const part of sources) {
+        for (const part of parameterSketchSources(snapshot)) {
             const patterns = updatedSketchPatterns(part,values);
             if (evaluatePartDimensions(part,values) !== part.SketchRelations || patterns.length) changed = true;
             if (patterns.some(pattern => pattern.count !== pattern.oldCount)) patternTopology = true;
         }
-        if (!changed) return { records,parts:project.Parts,history:priorHistory };
+        if (!changed) return { records,parts:Parts,history:priorHistory,rebuilt:false };
         if (!priorHistory) {
-            const parts = rebuildParameterSnapshot(project.Parts,values);
-            return { records,parts,history:{ Schema:1,Base:parts,Steps:[] } };
+            const parts = rebuildParameterSnapshot(Parts,values);
+            return { records,parts,history:{ Schema:1,Base:parts,Steps:[] },rebuilt:true };
         }
         const baseline = patternTopology ? new Map() : null;
         if (baseline) replayFeatureHistory(priorHistory,null,baseline);
         const replay = { values,steps:new Map(),baseline };
         const parts = replayFeatureHistory(priorHistory,replay);
-        return { records,parts,history:replay.history };
+        return { records,parts,history:replay.history,rebuilt:true };
     }
     byId("parameters-form").onsubmit = event => {
         event.preventDefault();
         invalidateParameterPreview();
         try {
             const rows = [...parametersRows.children];
-            const records = rows.map(row => ({
+            const draft = rows.map(row => ({
                 Name:row.querySelector('[name="Name"]').value.trim(),Formula:row.querySelector('[name="Formula"]').value.trim()
             }));
+            const renames = new Map(rows.flatMap((row,i) => {
+                const original = row.dataset.originalName, name = draft[i].Name;
+                return original && name !== original ? [[original,name]] : [];
+            }));
+            const records = draft.map(item => renames.size ? {
+                ...item,Formula:editSketchFormulaNames(item.Formula,name => renames.get(name))
+            } : item);
+            const names = new Set(records.map(item => item.Name));
+            const removed = (project.Parameters ?? []).filter(({ Name }) => !names.has(Name) && !renames.has(Name));
+            const snapshot = renameParameterSources(renames);
+            if (removed.length) {
+                const uses = parameterUses(snapshot,records);
+                for (const { Name } of removed) {
+                    const dependent = [...(uses.get(Name)?.values() ?? [])];
+                    if (dependent.length) throw new Error(`“${Name}” is used by ${dependent[0].text}${dependent.length > 1 ?
+                        ` and ${dependent.length-1} more. See Parameter usage.` : "."}`);
+                }
+            }
             const values = evaluateSketchParameters(records);
             rows.forEach((row,i) => { row.querySelector("output").textContent = formatParameter(values.get(records[i].Name)); });
-            const preview = previewParameterChanges(records,values);
-            const before = new Map(project.Parts.map(part => [part.WebFeatureId,part]));
-            const changes = [];
-            let dimensions = 0, bodies = 0, patterns = 0;
+            const preview = previewParameterChanges(records,values,snapshot);
+            const before = new Map(snapshot.Parts.map(part => [part.WebFeatureId,part]));
+            const changes = [...renames].map(([original,name]) => `Rename ${original} → ${name}. Update references in saved formulas.`);
+            records.forEach((item,i) => {
+                if (item.Formula !== draft[i].Formula) changes.push(`${item.Name} · ${draft[i].Formula} → ${item.Formula}`);
+            });
+            let dimensions = 0, bodies = 0, patterns = 0, sketches = 0;
             for (const part of preview.parts) {
                 const prior = before.get(part.WebFeatureId);
                 if (part === prior) continue;
                 if (part.Kind === "Sketch") {
+                    const outlines = sketch => [sketch?.Profile,sketch?.AdditionalProfiles,sketch?.OpenPaths,
+                        sketch?.ConstructionGeometry?.map(guide => guide.Outline)];
+                    if (JSON.stringify(outlines(prior)) !== JSON.stringify(outlines(part))) {
+                        sketches++;
+                        changes.push(part.Name+" · Sketch geometry updated");
+                    }
                     part.SketchRelations?.forEach((item,i) => {
                         const original = prior?.SketchRelations?.[i];
                         if (item.Formula && original && Math.abs(item.Value-original.Value) > 1e-9) {
@@ -6170,12 +6306,13 @@ function startViewer() {
                 return item;
             }));
             parametersChanges.hidden = !changes.length;
+            const sketchSummary = sketches ? ` · ${sketches} ${sketches === 1 ? "sketch" : "sketches"}` : "";
             const patternSummary = patterns ? ` · ${patterns} ${patterns === 1 ? "pattern" : "patterns"}` : "";
-            parametersSummary.textContent = dimensions || bodies || patterns ?
-                `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${patternSummary}.` :
-                "No geometry changes.";
+            parametersSummary.textContent = dimensions || bodies || patterns || sketches ?
+                `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${sketchSummary}${patternSummary}.` :
+                renames.size ? "No geometry changes. Formula references will update." : "No geometry changes.";
             parameterPreview = { ...preview,project };
-            parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !dimensions && !bodies && !patterns;
+            parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !preview.rebuilt && !renames.size;
         } catch (error) {
             parametersError.textContent = error.message;
             parametersError.hidden = false;
@@ -6183,8 +6320,7 @@ function startViewer() {
     };
     parametersApply.onclick = () => {
         if (!parameterPreview || parameterPreview.project !== project) { invalidateParameterPreview(); return; }
-        const { records,parts,history } = parameterPreview, target = project.Parts[selected]?.WebFeatureId;
-        const rebuilt = parts !== project.Parts;
+        const { records,parts,history,rebuilt } = parameterPreview, target = project.Parts[selected]?.WebFeatureId;
         if (!changeParts(parts,parts.findIndex(part => part.WebFeatureId === target),project.Version,project.Bed,
             history,records)) {
             parametersError.textContent = status.textContent;

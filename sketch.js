@@ -7,6 +7,12 @@ const sketchExpressionUnits = new Map([
 const sketchNumberToken = /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
 const sketchIdentifier = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/;
 
+function editSketchFormulaNames(source,replace) {
+    const tokens = new RegExp(sketchNumberToken.source.slice(1)+"|[A-Za-z_][A-Za-z0-9_]*","g");
+    return source.replace(tokens,token => sketchIdentifier.test(token) && !sketchExpressionUnits.has(token) ?
+        replace(token) ?? token : token);
+}
+
 function evaluateSketchExpression(source,lookup) {
     if (typeof source !== "string" || !source.trim() || source.length > 256)
         throw new Error("Enter a formula of 1–256 characters.");
