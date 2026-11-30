@@ -249,9 +249,26 @@ main { border: 0; }
 #sketch-relation-markers { pointer-events: none; }
 #sketch-relation-markers :is(circle,polyline) { fill: none; stroke: #89e2d0; stroke-width: 2; vector-effect: non-scaling-stroke; }
 #sketch-relation-markers .selected { stroke: #ffc282; stroke-width: 3; }
+#sketch-relation-markers .inspected { stroke: #ffcd8c; stroke-width: 3; }
+#sketch-constraint-badges { pointer-events: none; }
+#sketch-constraint-badges rect { fill: #243a4f; stroke: #89a9c1; stroke-width: 1; vector-effect: non-scaling-stroke; }
+#sketch-constraint-badges text { fill: #e1edf9; text-anchor: middle; dominant-baseline: central; user-select: none; }
+#sketch-constraint-badges g { pointer-events: all; cursor: pointer; }
+#sketch-constraint-badges g:is(:hover,:focus,[aria-pressed=true]) rect { fill: #725336; stroke: #ffcd8c; }
+#sketch-constraint-badges .suppressed rect { fill: #172331; stroke-dasharray: 3 2; }
+#sketch-constraint-badges .conflict rect { stroke: #ff707e; }
+.sketch-select-mode #sketch-constraint-badges g, .sketch-modifying #sketch-constraint-badges g,
+#sketch-constraint-badges.placing g { pointer-events: none; }
+#sketch-driving-dimensions .suppressed :is(path,text) { opacity: .55; }
+#sketch-driving-dimensions .inspected text { fill: #ffcd8c; }
 #sketch-relations { padding: 0; margin: 4px 0; list-style: none; }
 #sketch-relations li { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px; }
-#sketch-relations button { padding: 4px; }
+#sketch-relations button { padding: 4px; text-align: left; width: 100%; }
+#sketch-relations button[aria-pressed=true] { border-color: #ffcd8c; color: #ffdab0; }
+#sketch-constraint-selection { padding: 6px; border: 1px solid #526981; border-radius: 5px; }
+#sketch-constraint-selection p { margin: 4px 0 6px; }
+#sketch-constraint-selection > div { display: flex; flex-wrap: wrap; gap: 4px; }
+#sketch-constraint-selection button { padding: 4px; }
 #sketch-projections { pointer-events: none; }
 #sketch-projections path { fill: none; stroke: #c4a6ff; stroke-width: 2; stroke-dasharray: 4 2; vector-effect: non-scaling-stroke; }
 #sketch-projections .hover { stroke: #f0ddff; stroke-width: 3; }

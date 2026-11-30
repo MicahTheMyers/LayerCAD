@@ -181,6 +181,7 @@ function sketchCurveCenter([a,b,c]) {
 }
 
 const sketchRelationReferences = ({ A,B,Axis }) => [A,B,Axis].filter(Boolean);
+const sketchRelationActive = relation => !relation.Reference && !relation.Suppressed;
 
 const sketchDimensionKinds = ["Distance","Length","Angle","Radius","Diameter"];
 const isSketchDimension = ({ Kind }) => sketchDimensionKinds.includes(Kind);
@@ -245,9 +246,9 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
         }
     }
     for (const relation of relations) {
-        const { Kind,A,B,Axis,Position,Rule,Value,Sense,Reference } = relation;
+        if (!sketchRelationActive(relation)) continue;
+        const { Kind,A,B,Axis,Position,Rule,Value,Sense } = relation;
         if (isSketchDimension(relation)) {
-            if (Reference) continue;
             const { controls,measure } = sketchDimensionGeometry(byKey,relation);
             const radial = Kind === "Radius" || Kind === "Diameter";
             const movable = radial && find(A).shape === "Circle" && !pinned.has(controls[1]) ?
@@ -360,7 +361,7 @@ function constraintDerivative(point,axis,value) {
 }
 
 function solveSketchRelations(drawings,relations,pin = null) {
-    relations = relations.filter(relation => !relation.Reference);
+    relations = relations.filter(sketchRelationActive);
     const involved = new Set(relations.flatMap(relation => sketchRelationReferences(relation).map(ref => ref.Drawing)));
     const next = drawings.map(drawing => involved.has(drawing.key) ?
         { ...drawing, points:drawing.points.map(point => point.slice()) } : drawing);
@@ -394,7 +395,7 @@ function solveSketchRelations(drawings,relations,pin = null) {
     }
     if (!satisfies()) throw new Error("These constraints or locked dimensions conflict with the requested change.");
     const controlledRims = new Set(relations.flatMap(relation => sketchRelationReferences(relation)
-        .filter(ref => !relation.Reference && (["Equal","Radius","Diameter"].includes(relation.Kind) || ref.Point === 1))
+        .filter(ref => ["Equal","Radius","Diameter"].includes(relation.Kind) || ref.Point === 1)
         .map(ref => ref.Drawing)));
     next.forEach((drawing,i) => {
         if (drawing === drawings[i] || drawing.shape !== "Circle" || drawing.locks || drawing.rules.length ||
@@ -573,7 +574,7 @@ function sketchDragAnchor(drawing,contact) {
 }
 
 function projectSketchDrag(drawings,relations,key,handle,target,valid) {
-    relations = relations.filter(relation => !relation.Reference);
+    relations = relations.filter(sketchRelationActive);
     const involved = new Set([key]);
     for (let size = 0; size !== involved.size;) {
         size = involved.size;
@@ -710,7 +711,7 @@ function projectSketchDrag(drawings,relations,key,handle,target,valid) {
 }
 
 function findSketchConflict(drawings,relations,attempted,accepts) {
-    relations = relations.filter(relation => !relation.Reference);
+    relations = relations.filter(sketchRelationActive);
     const connected = new Set(sketchRelationReferences(attempted).map(ref => ref.Drawing));
     for (let size = 0; size !== connected.size;) {
         size = connected.size;
