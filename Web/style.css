@@ -226,7 +226,12 @@ main { border: 0; }
 #sketch-profile-markers g { stroke: #ffb46c; fill: #202938; }
 #sketch-profile-markers g[data-kind="Overlap"] { stroke: #eac570; }
 #sketch-profile-markers g:is([data-kind="Self-intersection"],[data-kind="Crossing"]) { stroke: #ff7577; }
-#sketch-profile-markers :is(.focused path,.focused circle) { stroke: white; stroke-width: 3; }
+#sketch-profile-markers path { fill: none; }
+#sketch-profile-markers circle { r: var(--profile-marker-radius, 1.65px); }
+#sketch-profile-markers [data-kind="Gap"] .issue-span { stroke-dasharray: 4 4; }
+#sketch-profile-markers .focused { stroke: #ffe0a0; }
+#sketch-profile-markers .focused path { stroke-width: 3; stroke-linecap: round; }
+#sketch-profile-markers .focused circle { r: calc(var(--profile-marker-radius, 1.65px) * 1.55); }
 #sketch-profile-panel { position: absolute; top: 8px; left: 8px; display: grid; gap: 7px;
   max-width: min(245px,calc(100% - 85px)); max-height: 42%; overflow: auto; padding: 9px;
   background: #172435f5; border: 1px solid #465c74; border-radius: 6px; font-size: 12px;
@@ -237,6 +242,7 @@ main { border: 0; }
 #sketch-profile-panel label { display: flex; gap: 5px; align-items: center; }
 #sketch-profile-issues { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; }
 #sketch-profile-issues button { width: 100%; text-align: left; min-height: 26px; }
+#sketch-profile-issues button[aria-pressed="true"] { border-color: #b08b55; background: #4a3c2c; color: #ffe0a0; }
 #sketch-profile-repairs, #sketch-repair-controls > div { display: flex; flex-wrap: wrap; gap: 4px; }
 #sketch-profile-repairs button { min-height: 27px; }
 #sketch-profile-repairs button[aria-pressed="true"] { background: #245a59; }
