@@ -1411,19 +1411,21 @@ function sketchCurvePieces(drawing,curve,retain) {
         if (to-from <= 1e-8) continue;
         if (["Arc","Circle","Three-point circle"].includes(drawing.shape)) {
             const pointMap = new Map();
+            const start = curve.at(from), end = curve.at(to);
             let via = curve.at((from+to)/2);
             if (drawing.shape === "Arc") {
                 if (from < 1e-8) pointMap.set(0,0);
                 if (to > 1-1e-8) pointMap.set(1,1);
                 const station = curve.station(curve.outline.findIndex(point =>
                     Math.hypot(...sketchDelta(point,drawing.points[2])) < 1e-8),0);
-                if (station > from+1e-8 && station < to-1e-8) {
+                const chord = sketchDelta(start,end);
+                if (station > from+1e-8 && station < to-1e-8 &&
+                    Math.abs(sketchCross2(chord,sketchDelta(start,drawing.points[2]))) >= .01*Math.hypot(...chord)) {
                     pointMap.set(2,2);
                     via = drawing.points[2];
                 }
             }
-            pieces.push({ shape:"Arc",points:[curve.at(from),curve.at(to),
-                via],pointMap });
+            pieces.push({ shape:"Arc",points:[start,end,via],pointMap });
             continue;
         }
         // Whole spans can share their original knot handles. A cut changes the handle scale on one side only.

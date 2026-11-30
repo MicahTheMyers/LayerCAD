@@ -704,11 +704,12 @@ function startViewer() {
             }
         };
         for (const step of history.Steps) trackMove(step,1);
+        const deleted = new Set(history.Steps.flatMap(step => step.Type === "delete" ? step.Args.Targets : []));
         for (const [index,step] of history.Steps.entries()) {
             trackMove(step,-1);
             const before = parts;
             try {
-                parts = applyHistoryFeature(parts,step,moves,parameterReplay);
+                parts = applyHistoryFeature(parts,step,moves,parameterReplay,deleted);
                 parts = preservePositionalOutputs(before,parts,step,parameterReplay);
             }
             catch (error) {
@@ -849,7 +850,7 @@ function startViewer() {
         }
         return after.map(part => identities.has(part) ? { ...part,WebFeatureId:identities.get(part) } : part);
     }
-    function applyHistoryFeature(parts,step,moves,parameterReplay) {
+    function applyHistoryFeature(parts,step,moves,parameterReplay,deleted) {
         const { Args:args,Type:type } = step;
         if (type === "capture") {
             // Earlier mesh-hole checkpoints recorded only the feature ID and center.
@@ -888,7 +889,7 @@ function startViewer() {
                 const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
                 sketch = { ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z };
             }
-            const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values,true);
+            const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values,true,deleted);
             if (parameterReplay && (rebuilt.SketchRelations !== args.Part.SketchRelations ||
                 updatedSketchCopies(args.Part,parameterReplay.values).length)) {
                 const { X,Y,Z } = args.Part;
@@ -1060,7 +1061,7 @@ function startViewer() {
         return parts.flatMap((item,i) => i === consumed ? [] : [i === index ?
             { ...updated,WebFeatureId:part.WebFeatureId } : item]);
     }
-    function commitFeature(type,label,args,nextSelection,minimumVersion = 11) {
+    function commitFeature(type,label,args,nextSelection,minimumVersion = 11,onCommit) {
         const step = { Id:crypto.randomUUID(),Type:type,Label:label,Args:args };
         if (type === "primitive" || type === "sketch") step.Args.Part = { ...args.Part,WebFeatureId:step.Id };
         try {
@@ -1068,11 +1069,22 @@ function startViewer() {
             const affectsProjection = ["move","delete"].includes(type) && project.Parts.some(part =>
                 part.SketchProjections?.length && (type === "move" && args.Targets.includes(part.WebFeatureId) ||
                     !args.Targets.includes(part.WebFeatureId) && part.SketchProjections.some(ref => args.Targets.includes(ref.Target))));
-            if (type === "delete" && affectsProjection)
-                throw new Error("Remove the sketch projections that use this body before deleting it.");
+            function commit(parts,draft) {
+                const success = changeParts(parts,typeof nextSelection === "function" ? nextSelection(parts) : nextSelection,
+                    minimumVersion,project.Bed,draft);
+                if (success) onCommit?.();
+                return success;
+            }
+            if (type === "delete" && affectsProjection) {
+                if (project.Parts.some(part => !args.Targets.includes(part.WebFeatureId) &&
+                    part.SketchProjections?.some(ref => args.Targets.includes(ref.Target) && !wholeProjection(ref))))
+                    throw new Error("Remove the sketch projections that use this body before deleting it.");
+                let success = false;
+                rebuildWithReferenceRepair(history,replayFeatureHistory,(parts,draft) => { success = commit(parts,draft); });
+                return success;
+            }
             const parts = affectsProjection ? replayFeatureHistory(history) : applyHistoryFeature(project.Parts,step);
-            return changeParts(parts,typeof nextSelection === "function" ? nextSelection(parts) : nextSelection,
-                minimumVersion,project.Bed,history);
+            return commit(parts,history);
         } catch (error) { status.textContent = error.message; return false; }
     }
     function historyFields(step) {
@@ -1215,29 +1227,55 @@ function startViewer() {
     referenceDialog.onclose = () => { referenceForm.onsubmit = null; };
     function showReferenceChoices(error,choose) {
         byId("reference-repair-message").textContent = error.message;
-        referenceError.textContent = "";
+        referenceError.textContent = error.choices.length ? "" : "No compatible earlier curves are available.";
+        referenceChoice.disabled = !error.choices.length;
+        referenceForm.querySelector("[type=submit]").disabled = !error.choices.length;
         referenceChoice.replaceChildren(new Option("Choose a replacement",""),...error.choices.map(({ label },i) =>
             new Option(label,String(i))));
-        const points = error.choices.flatMap(choice => choice.paths.flat());
+        const snaps = byId("reference-repair-snaps"), originalPaths = error.originalPaths ?? [], affected = error.affected ?? [];
+        snaps.hidden = !error.originalPaths;
+        snaps.textContent = affected.length ?
+            `${affected.length} snapped ${affected.length === 1 ? "point" : "points"} in ${error.dependent}. Orange marks the current positions. Green marks their positions on your choice.` :
+            `Projected curve in ${error.dependent}.`;
+        const points = [...error.choices.flatMap(choice => choice.paths.flat()),...originalPaths.flat(),...affected];
         const xs = points.map(([x]) => x), ys = points.map(([,y]) => y);
         const left = Math.min(...xs), right = Math.max(...xs), bottom = Math.min(...ys), top = Math.max(...ys);
         const scale = Math.min(234/Math.max(right-left,1),134/Math.max(top-bottom,1));
         const at = ([x,y]) => [130+(x-(left+right)/2)*scale,80-(y-(top+bottom)/2)*scale].join(",");
-        referencePreview.replaceChildren(...error.choices.map(({ paths,closed },i) => {
+        const pathData = (paths,closed) => paths.map(path => path.length === 1 ?
+            `M${at(path[0])}m-3,0a3,3 0 1,0 6,0a3,3 0 1,0 -6,0` :
+            "M"+path.map(at).join("L")+(closed ? "Z" : "")).join(" ");
+        const svg = tag => document.createElementNS("http://www.w3.org/2000/svg",tag);
+        const original = svg("path");
+        original.classList.add("original");
+        original.setAttribute("d",pathData(originalPaths,false));
+        const markers = svg("g"), updated = svg("g");
+        function mark(group,positions,type) {
+            group.replaceChildren(...positions.map(position => {
+                const circle = svg("circle"), [x,y] = at(position).split(",");
+                circle.setAttribute("cx",x);
+                circle.setAttribute("cy",y);
+                circle.setAttribute("r",3);
+                circle.classList.add(type);
+                return circle;
+            }));
+        }
+        mark(markers,affected,"snap");
+        const graphics = error.choices.map(({ paths,closed },i) => {
             const graphic = document.createElementNS("http://www.w3.org/2000/svg","path");
             graphic.classList.toggle("closed",!!closed);
             graphic.setAttribute("fill-rule","evenodd");
-            graphic.setAttribute("d",paths.map(path => path.length === 1 ?
-                `M${at(path[0])}m-3,0a3,3 0 1,0 6,0a3,3 0 1,0 -6,0` :
-                "M"+path.map(at).join("L")+(closed ? "Z" : "")).join(" "));
+            graphic.setAttribute("d",pathData(paths,closed));
             graphic.onclick = () => {
                 referenceChoice.value = String(i);
                 referenceChoice.dispatchEvent(new Event("change"));
             };
             return graphic;
-        }));
+        });
+        referencePreview.replaceChildren(original,...graphics,markers,updated);
         referenceChoice.onchange = () => {
-            [...referencePreview.children].forEach((path,i) => path.classList.toggle("candidate",referenceChoice.value === String(i)));
+            graphics.forEach((path,i) => path.classList.toggle("candidate",referenceChoice.value === String(i)));
+            mark(updated,error.choices[referenceChoice.value]?.positions ?? [],"replacement-snap");
             referenceError.textContent = "";
         };
         referenceForm.onsubmit = event => {
@@ -1254,7 +1292,7 @@ function startViewer() {
             let result;
             try { result = run(draft); }
             catch (error) {
-                if (!(error instanceof MissingSketchReference) || !error.step || !error.choices.length) throw error;
+                if (!(error instanceof MissingSketchReference) || !error.step || !error.choices.length && !error.originalPaths) throw error;
                 showReferenceChoices(error,choice => {
                     referenceError.textContent = "";
                     try {
@@ -2776,17 +2814,19 @@ function startViewer() {
     function sketchProjectionCurve(part,controls) {
         if (!controls?.Key || !Array.isArray(controls.Points) || !controls.Points.every(point =>
             Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) return null;
-        const { Key:Control,Shape,Points } = controls;
+        const { Key:Control,Shape,Points,ProjectionSplit } = controls;
+        const identity = { Control,Revision:ProjectionSplit?.Id };
         const world = points => points.map(([x,y]) => modelPoint(part,[x,y,0]));
         if (Shape === "Arc" && Points.length === 3) {
             const center = sketchCurveCenter(Points), [start,sweep] = sketchArcAngles(Points,center);
             const [x,y] = subtract(Points[0],center);
             if (!Number.isFinite(start) || !Number.isFinite(sweep) || Math.abs(sweep) < 1e-8) return null;
-            return { locator:{ Type:"SketchArc",Control },curve:{ Kind:"Arc",Sweep:sweep },
+            return { locator:{ Type:"SketchArc",...identity },splitParent:ProjectionSplit?.Parent,curve:{ Kind:"Arc",Sweep:sweep },
                 world:world([center,Points[0],[center[0]-y,center[1]+x]]) };
         }
         if (splineShape(Shape) && Points.length >= (Shape === "Closed spline" ? 6 : 4) && Points.length%2 === 0)
-            return { locator:{ Type:"SketchSpline",Control },curve:{ Kind:"Spline",Closed:Shape === "Closed spline" },world:world(Points) };
+            return { locator:{ Type:"SketchSpline",...identity },splitParent:ProjectionSplit?.Parent,
+                curve:{ Kind:"Spline",Closed:Shape === "Closed spline" },world:world(Points) };
         return null;
     }
     function projectionRoundFrame(center,radius,normal) {
@@ -2939,44 +2979,81 @@ function startViewer() {
         sourceProjectionCache.set(part,candidates);
         return candidates;
     }
-    function projectionWorld(parts,ref,projectPoint,recoverable) {
-        const part = parts[featureIndex(parts,ref.Target)], locator = ref.Locator;
+    const wholeProjection = ref => !!ref.Curve || ref.Points?.length === 3;
+    function projectionWorld(parts,ref,projectPoint,recoverable,dependent) {
+        const part = parts.find(item => item.WebFeatureId === ref.Target), locator = ref.Locator;
         const key = JSON.stringify(locator);
-        const candidates = projectionCandidates(part);
+        let candidates = [];
+        try { if (part) candidates = projectionCandidates(part); }
+        catch (error) { if (!recoverable || !wholeProjection(ref)) throw error; }
         const feature = candidates.find(item => item.locator.Type === locator.Type &&
             (locator.Local ? locator.Rank === item.locator.Rank && item.locator.Local?.length === locator.Local.length &&
                 item.locator.Local.every((point,i) => Math.hypot(...subtract(point,locator.Local[i])) < 1e-5) :
                 locator.Type === "SketchCircle" && locator.Profile !== undefined ? item.profileIndex === locator.Profile :
                 JSON.stringify(item.locator) === key));
         if (!feature) {
-            const message = `A projected reference on ${part.Name} is missing. Restore the source or replace the projection.`;
+            const whole = wholeProjection(ref);
+            const sourceName = part?.Name ?? project.Parts.find(item => item.WebFeatureId === ref.Target)?.Name ?? "the earlier source";
+            const message = `A projected reference on ${sourceName} is missing. Restore the source or replace the projection.`;
             if (!recoverable || !ref.Points?.length) throw new Error(message);
-            const [x,y] = ref.Points[0];
-            const choices = candidates.flatMap(({ locator,world,curve }) => {
-                if (ref.Curve ? curve?.Kind !== ref.Curve.Kind : curve || world.length !== ref.Points.length) return [];
-                const points = world.map(projectPoint);
-                if (points.length > 1 && points.slice(1).every(point => Math.hypot(...subtract(point,points[0])) < 1e-7))
-                    return [];
-                return [{ locator,paths:[projectionOutline(points,curve)],points,
-                    distance:Math.min(...points.map(([u,v]) => Math.hypot(u-x,v-y))) }];
-            }).sort((a,b) => a.distance-b.distance).slice(0,64).map((choice,i) => ({
-                ...choice,label:`${projectionLabel({ Locator:choice.locator })} ${i+1} · ${choice.points.slice(0,choice.points.length === 3 ? 1 : 2)
+            const previous = project.Parts.find(item => item.WebFeatureId === dependent.WebFeatureId)?.SketchProjections
+                ?.find(item => item.Id === ref.Id) ?? ref;
+            const affected = whole ? restoreSketchEntries(dependent).entries.flatMap(({ drawing }) =>
+                (drawing.projectionPins ?? []).filter(pin => pin.Id === ref.Id).map(({ T }) =>
+                    ({ t:T,point:projectionPoint(previous.Points,T,previous.Curve) }))) : [];
+            const originalPath = projectionOutline(previous.Points,previous.Curve);
+            const parent = locator.Control ?? locator.Identity?.replace(/^drawing:/,"");
+            const sources = whole ? parts : part ? [part] : [];
+            const choices = sources.flatMap(source => {
+                let available;
+                try { available = projectionCandidates(source); } catch { return []; }
+                return available.flatMap(({ locator,world,curve,splitParent }) => {
+                    if (whole ? world.length < 3 || curve?.Kind === "Spline" && affected.some(pin => pin.t === -1) :
+                        curve || world.length !== ref.Points.length) return [];
+                    const target = source.WebFeatureId;
+                    const points = world.map(point => projectPoint(point,target));
+                    if (points.length > 1 && points.slice(1).every(point => Math.hypot(...subtract(point,points[0])) < 1e-7))
+                        return [];
+                    const split = !!parent && target === ref.Target && splitParent === parent;
+                    const remapped = new Map(affected.map(({ t,point }) => [t,split && t !== -1 ?
+                        nearestProjection(points,point,Infinity,curve).t : t]));
+                    return [{ locator,target,name:source.Name,curve,paths:[projectionOutline(points,curve)],points,remapped,
+                        positions:affected.map(({ t }) => projectionPoint(points,remapped.get(t),curve)),split,
+                        distance:nearestProjection(points,originalPath[0],Infinity,curve).distance }];
+                });
+            }).sort((a,b) => Number(b.split)-Number(a.split) || a.distance-b.distance).slice(0,64).map((choice,i) => ({
+                ...choice,label:`${projectionLabel({ Locator:choice.locator })} ${i+1}${whole ? " · "+choice.name : ""} · ${choice.points.slice(0,choice.points.length === 3 ? 1 : 2)
                     .map(point => point.map(value => shownLength(value)).join(", ")).join(" to ")} ${units}`
             }));
-            throw new MissingSketchReference(message,choices,(step,choice) => ({ ...step,
-                Args:{ ...step.Args,Part:{ ...step.Args.Part,SketchProjections:step.Args.Part.SketchProjections.map(item =>
-                    item.Id === ref.Id ? { ...item,Locator:choice.locator } : item) } }
-            }));
+            const error = new MissingSketchReference(message,choices,(step,choice) => {
+                const draft = step.Args.Part;
+                const rebind = controls => controls?.Pins?.some(pin => pin.Id === ref.Id) ?
+                    { ...controls,Pins:controls.Pins.map(pin => pin.Id === ref.Id ?
+                        { ...pin,T:choice.remapped.get(pin.T) ?? pin.T } : pin) } : controls;
+                return { ...step,Args:{ ...step.Args,Part:{ ...draft,
+                    SketchProjections:draft.SketchProjections.map(item => item.Id === ref.Id ?
+                        { ...item,Target:choice.target,Locator:choice.locator,Points:choice.points,Curve:choice.curve } : item),
+                    SketchControls:draft.SketchControls?.map(rebind),
+                    LoopSources:draft.LoopSources?.map(item => ({ ...item,Controls:rebind(item.Controls) })),
+                    ConstructionGeometry:draft.ConstructionGeometry?.map(item => ({ ...item,Controls:rebind(item.Controls) }))
+                } } };
+            });
+            if (whole) Object.assign(error,{ originalPaths:[originalPath],affected:affected.map(item => item.point),dependent:dependent.Name });
+            throw error;
         }
         return feature;
     }
-    function projectReferences(refs,parts,frame,moves,recoverable) {
+    function projectReferences(refs,parts,frame,moves,recoverable,deleted) {
         const sketchMove = moves?.get(frame.WebFeatureId) ?? [0,0,0];
         return refs.map(ref => {
-            const bodyMove = moves?.get(ref.Target) ?? [0,0,0];
-            const projectPoint = point => projectionLocal(frame,point.map((value,i) => value+bodyMove[i]-sketchMove[i]));
-            const feature = projectionWorld(parts,ref,projectPoint,recoverable);
-            return { ...ref,Points:feature.world.map(projectPoint),Curve:feature.curve };
+            const projectPoint = (point,target = ref.Target) => {
+                const bodyMove = moves?.get(target) ?? [0,0,0];
+                return projectionLocal(frame,point.map((value,i) => value+bodyMove[i]-sketchMove[i]));
+            };
+            const upstream = deleted?.size && !deleted.has(frame.WebFeatureId) && wholeProjection(ref) ?
+                parts.filter(part => !deleted.has(part.WebFeatureId)) : parts;
+            const feature = projectionWorld(upstream,ref,projectPoint,recoverable,frame);
+            return { ...ref,Points:feature.world.map(point => projectPoint(point)),Curve:feature.curve };
         });
     }
     function projectionPinRelations(items,refs) {
@@ -3364,6 +3441,7 @@ function startViewer() {
             originalProfile: drawings[activeDrawing]?.originalProfile, dimensions:drawings[activeDrawing]?.dimensions,
             profileOrigin: drawings[activeDrawing]?.profileOrigin,
             axisAligned:drawings[activeDrawing]?.axisAligned, loopSource:drawings[activeDrawing]?.loopSource,
+            projectionSplit:drawings[activeDrawing]?.projectionSplit,
             locks:drawingLocks,projectionPins:drawingProjectionPins };
     }
     function allDrawings(closePolyline = false) {
@@ -3711,7 +3789,7 @@ function startViewer() {
     function restoreSketchDrawing(drawing,saved) {
         const key = typeof saved?.Key === "string" ? saved.Key : crypto.randomUUID();
         drawing = { ...drawing,key,axisAligned:saved?.AxisAligned === true,projectionPins:saved?.Pins ?? [],
-            instance:saved?.Instance };
+            instance:saved?.Instance,projectionSplit:saved?.ProjectionSplit };
         const count = saved?.Shape && shapePointCount(saved.Shape);
         const spline = splineShape(saved?.Shape);
         if ((count || spline) && openSketchTool(saved.Shape) === drawing.open &&
@@ -3737,7 +3815,7 @@ function startViewer() {
     function saveSketchControls(drawing) {
         return { Key:drawing.key, AxisAligned:drawing.axisAligned || undefined,
             Pins:drawing.projectionPins?.length ? drawing.projectionPins : undefined,
-            Instance:drawing.instance,
+            Instance:drawing.instance,ProjectionSplit:drawing.projectionSplit,
             ...(drawing.shape && (shapePointCount(drawing.shape) || splineShape(drawing.shape)) &&
                 { Shape:drawing.shape, Points:drawing.points }) };
     }
@@ -5101,6 +5179,7 @@ function startViewer() {
                 }
                 if (points.length > 256) throw new Error("The edited drawing exceeds 256 points.");
                 piece.drawing = regenerateDrawing({ ...source,shape,open,points,rules,projectionPins,locks,axisAligned:false,
+                    projectionSplit:piece.projectionSplit ?? source.projectionSplit,
                     key:i === 0 ? source.key : crypto.randomUUID(),
                     originalProfile:open ? undefined : profileOrigin,profileOrigin:open ? profileOrigin : undefined,
                     dimensions:open ? undefined : source.dimensions });
@@ -5176,7 +5255,8 @@ function startViewer() {
         const source = hit.analytic ? drawings[hit.index] : straightEditSource(drawings[hit.index]);
         const pieces = hit.analytic ? hit.pieces : hit.retain.flatMap(stops => splitStraightBoundary(source,stops));
         const result = preparePartitionRepair([{ index:hit.index,source,pieces }],
-            hit.analytic ? [] : [cutSourceEdge(source,hit.edge)],[],{ connectCurves:plans => connectSplitCurves(plans,false) });
+            hit.analytic ? [] : [cutSourceEdge(source,hit.edge)],[],{ projectionSplit:hit.analytic,
+                connectCurves:plans => connectSplitCurves(plans,false) });
         if (!hit.analytic && !result.relations.length && result.drawings.every(item => item.profileOrigin === undefined))
             result.drawings = closeSketchPaths(result.drawings);
         return result;
@@ -5198,7 +5278,7 @@ function startViewer() {
         const nodes = [curve.at(station)];
         if (!source.open && isSketchCurve(source)) nodes.push(curve.at(stops[1]));
         return { point:nodes[0],result:preparePartitionRepair([{ index:hit.index,source,pieces }],changes,nodes,
-            { connectCurves:connectSplitCurves }) };
+            { connectCurves:connectSplitCurves,projectionSplit:analytic }) };
     }
     function paintSketchBreakPoint([x,y]) {
         editPreview.setAttribute("points",svgPoints([[x,y+.9],[x+.9,y],[x,y-.9],[x-.9,y],[x,y+.9]]));
@@ -6270,7 +6350,14 @@ function startViewer() {
         ];
         return preparePartitionRepair(plans,[keep,cut],points,{ overlap:true });
     }
-    function preparePartitionRepair(plans,changes,points,{ overlap = false,connectCurves = () => [],items = drawings } = {}) {
+    function preparePartitionRepair(plans,changes,points,{ overlap = false,connectCurves = () => [],items = drawings,
+        projectionSplit = false } = {}) {
+        if (projectionSplit) for (const { source,pieces } of plans) {
+            if (!isSketchCurve(source) && !splineShape(source.shape)) continue;
+            if (pieces.length === 1 && pieces[0].points.length === source.points.length &&
+                pieces[0].points.every((point,i) => sketchPointsMatch(point,source.points[i]))) continue;
+            for (const piece of pieces) piece.projectionSplit = { Id:crypto.randomUUID(),Parent:source.key };
+        }
         const pieces = plans.flatMap(plan => plan.pieces);
         const local = (a,b,point) => {
             const [x,y] = sketchDelta(a,b), [u,v] = sketchDelta(a,point), length = Math.hypot(x,y);
@@ -6513,7 +6600,8 @@ function startViewer() {
                 throw new Error("A linked sweep uses this drawing. Split a copy to keep that sweep intact.");
             return { index,source,pieces };
         });
-        return preparePartitionRepair(plans,changes,[intersection.point],{ connectCurves:connectSplitCurves,items });
+        return preparePartitionRepair(plans,changes,[intersection.point],{ connectCurves:connectSplitCurves,items,
+            projectionSplit:true });
     }
     function connectSplitCurves(plans,keepClosed = true) {
         const additions = [];
@@ -7588,7 +7676,7 @@ function startViewer() {
         parametersDialog.close();
         status.textContent = rebuilt ? "Project parameters saved and dependent geometry rebuilt." : "Project parameters saved.";
     };
-    function rebuildLinkedSketchGeometry(part,upstream,moves,values,recoverable = false) {
+    function rebuildLinkedSketchGeometry(part,upstream,moves,values,recoverable = false,deleted) {
         const hasCopies = part.SketchControls?.some(controls => controls?.Instance) ||
             part.LoopSources?.some(source => source.Controls?.Instance) ||
             part.ConstructionGeometry?.some(guide => guide.Controls?.Instance);
@@ -7597,7 +7685,7 @@ function startViewer() {
         const copyUpdates = updatedSketchCopies(part,values);
         if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged && !copyUpdates.length) return part;
         const SketchProjections = part.SketchProjections?.length &&
-            projectReferences(part.SketchProjections,upstream,part,moves,recoverable);
+            projectReferences(part.SketchProjections,upstream,part,moves,recoverable,deleted);
         const { entries } = restoreSketchEntries(part);
         const items = entries.map(entry => entry.drawing);
         const explicit = readSketchRelations(SketchRelations,items);
@@ -8531,10 +8619,10 @@ function startViewer() {
                         (Type === "extrude" || Type === "batch-extrude") && Args.Sources.some(source => source.Sketch === id) ||
                         Type === "sweep" && (Args.Profile.Target === id || Args.Rail.Target === id)))
                     throw new Error("Delete the features that use this sketch before removing its last drawing.");
-                if (commitFeature("delete","Delete empty sketch",{ Targets:[id] },-1)) {
+                commitFeature("delete","Delete empty sketch",{ Targets:[id] },-1,11,() => {
                     showSketch(false);
                     status.textContent = "Empty sketch removed.";
-                }
+                });
                 return;
             }
             const keyed = drawingsToSave.map(drawing => drawing.key ? drawing : { ...drawing,key:crypto.randomUUID() });

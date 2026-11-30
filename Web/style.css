@@ -345,6 +345,9 @@ main { border: 0; }
 #reference-repair-preview .closed { fill: #53718b3d; }
 #reference-repair-preview .candidate { stroke: #7ee9cf; stroke-width: 2.5; }
 #reference-repair-preview .candidate.closed { fill: #45c4a44a; }
+#reference-repair-preview .original { stroke: #ffb087; stroke-dasharray: 4 3; pointer-events: none; }
+#reference-repair-preview .snap { fill: #ffb087; pointer-events: none; }
+#reference-repair-preview .replacement-snap { fill: #7ee9cf; pointer-events: none; }
 #reference-repair-error { color: #ffb2bf; }
 #sketch-formula-result { color: #a9e4d4; }
 #sketch-formula-result:empty { display: none; }
