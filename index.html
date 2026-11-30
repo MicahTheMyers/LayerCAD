@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-79">
+<link rel="stylesheet" href="style.css?v=workspace-80">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -188,6 +188,7 @@
       <g id="drawing-centers"></g>
       <polyline id="sketch-modify-preview"/>
       <polyline id="sketch-edit-preview" aria-hidden="true"/>
+      <circle id="sketch-extend-landing" r="2" aria-hidden="true" hidden/>
       <g id="sketch-profile-markers" aria-hidden="true"></g>
       <g id="sketch-repair-preview" aria-hidden="true"></g>
       <g id="sketch-relation-markers" aria-hidden="true"/>
@@ -199,6 +200,7 @@
     <div id="sketch-mobility-key"><span>Movable</span><span>Fixed</span></div>
     <aside id="sketch-cut-review" aria-label="Sketch edit review" hidden>
       <strong id="sketch-cut-title"></strong>
+      <p id="sketch-cut-location" hidden></p>
       <ul id="sketch-cut-constraints"></ul>
       <div><button id="sketch-cut-apply" type="button">Apply Edit</button>
         <button id="sketch-cut-cancel" type="button">Cancel</button></div>
@@ -368,6 +370,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-31" defer></script><script src="viewer.js?v=workspace-79" defer></script>
+<script src="sketch.js?v=editor-31" defer></script><script src="viewer.js?v=workspace-80" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
