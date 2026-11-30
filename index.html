@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-82">
+<link rel="stylesheet" href="style.css?v=workspace-83">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -46,7 +46,8 @@
 <nav id="sketch-tools" aria-label="Sketch tools" hidden><div class="ribbon-group" role="group" aria-label="Create"><div class="ribbon-row"><button class="ribbon-icon" type="button" data-shape="Line" aria-label="Line" title="Line (L)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg></button><button class="ribbon-icon" type="button" data-shape="Open path" aria-label="Polyline" title="Polyline"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 3,19 L 3,8 L 11,12 L 20,3" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Circle" aria-label="Circle" title="Circle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 12,3 A 9,9 0 1 1 11.99,3 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Rectangle" aria-label="Rectangle" title="Rectangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 2,6 H 22 V 18 H 2 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Triangle" aria-label="Triangle" title="Triangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 12,3 L 22,21 H 2 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button><button class="ribbon-icon" type="button" data-shape="Polygon" aria-label="Polygon" title="Polygon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M 7,3 H 17 L 22,12 L 17,21 H 7 L 2,12 Z" fill="none" stroke="#EDF3FC" stroke-width="1.7"/></svg></button></div><span>Create</span></div><div class="ribbon-group" role="group" aria-label="Modify"><div class="ribbon-row"><button id="sketch-trim" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Trim" title="Trim sketch segment (T)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="m8 8 13 13M8 16 21 3"/></svg></button><button id="sketch-combine" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Combine profiles" title="Combine profiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h12v5h6v11H9v-5H3z"/></svg></button><details><summary>Extrude</summary><div class="tool-popover">
       <label>Distance (mm) <input id="height" type="number" min="-10000" max="10000" step="any" value="10"></label>
       <label>Operation <select id="sketch-extrude-operation"><option>Add</option><option>Cut</option><option>Merge</option></select></label>
-      <button id="extrude" type="button">Extrude</button>
+      <button id="extrude-regions-from-sketch" type="button">Finish Sketch &amp; Pick Regions</button>
+      <button id="extrude" type="button">Extrude All</button>
       </div></details><details><summary>Constraints</summary><div class="tool-popover">
 
       <select id="constraint-rule" aria-label="Apply constraint" disabled>
@@ -137,7 +138,8 @@
   <form id="build-extrude" hidden aria-label="Extrude">
     <strong class="popup-title" tabindex="0" title="Drag to move, or use the arrow keys">Extrude</strong>
     <p id="extrude-target" aria-live="polite"></p>
-    <p>Use Ctrl/Cmd-click or Multi-select to choose faces or profiles.</p>
+    <p>Click or tap a sketch region to include or remove it. Use Ctrl/Cmd-click or Multi-select for faces.</p>
+    <ul id="extrude-regions" aria-label="Included sketch regions" hidden></ul>
     <label>Distance (mm) <input id="build-extrude-distance" type="number" step="any" value="10" required></label>
     <label>Operation <select id="build-extrude-operation"><option>Add</option><option>Cut</option><option>Merge</option></select></label>
     <p id="extrude-error" role="alert"></p>
@@ -152,7 +154,7 @@
     <path id="measure-snap" hidden/>
   </svg>
   <svg id="selection-overlay" aria-hidden="true"><polygon/></svg>
-  <svg id="extrude-overlay" aria-hidden="true"><path id="extrude-arrow"/><path id="extrude-arrow-hit"><title>Drag to adjust the tool amount</title></path><circle id="hole-handle" r="11" hidden><title>Hold to move the hole</title></circle></svg>
+  <svg id="extrude-overlay" aria-hidden="true"><g id="extrude-region-outlines"></g><path id="extrude-arrow"/><path id="extrude-arrow-hit"><title>Drag to adjust the tool amount</title></path><circle id="hole-handle" r="11" hidden><title>Hold to move the hole</title></circle></svg>
   <div id="plane-selector" hidden>
     <svg id="plane-targets" aria-hidden="true"></svg>
     <div role="group" aria-label="Sketch plane">
@@ -377,6 +379,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-32" defer></script><script src="viewer.js?v=workspace-82" defer></script>
+<script src="sketch.js?v=editor-32" defer></script><script src="viewer.js?v=workspace-83" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
