@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-81">
+<link rel="stylesheet" href="style.css?v=workspace-82">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -194,10 +194,17 @@
       <g id="sketch-relation-markers" aria-hidden="true"/>
       <g id="sketch-drag-limit" aria-hidden="true" hidden><path/><circle r="1.6"/></g>
       <circle id="drawing-snap" r="2.5" hidden aria-hidden="true"/>
+      <g id="sketch-overlap-highlight" aria-hidden="true" hidden><polyline class="owner"/><polyline class="edge"/><circle/></g>
       </g>
       <g id="sketch-constraint-badges" aria-label="Geometric constraints"></g>
     </svg>
     <div id="sketch-mobility-key"><span>Movable</span><span>Fixed</span></div>
+    <div id="sketch-overlap-picker" role="group" aria-label="Overlapping sketch geometry" hidden>
+      <span id="sketch-overlap-label" role="status"></span>
+      <button id="sketch-overlap-previous" type="button" aria-label="Previous target" title="Previous target (Shift+Tab)">‹</button>
+      <button id="sketch-overlap-next" type="button" aria-label="Next target" title="Next target (Tab)">›</button>
+      <button id="sketch-overlap-pick" type="button">Pick</button>
+    </div>
     <aside id="sketch-cut-review" aria-label="Sketch edit review" hidden>
       <strong id="sketch-cut-title"></strong>
       <p id="sketch-cut-location" hidden></p>
@@ -370,6 +377,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-32" defer></script><script src="viewer.js?v=workspace-81" defer></script>
+<script src="sketch.js?v=editor-32" defer></script><script src="viewer.js?v=workspace-82" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

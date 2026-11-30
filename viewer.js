@@ -287,8 +287,12 @@ function startViewer() {
         const a = k*dot(right,u), b = -k*dot(up,u);
         const c = -k*dot(right,v), d = k*dot(up,v);
         const [x,y] = screenProjector(frame,width,height)(frame.origin);
-        sketchSurface.setAttribute("transform",
-            `matrix(${a} ${b} ${c} ${d} ${x-110*(a+c)} ${y-110*(b+d)})`);
+        const transform = `matrix(${a} ${b} ${c} ${d} ${x-110*(a+c)} ${y-110*(b+d)})`;
+        if (sketchSurface.getAttribute("transform") !== transform) {
+            clearSketchOverlap();
+            projectedSketchSelection = null;
+            sketchSurface.setAttribute("transform",transform);
+        }
         constraintBadgeProjection = [a,b,c,d,x,y];
         if (!profileInspectorPanel.hidden) positionProfileMarkers(k);
         positionConstraintBadges();
@@ -2847,6 +2851,84 @@ function startViewer() {
         (includeReference || sketchRelationActive(relation)) &&
         sketchRelationReferences(relation).some(ref => ref.Drawing === drawing.key));
     let sketchSelectionMode = null, sketchSelection = new Set(), sketchSelectionDrag = null;
+    const overlapPicker = byId("sketch-overlap-picker"), overlapHighlight = byId("sketch-overlap-highlight");
+    let sketchOverlap = null, projectedSketchSelection = null;
+    function clearSketchOverlap() {
+        if (!sketchOverlap) return;
+        sketchOverlap = null;
+        overlapPicker.hidden = true;
+        overlapHighlight.setAttribute("hidden","");
+    }
+    function sketchOverlapChoice(event,scope,candidates) {
+        if (sketchOverlap?.pinned && sketchOverlap.scope === scope && event.type === "pointermove")
+            return sketchOverlap.candidates[sketchOverlap.active].value;
+        candidates.sort((a,b) => a.distance-b.distance);
+        if (candidates.length < 2) {
+            clearSketchOverlap();
+            return candidates[0]?.value;
+        }
+        const pointer = [event.clientX,event.clientY];
+        const prior = sketchOverlap;
+        const nearby = prior?.scope === scope && Math.hypot(...subtract(pointer,prior.pointer)) <= 7;
+        const previous = nearby ? prior.candidates[prior.active] : null;
+        const active = previous && prior.cycled ? candidates.findIndex(item => item.key === previous.key && item.source === previous.source) : -1;
+        sketchOverlap = { scope,candidates,active:Math.max(0,active),cycled:active >= 0,pinned:nearby && prior.pinned,
+            pointer:nearby ? prior.pointer : pointer,event };
+        const target = candidates[sketchOverlap.active];
+        if (!previous || target.key !== previous.key || target.source !== previous.source ||
+            sketchOverlap.active !== prior.active || candidates.length !== prior.candidates.length ||
+            event.pointerType !== prior.event.pointerType) paintSketchOverlap();
+        return target.value;
+    }
+    function paintSketchOverlap() {
+        const { candidates,active } = sketchOverlap;
+        const { source,samples,label } = candidates[active];
+        const [owner,edge,point] = overlapHighlight.children;
+        const outline = source.outline.map(({X,Y}) => [X,Y]);
+        owner.setAttribute("points",svgPoints(source.open ? outline : [...outline,outline[0]]));
+        const vertex = samples.length === 1;
+        edge.setAttribute("points",vertex ? "" : svgPoints(samples));
+        point.toggleAttribute("hidden",!vertex);
+        if (vertex) {
+            const [x,y] = samples[0], matrix = sketchSurface.getScreenCTM();
+            point.setAttribute("cx",110+x);
+            point.setAttribute("cy",110-y);
+            point.setAttribute("r",5/Math.max(.001,Math.hypot(matrix.a,matrix.b,matrix.c,matrix.d)/Math.SQRT2));
+        }
+        overlapHighlight.removeAttribute("hidden");
+        const hint = sketchOverlap.event.pointerType === "touch" ? "" : " · Tab to cycle";
+        const text = `${active+1}/${candidates.length} · Drawing ${drawings.indexOf(source)+1} · ${label}${hint}`;
+        const readout = byId("sketch-overlap-label");
+        if (readout.textContent !== text) readout.textContent = text;
+        overlapPicker.hidden = false;
+    }
+    function cycleSketchOverlap(step) {
+        if (!sketchOverlap) return;
+        const { candidates } = sketchOverlap;
+        sketchOverlap.active = (sketchOverlap.active+step+candidates.length)%candidates.length;
+        sketchOverlap.cycled = true;
+        paintSketchOverlap();
+        if (sketchOverlap.scope === sketchModify) previewSketchModify(sketchOverlap.event);
+    }
+    byId("sketch-overlap-previous").onclick = () => cycleSketchOverlap(-1);
+    byId("sketch-overlap-next").onclick = () => cycleSketchOverlap(1);
+    byId("sketch-overlap-pick").onclick = () => {
+        if (!sketchOverlap) return;
+        const { scope,event,candidates,active } = sketchOverlap;
+        const { source,value } = candidates[active];
+        if (!drawings.includes(source)) { clearSketchOverlap(); return; }
+        if (scope === "selection") selectSketchDrawing(value,event.ctrlKey || event.metaKey || event.shiftKey);
+        else if (scope === sketchModify) applySketchModify(event);
+        clearSketchOverlap();
+        plane.focus({ preventScroll:true });
+    };
+    plane.addEventListener("contextmenu",event => {
+        if (event.pointerType === "touch" || !sketchOverlap ||
+            Math.hypot(...subtract([event.clientX,event.clientY],sketchOverlap.pointer)) > 7) return;
+        event.preventDefault();
+        sketchOverlap.pinned = true;
+        byId("sketch-overlap-next").focus({ preventScroll:true });
+    });
     let sketchClipboard = null;
     const selectionOutline = byId("selection-overlay").firstElementChild;
     const snapshot = (items = drawings) => ({
@@ -3293,6 +3375,7 @@ function startViewer() {
         return switchDrawing(-1,tool);
     }
     function setSketchModify(mode) {
+        clearSketchOverlap();
         clearSketchCutReview();
         extendLanding.setAttribute("hidden","");
         const wasRepair = isProfileRepair(sketchModify);
@@ -3793,11 +3876,12 @@ function startViewer() {
             return [p.x,p.y];
         };
         const pointer = [event.clientX,event.clientY];
-        let nearest = null, best = event.pointerType === "touch" ? 19 : 12;
+        const candidates = [], tolerance = event.pointerType === "touch" ? 19 : 12;
         const attach = isPointOnCurve(sketchModify);
         function consider(drawing,samples,ref) {
             if (attach && relationPicks.length &&
                 !canAttachSketchPoint(relationPicks[0],{ ...ref,Drawing:drawing.key },drawing)) return;
+            let best = tolerance, value;
             for (let i = 0; i < Math.max(1,samples.length-1); i++) {
                 const a = screen(samples[i]), b = screen(samples[i+1] ?? samples[i]);
                 const [dx,dy] = subtract(b,a), [x,y] = subtract(pointer,a);
@@ -3808,8 +3892,13 @@ function startViewer() {
                 const candidate = { Drawing:drawing.key,...ref,Point };
                 if (distance >= best || relationPicks.some(pick => sameRelationReference(pick,candidate))) continue;
                 best = distance;
-                nearest = candidate;
+                value = candidate;
             }
+            if (!value) return;
+            const label = ref.Edge !== undefined ? `Edge ${ref.Edge+1}` : ref.Center ? "Center" :
+                samples.length === 1 ? `Point ${(ref.Point ?? ref.ProfilePoint)+1}` : "Curve";
+            candidates.push({ key:JSON.stringify(value),source:drawings.find(item => item.key === drawing.key),
+                label,samples,value,distance:best });
         }
         for (const item of drawings) {
             if (item.instance) continue;
@@ -3878,7 +3967,7 @@ function startViewer() {
                 consider(drawing,curve,{});
             }
         }
-        return nearest;
+        return sketchOverlapChoice(event,sketchModify,candidates) ?? null;
     }
     function relationSamples(ref) {
         const index = (failedConstraint?.sources ?? drawings).findIndex(item => item.key === ref.Drawing);
@@ -4558,10 +4647,13 @@ function startViewer() {
     function sketchEdgeHit(event,eligible = () => true) {
         const matrix = sketchSurface.getScreenCTM();
         const pointer = [event.clientX,event.clientY];
-        let nearest = null;
+        const candidates = [], tolerance = event.pointerType === "touch" ? 16 : 10;
         for (const [index,drawing] of drawings.entries()) {
             if (!eligible(drawing)) continue;
             const outline = drawing.outline;
+            const samples = outline.map(({X,Y}) => [X,Y]);
+            const curve = isSketchCurve(drawing) || drawing.shape === "Ellipse" || drawing.shape === "Slot" || splineShape(drawing.shape);
+            let closestCurve;
             const projected = outline.map(({X,Y}) => {
                 const point = new DOMPoint(X+110,110-Y).matrixTransform(matrix);
                 return [point.x,point.y];
@@ -4573,11 +4665,17 @@ function startViewer() {
                 if (!length) continue;
                 const t = Math.max(0,Math.min(1,(x*dx+y*dy)/length));
                 const distance = Math.hypot(x-t*dx,y-t*dy);
-                if (distance <= (event.pointerType === "touch" ? 16 : 10) && distance < (nearest?.distance ?? Infinity))
-                    nearest = { index, edge, t, distance };
+                if (distance > tolerance) continue;
+                const value = { index,edge,t,distance };
+                if (curve) {
+                    if (distance < (closestCurve?.distance ?? Infinity)) closestCurve = value;
+                } else candidates.push({ key:edge,source:drawing,label:`Edge ${edge+1}`,
+                    samples:[samples[edge],samples[(edge+1)%samples.length]],value,distance });
             }
+            if (closestCurve) candidates.push({ key:"curve",source:drawing,label:"Curve",
+                samples:drawing.open ? samples : [...samples,samples[0]],value:closestCurve,distance:closestCurve.distance });
         }
-        return nearest;
+        return sketchOverlapChoice(event,sketchModify,candidates) ?? null;
     }
     function sketchSegmentAt(event) {
         const nearest = sketchEdgeHit(event);
@@ -4875,7 +4973,7 @@ function startViewer() {
     function sketchCornerAt(event) {
         const matrix = sketchSurface.getScreenCTM();
         const tolerance = event.pointerType === "touch" ? 18 : 12;
-        let best = tolerance, target = null;
+        const candidates = [];
         const sources = drawings.flatMap((drawing,index) => cornerShape(drawing) && !drawing.instance ?
             [{ index,source:straightEditSource(drawing) }] : []);
         for (const { index,source } of sources) {
@@ -4884,7 +4982,7 @@ function startViewer() {
                 const x = 110+point[0], y = 110-point[1];
                 const distance = Math.hypot(matrix.a*x+matrix.c*y+matrix.e-event.clientX,
                     matrix.b*x+matrix.d*y+matrix.f-event.clientY);
-                if (distance >= best) continue;
+                if (distance >= tolerance) continue;
                 const atEnd = source.open && (vertex === 0 || vertex === points.length-1);
                 let peer;
                 if (atEnd) {
@@ -4896,11 +4994,11 @@ function startViewer() {
                     });
                     if (peer.length !== 1) continue;
                 }
-                target = { index,source,vertex,peer:peer?.[0] };
-                best = distance;
+                const value = { index,source,vertex,peer:peer?.[0] };
+                candidates.push({ source:drawings[index],key:vertex,distance,value,samples:[point],label:`Corner ${vertex+1}` });
             }
         }
-        return target;
+        return sketchOverlapChoice(event,sketchModify,candidates) ?? null;
     }
     function planSketchCorner(target) {
         const { index,source,vertex,peer } = target;
@@ -5318,6 +5416,8 @@ function startViewer() {
         drawingDrag = null;
     });
     function drawSketch() {
+        projectedSketchSelection = null;
+        if (sketchOverlap?.candidates.some(({ source }) => !drawings.includes(source))) clearSketchOverlap();
         curveTrimCache.clear();
         extendCache.clear();
         paintSketchProjections();
@@ -7484,9 +7584,48 @@ function startViewer() {
         if (commit && drag.limit) explainGeometryLimit(drag);
         return true;
     }
+    function previewSketchModify(event) {
+        if (sketchCutPlan) return;
+        if (sketchModify === "project") {
+            projectionHover = projectionHit(event);
+            paintSketchProjections();
+            return;
+        }
+        if (relationButtons[sketchModify] || sketchModify === "dimension") {
+            const target = relationAt(event);
+            if (JSON.stringify(target) !== JSON.stringify(relationHover)) {
+                relationHover = target;
+                paintRelationMarkers();
+            }
+        }
+        if (sketchModify === "trim") {
+            const hit = sketchSegmentAt(event);
+            if (hit?.removed.length) modifyPreview.setAttribute("points",svgPoints(hit.removed));
+            else modifyPreview.removeAttribute("points");
+        }
+        if (sketchModify === "break") {
+            const hit = sketchEdgeHit(event);
+            if (!hit) editPreview.removeAttribute("points");
+            else {
+                const curve = sketchEditCurve(drawings[hit.index]);
+                paintSketchBreakPoint(curve.at(curve.station(hit.edge,hit.t)));
+            }
+        }
+        if (sketchModify === "offset") {
+            const source = drawings[sketchOffsetSourceAt(event)];
+            if (!source) editPreview.removeAttribute("points");
+            else {
+                const outline = source.outline.map(({X,Y}) => [X,Y]);
+                editPreview.setAttribute("points",svgPoints(source.open ? outline : [...outline,outline[0]]));
+            }
+        }
+        if (["extend","fillet","chamfer"].includes(sketchModify)) paintEdgeEditPreview(event);
+    }
     plane.addEventListener("pointermove", event => {
         if (sketchSelectionMode) {
             if (sketchSelectionDrag?.id === event.pointerId && event.buttons & 1) updateSketchSelectionDrag(event);
+            else if (event.isPrimary && !event.buttons && !pointers.size && !panEnabled && !spaceHeld)
+                hitSketchSelection(event,sketchScreenDrawings());
             return;
         }
         if (geometryDrag?.id === event.pointerId) {
@@ -7502,41 +7641,7 @@ function startViewer() {
         }
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
         if (sketchModify) {
-            if (sketchCutPlan) return;
-            if (sketchModify === "project") {
-                projectionHover = projectionHit(event);
-                paintSketchProjections();
-                return;
-            }
-            if (relationButtons[sketchModify] || sketchModify === "dimension") {
-                const target = relationAt(event);
-                if (JSON.stringify(target) !== JSON.stringify(relationHover)) {
-                    relationHover = target;
-                    paintRelationMarkers();
-                }
-            }
-            if (sketchModify === "trim") {
-                const hit = sketchSegmentAt(event);
-                if (hit?.removed.length) modifyPreview.setAttribute("points",svgPoints(hit.removed));
-                else modifyPreview.removeAttribute("points");
-            }
-            if (sketchModify === "break") {
-                const hit = sketchEdgeHit(event);
-                if (!hit) editPreview.removeAttribute("points");
-                else {
-                    const curve = sketchEditCurve(drawings[hit.index]);
-                    paintSketchBreakPoint(curve.at(curve.station(hit.edge,hit.t)));
-                }
-            }
-            if (sketchModify === "offset") {
-                const source = drawings[sketchOffsetSourceAt(event)];
-                if (!source) editPreview.removeAttribute("points");
-                else {
-                    const outline = source.outline.map(({X,Y}) => [X,Y]);
-                    editPreview.setAttribute("points",svgPoints(source.open ? outline : [...outline,outline[0]]));
-                }
-            }
-            if (["extend","fillet","chamfer"].includes(sketchModify)) paintEdgeEditPreview(event);
+            previewSketchModify(event);
             return;
         }
         const candidate = sketchPoint(event,true);
@@ -7605,7 +7710,15 @@ function startViewer() {
         }
         if (!event.isPrimary || event.button !== 0 || pointers.get(event.pointerId)?.moved ||
             event.pointerId === dropdownDismissalPointer) return;
-        if (sketchModify) { applySketchModify(event); return; }
+        if (sketchModify) {
+            if (event.pointerType === "touch") {
+                previewSketchModify(event);
+                if (sketchOverlap?.scope === sketchModify) return;
+            }
+            applySketchModify(event);
+            clearSketchOverlap();
+            return;
+        }
         const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
         if (calibration) {
             const x = point.x - 110, y = 110 - point.y;
@@ -7843,6 +7956,24 @@ function startViewer() {
             return;
         }
         if (editable && (key !== "escape" || editor.hidden || editable.matches("select"))) return;
+        if (!editor.hidden && sketchOverlap && !editable && !command && !event.altKey) {
+            if (key === "tab" && !overlapPicker.contains(event.target)) {
+                event.preventDefault();
+                cycleSketchOverlap(event.shiftKey ? -1 : 1);
+                return;
+            }
+            if (key === "escape") {
+                event.preventDefault();
+                clearSketchOverlap();
+                plane.focus({ preventScroll:true });
+                return;
+            }
+            if (key === "enter" && (event.target === plane || event.target === document.body)) {
+                event.preventDefault();
+                byId("sketch-overlap-pick").click();
+                return;
+            }
+        }
         let action;
         if (command && (key === "z" || key === "y")) {
             const forward = key === "y" || event.shiftKey;
@@ -8666,6 +8797,7 @@ function startViewer() {
         byId("paste-sketch-selection").disabled = !sketchClipboard;
     }
     function setSketchSelectionMode(mode,paint = true) {
+        clearSketchOverlap();
         if (sketchSelectionDrag) stopSketchSelectionDrag();
         sketchSelectionMode = mode;
         if (!mode) sketchSelection.clear();
@@ -8701,10 +8833,25 @@ function startViewer() {
     }
     function sketchScreenDrawings() {
         const { a,b,c,d,e,f } = sketchSurface.getScreenCTM();
-        return drawings.map(item => ({ key:item.key,open:item.open,points:item.outline.map(({X,Y}) => {
-            const x = X+110, y = 110-Y;
-            return [a*x+c*y+e,b*x+d*y+f];
-        }) }));
+        const matrix = [a,b,c,d,e,f];
+        if (projectedSketchSelection?.matrix.every((value,i) => value === matrix[i]))
+            return projectedSketchSelection.items;
+        const items = drawings.map(source => {
+            const local = source.outline.map(({X,Y}) => [X,Y]);
+            const bounds = [Infinity,Infinity,-Infinity,-Infinity];
+            const points = local.map(([X,Y]) => {
+                const x = X+110, y = 110-Y;
+                const position = [a*x+c*y+e,b*x+d*y+f];
+                for (let i = 0; i < 2; i++) {
+                    bounds[i] = Math.min(bounds[i],position[i]);
+                    bounds[i+2] = Math.max(bounds[i+2],position[i]);
+                }
+                return position;
+            });
+            return { source,key:source.key,open:source.open,points,local,bounds,edges:pathEdges(points,source.open) };
+        });
+        projectedSketchSelection = { matrix,items };
+        return items;
     }
     function pathEdges(points,open) {
         return points.slice(0,points.length-(open ? 1 : 0)).map((point,i) => [point,points[(i+1)%points.length]]);
@@ -8730,28 +8877,49 @@ function startViewer() {
             Math.max(c[i],d[i]) < Math.min(a[i],b[i]))) return false;
         return orientation(a,b,c)*orientation(a,b,d) <= 0 && orientation(c,d,a)*orientation(c,d,b) <= 0;
     }
-    function hitSketchSelection(point,tolerance,items) {
-        let closest = null, distance = tolerance, interior = null;
+    function hitSketchSelection(event,items) {
+        const point = [event.clientX,event.clientY], tolerance = event.pointerType === "touch" ? 14 : 7;
+        const candidates = [];
+        let interior = null;
         for (const item of items) {
-            const edges = pathEdges(item.points,item.open);
-            for (const [a,b] of edges) {
-                const next = distanceFromSegment(point,a,b);
-                if (next > distance) continue;
-                closest = item.key;
-                distance = next;
+            const { source,key,local,bounds,edges } = item;
+            if (point.some((value,i) => value < bounds[i]-tolerance || value > bounds[i+2]+tolerance)) continue;
+            const curve = isSketchCurve(source) || source.shape === "Ellipse" || source.shape === "Slot" || splineShape(source.shape);
+            const nearPoints = new Set();
+            item.points.forEach((position,i) => {
+                const distance = Math.hypot(...subtract(position,point));
+                if (distance > tolerance) return;
+                const node = sketchTopologyNode(source,i);
+                if (node === null) return;
+                nearPoints.add(i);
+                const number = splineShape(source.shape) ? node/2+1 : node+1;
+                candidates.push({ key:`point:${i}`,source,value:key,distance,samples:[local[i]],label:`Point ${number}` });
+            });
+            let closestCurve = Infinity;
+            for (const [i,[a,b]] of edges.entries()) {
+                const j = (i+1)%local.length;
+                if (nearPoints.has(i) || nearPoints.has(j)) continue;
+                const distance = distanceFromSegment(point,a,b);
+                if (distance > tolerance) continue;
+                if (curve) closestCurve = Math.min(closestCurve,distance);
+                else candidates.push({ key:`edge:${i}`,source,value:key,distance,samples:[local[i],local[j]],label:`Edge ${i+1}` });
             }
+            if (Number.isFinite(closestCurve) && !nearPoints.size)
+                candidates.push({ key:"curve",source,value:key,distance:closestCurve,label:"Curve",
+                    samples:source.open ? local : [...local,local[0]] });
             if (!item.open && selectionContains(point,edges)) interior = item.key;
         }
-        return closest ?? interior;
+        return sketchOverlapChoice(event,"selection",candidates) ?? interior;
     }
     function beginSketchSelectionDrag(event) {
         plane.focus({ preventScroll:true });
         const start = [event.clientX,event.clientY];
         const items = sketchScreenDrawings();
-        const hit = hitSketchSelection(start,event.pointerType === "touch" ? 14 : 7,items);
+        const hit = hitSketchSelection(event,items);
         const extend = event.ctrlKey || event.metaKey || event.shiftKey;
         const move = !extend && sketchSelection.has(hit);
         sketchSelectionDrag = { id:event.pointerId,start,path:[start],items,hit,extend,move,
+            choosing:event.pointerType === "touch" && sketchOverlap?.scope === "selection",
             origin:move ? geometryPointer(event) : null,moved:false,next:null,error:null };
     }
     function updateSketchSelectionDrag(event) {
@@ -8759,6 +8927,7 @@ function startViewer() {
         const point = [event.clientX,event.clientY];
         if (!drag.moved && Math.hypot(...subtract(point,drag.start)) < 5) return;
         drag.moved = true;
+        clearSketchOverlap();
         if (drag.move) {
             if (drag.error) return;
             try { drag.keys ??= movableSketchSelection(); }
@@ -8785,6 +8954,15 @@ function startViewer() {
         const { left,top } = selectionOutline.ownerSVGElement.getBoundingClientRect();
         selectionOutline.setAttribute("points",polygon.map(([x,y]) => `${x-left},${y-top}`).join(" "));
     }
+    function selectSketchDrawing(hit,extend) {
+        if (extend && hit) {
+            if (sketchSelection.has(hit)) sketchSelection.delete(hit);
+            else sketchSelection.add(hit);
+        } else if (!extend && !sketchSelection.has(hit))
+            sketchSelection = new Set(hit ? [hit] : []);
+        drawSketch();
+        reportSketchSelection();
+    }
     function stopSketchSelectionDrag(commit = false) {
         const drag = sketchSelectionDrag;
         sketchSelectionDrag = null;
@@ -8799,11 +8977,10 @@ function startViewer() {
             return;
         }
         if (!drag.moved) {
-            if (drag.extend && drag.hit) {
-                if (sketchSelection.has(drag.hit)) sketchSelection.delete(drag.hit);
-                else sketchSelection.add(drag.hit);
-            } else if (!drag.extend && !sketchSelection.has(drag.hit))
-                sketchSelection = new Set(drag.hit ? [drag.hit] : []);
+            if (drag.choosing) return;
+            clearSketchOverlap();
+            selectSketchDrawing(drag.hit,drag.extend);
+            return;
         } else {
             const box = sketchSelectionMode === "window";
             const end = drag.path.at(-1);
