@@ -2573,7 +2573,7 @@ function startViewer() {
     const sketchOrigin = byId("sketch-origin");
     const drawingSnap = byId("drawing-snap");
     const modifyPreview = byId("sketch-modify-preview");
-    const sketchCutReview = byId("sketch-cut-review");
+    const sketchCutReview = byId("sketch-cut-review"), extendLanding = byId("sketch-extend-landing");
     let sketchCutPlan = null;
     const topologyUndo = [], topologyRedo = [];
     let sketchModify = null, firstCombineProfile = -1;
@@ -3293,6 +3293,7 @@ function startViewer() {
     }
     function setSketchModify(mode) {
         clearSketchCutReview();
+        extendLanding.setAttribute("hidden","");
         const wasRepair = isProfileRepair(sketchModify);
         if (mode && sketchSelectionMode) setSketchSelectionMode(null);
         sketchModify = mode;
@@ -4757,14 +4758,6 @@ function startViewer() {
         return { drawings:regenerateLinkedDrawings(next),relations:[...nextRelations,...additions],
             discarded:discardedDetails.length,discardedDetails };
     }
-    function commitSketchEdits(plans,addRelations,message,keepAll = false) {
-        const next = prepareSketchEdits(plans,addRelations,keepAll ?
-            "The endpoint is constrained. Remove its conflicting dimension or constraint to extend it." : null);
-        commitRelationEdit(drawings,next.drawings,next.relations);
-        const { discarded } = next;
-        status.textContent = message + (discarded ?
-            ` Removed ${discarded} incompatible constraint${discarded === 1 ? "" : "s"}.` : "");
-    }
     function cutSourceEdge(source,edge) {
         return { source,edge,a:source.points[edge],b:source.points[(edge+1)%source.points.length] };
     }
@@ -4803,6 +4796,7 @@ function startViewer() {
         if (!sketchCutPlan) return;
         sketchCutPlan = null;
         sketchCutReview.hidden = true;
+        extendLanding.setAttribute("hidden","");
         modifyPreview.removeAttribute("points");
         editPreview.removeAttribute("points");
     }
@@ -4820,14 +4814,22 @@ function startViewer() {
         commitRelationEdit(drawings,result.drawings,result.relations);
         status.textContent = message+(result.discarded ? ` Removed ${result.discarded} incompatible constraint${result.discarded === 1 ? "" : "s"}.` : "");
     }
-    function applyOrReviewSketchCut(result,message,corner = null) {
-        if (!result.discarded && !corner) { commitSketchCut(result,message); return; }
-        sketchCutPlan = { result,message,corner,base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections };
-        byId("sketch-cut-title").textContent = result.discarded ? "This edit removes the highlighted constraints" :
-            "This edit keeps the existing constraints";
+    function applyOrReviewSketchCut(result,message,{ corner = null,landing = null } = {}) {
+        if (!result.discarded && !corner && !landing) { commitSketchCut(result,message); return; }
+        sketchCutPlan = { result,message,corner,landing,base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections };
+        const title = byId("sketch-cut-title"), apply = byId("sketch-cut-apply"), location = byId("sketch-cut-location");
+        location.hidden = !landing;
+        if (landing) {
+            title.textContent = result.discarded ? "These constraints block the extension" : "Review extension";
+            location.textContent = `Landing point (${landing.map(value => shownLength(value)).join(", ")}) ${units}`;
+            apply.textContent = result.discarded ? "Remove & Extend" : "Apply Extend";
+        } else {
+            title.textContent = result.discarded ? "This edit removes the highlighted constraints" : "This edit keeps the existing constraints";
+            apply.textContent = "Apply Edit";
+        }
         listIncompatibleConstraints(byId("sketch-cut-constraints"),result.discardedDetails);
         sketchCutReview.hidden = false;
-        byId("sketch-cut-apply").disabled = false;
+        apply.disabled = false;
         paintRelationMarkers();
     }
     byId("sketch-cut-cancel").onclick = () => {
@@ -4841,13 +4843,13 @@ function startViewer() {
     }
     byId("sketch-cut-apply").onclick = () => {
         if (!sketchCutPlan?.result) return;
-        const { result,message,corner } = sketchCutPlan;
+        const { result,message,corner,landing } = sketchCutPlan;
         try {
             if (!currentSketchCut(sketchCutPlan))
                 throw new Error("The sketch changed. Pick the cut again.");
             clearSketchCutReview();
             commitSketchCut(result,message);
-            if (corner) setSketchModify(null);
+            if (corner || landing) setSketchModify(null);
         } catch (error) { status.textContent = error.message; }
         plane.focus({ preventScroll:true });
     };
@@ -4862,6 +4864,12 @@ function startViewer() {
             extendCache.set(key,extendSketchEnd(source,vertex,drawings.filter(item => item !== source)));
         const end = extendCache.get(key);
         return { index:hit.index,source,vertex,end };
+    }
+    function paintExtendLanding({ source,vertex,end }) {
+        editPreview.setAttribute("points",svgPoints([source.points[vertex],end]));
+        extendLanding.setAttribute("cx",110+end[0]);
+        extendLanding.setAttribute("cy",110-end[1]);
+        extendLanding.removeAttribute("hidden");
     }
     function sketchCornerAt(event) {
         const matrix = sketchSurface.getScreenCTM();
@@ -4963,7 +4971,7 @@ function startViewer() {
         const plan = planSketchCorner(target);
         const result = preparePartitionRepair(plan.plans,[],[],{ connectCurves:plan.addRelations });
         editPreview.setAttribute("points",svgPoints(plan.preview));
-        applyOrReviewSketchCut(result,sketchModify === "fillet" ? "Rounded the sketch corner." : "Chamfered the sketch corner.",target);
+        applyOrReviewSketchCut(result,sketchModify === "fillet" ? "Rounded the sketch corner." : "Chamfered the sketch corner.",{ corner:target });
     }
     cornerSize.oninput = () => {
         const plan = sketchCutPlan;
@@ -4990,7 +4998,9 @@ function startViewer() {
             const points = source.points.map((point,i) => i === vertex ? end : point);
             const piece = { shape:source.shape,points,pointMap:identitySketchIndices(points.length),
                 edgeMap:identitySketchIndices(points.length-1) };
-            commitSketchEdits([{ index,source,pieces:[piece] }],() => [],"Extended to the nearest intersection.",true);
+            const result = prepareSketchEdits([{ index,source,pieces:[piece] }],() => []);
+            paintExtendLanding(hit);
+            applyOrReviewSketchCut(result,"Extended to the nearest intersection.",{ landing:end });
             return;
         }
         const target = sketchCornerAt(event);
@@ -4999,10 +5009,11 @@ function startViewer() {
     }
     function paintEdgeEditPreview(event) {
         editPreview.removeAttribute("points");
+        extendLanding.setAttribute("hidden","");
         try {
             if (sketchModify === "extend") {
                 const hit = extendEditAt(event);
-                if (hit?.end) editPreview.setAttribute("points",svgPoints([hit.source.points[hit.vertex],hit.end]));
+                if (hit?.end) paintExtendLanding(hit);
             } else {
                 const target = sketchCornerAt(event);
                 if (target) editPreview.setAttribute("points",svgPoints(planSketchCorner(target).preview));
@@ -7528,6 +7539,7 @@ function startViewer() {
         if (!sketchCutPlan) {
             if (sketchModify === "trim") modifyPreview.removeAttribute("points");
             editPreview.removeAttribute("points");
+            extendLanding.setAttribute("hidden","");
         }
         relationHover = null;
         projectionHover = null;
