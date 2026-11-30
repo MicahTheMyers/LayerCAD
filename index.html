@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-76">
+<link rel="stylesheet" href="style.css?v=workspace-77">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -292,6 +292,8 @@
     <label id="sketch-copy-axis">Mirror line <select name="Axis"></select></label>
     <label id="sketch-copy-pattern">Pattern <select name="Type"><option value="Linear">Linear</option><option value="Circular">Circular</option></select></label>
     <label id="sketch-copy-count">Copies (plus original) <input name="Count" maxlength="256" value="2"></label>
+    <label id="sketch-copy-offset" hidden><span>Distance</span><input name="Distance" maxlength="256" placeholder="2 mm"></label>
+    <p id="sketch-offset-direction" hidden></p>
     <div id="sketch-copy-linear">
       <label><span>Step X</span><input name="X" maxlength="256"></label>
       <label><span>Step Y</span><input name="Y" maxlength="256"></label>
@@ -359,6 +361,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-28" defer></script><script src="viewer.js?v=workspace-76" defer></script>
+<script src="sketch.js?v=editor-29" defer></script><script src="viewer.js?v=workspace-77" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
