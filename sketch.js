@@ -1468,7 +1468,7 @@ function sketchTopologyNode(drawing,sample) {
 
 function sketchProfileProblems(drawings,limit = 100) {
     const tolerance = 1e-7, segments = [], ends = [], knots = [];
-    const issues = [], seen = new Set();
+    const issues = [], byLocation = new Map(), curves = new Map();
     for (const [index,drawing] of drawings.entries()) {
         if (drawing.construction || drawing.outline.length < 2) continue;
         const points = drawing.outline.map(({X,Y}) => [X,Y]);
@@ -1485,11 +1485,59 @@ function sketchProfileProblems(drawings,limit = 100) {
             drawing.shape === "Spline" ? drawing.points.filter((_,i) => i%2 === 0) : points;
         knots.push(...positions.map(point => ({ point,index })));
     }
-    function report(kind,points) {
-        const key = kind+":"+points.flat().map(value => Math.round(value*1e5)).join(",");
-        if (issues.length >= limit || seen.has(key)) return;
-        issues.push({ kind,points });
-        seen.add(key);
+    function report(kind,points,pair = [],paths = []) {
+        const key = kind+":"+points.map(point => point.map(value => Math.round(value*1e5)).join(",")).sort().join(":");
+        let entry = byLocation.get(key);
+        if (!entry) {
+            if (issues.length >= limit) return;
+            const issue = { key,kind,points,edges:[] };
+            entry = { issue, seenEdges:new Set() };
+            byLocation.set(key,entry);
+            issues.push(issue);
+        }
+        pair.forEach(({ index,side },i) => {
+            const edge = `${index}:${side}`;
+            if (entry.seenEdges.has(edge)) return;
+            entry.seenEdges.add(edge);
+            entry.issue.edges.push(paths[i]);
+        });
+    }
+    function curveFor({ index }) {
+        if (!curves.has(index)) {
+            const drawing = drawings[index];
+            const curved = ["Arc","Circle","Three-point circle"].includes(drawing.shape) || splineShape(drawing.shape);
+            curves.set(index,curved ? sketchEditCurve(drawing) : null);
+        }
+        return curves.get(index);
+    }
+    function crossingGeometry(pair,hit) {
+        const analytic = pair.map(curveFor);
+        if (!analytic.some(Boolean)) return {
+            point:sketchMix(pair[0].a,pair[0].b,hit[0]), edges:pair.map(({ a,b }) => [a,b])
+        };
+        const evaluators = pair.map(({ a,b },i) => analytic[i] ?? { at:t => sketchMix(a,b,t) });
+        const ranges = pair.map(({ side },i) => analytic[i] ?
+            [analytic[i].station(side,0),analytic[i].station(side,1)] : [0,1]);
+        const exact = refineSketchIntersection(...evaluators,...ranges.map(([lo,hi],i) => (1-hit[i])*lo+hit[i]*hi));
+        if (!exact?.every((t,i) => {
+            const [lo,hi] = ranges[i], margin = analytic[i] ? (hi-lo)/2 : tolerance;
+            return t >= lo-margin && t <= hi+margin && (!analytic[i] || !drawings[pair[i].index].open ||
+                t >= -tolerance && t <= analytic[i].end+tolerance);
+        })) return null;
+        return {
+            point:evaluators[0].at(exact[0]),
+            edges:pair.map(({ a,b,index },i) => {
+                const curve = analytic[i];
+                if (!curve) return [a,b];
+                const [lo,hi] = ranges[i], center = exact[i], span = 4*(hi-lo);
+                const start = drawings[index].open ? Math.max(0,center-span) : center-span;
+                const end = drawings[index].open ? Math.min(curve.end,center+span) : center+span;
+                return Array.from({ length:17 },(_,j) => {
+                    const t = j <= 8 ? start+(center-start)*j/8 : center+(end-center)*(j-8)/8;
+                    return curve.at(drawings[index].open ? t : (t+curve.end)%curve.end);
+                });
+            })
+        };
     }
     const distance = (a,b) => Math.hypot(...sketchDelta(a,b));
     const dangling = ends.filter(end => !knots.some(knot => knot.index !== end.index && distance(knot.point,end.point) <= tolerance) &&
@@ -1527,12 +1575,14 @@ function sketchProfileProblems(drawings,limit = 100) {
             if (neighbors) continue;
             const hit = sketchLineIntersection(a,b,c,d);
             if (!hit?.every(t => t >= -tolerance && t <= 1+tolerance)) continue;
-            const connected = [first,second].every(({ index,side },i) => {
-                if (hit[i] > tolerance && hit[i] < 1-tolerance) return false;
-                const drawing = drawings[index], sample = (side+Number(hit[i] > .5))%drawing.outline.length;
-                return sketchTopologyNode(drawing,sample) !== null;
+            const pair = [first,second], crossing = crossingGeometry(pair,hit);
+            if (!crossing) continue;
+            const connected = pair.every(({ a,b,index,side }) => {
+                const drawing = drawings[index];
+                return [a,b].some((point,i) => distance(point,crossing.point) <= tolerance &&
+                    sketchTopologyNode(drawing,(side+i)%drawing.outline.length) !== null);
             });
-            if (!connected) report(same ? "Self-intersection" : "Crossing",[sketchMix(a,b,hit[0])]);
+            if (!connected) report(same ? "Self-intersection" : "Crossing",[crossing.point],pair,crossing.edges);
         }
     }
     return issues;

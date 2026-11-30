@@ -290,6 +290,7 @@ function startViewer() {
         sketchSurface.setAttribute("transform",
             `matrix(${a} ${b} ${c} ${d} ${x-110*(a+c)} ${y-110*(b+d)})`);
         constraintBadgeProjection = [a,b,c,d,x,y];
+        if (!profileInspectorPanel.hidden) positionProfileMarkers(k);
         positionConstraintBadges();
         paintProjectionTargets(frame,width,height);
     }
@@ -5413,7 +5414,7 @@ function startViewer() {
     let repairFirst = null, repairPlan = null, intersectionDraft = null;
     const profileRepairModes = ["join-endpoints","remove-duplicate","resolve-overlap","split-intersection"];
     const isProfileRepair = mode => profileRepairModes.includes(mode);
-    let profileInspectorFrame = 0;
+    let profileInspectorFrame = 0, focusedProfileIssue = null;
     profileInspectorButton.onclick = () => showProfileInspector(profileInspectorPanel.hidden);
     nestedHolesControl.onchange = () => {
         nestedSketchHoles = nestedHolesControl.checked;
@@ -5426,11 +5427,42 @@ function startViewer() {
         nestedHolesControl.checked = nestedSketchHoles;
         if (active) scheduleProfileInspector();
         else {
+            focusedProfileIssue = null;
             if (isProfileRepair(sketchModify)) setSketchModify(null);
             profileRegions.replaceChildren();
             profileMarkers.replaceChildren();
             profileIssues.replaceChildren();
         }
+    }
+    function positionProfileMarkers(scale) {
+        profileMarkers.style.setProperty("--profile-marker-radius",`${3.5/scale}px`);
+    }
+    function focusProfileIssue(points) {
+        const viewport = canvas.getBoundingClientRect(), panel = profileInspectorPanel.getBoundingClientRect();
+        const width = canvas.clientWidth, height = canvas.clientHeight, padding = 24;
+        if (!width || !height) return;
+        let left = padding, top = padding;
+        const right = width-padding, bottom = height-padding;
+        const panelRight = panel.right-viewport.left+padding;
+        if (right-panelRight > width*.4) left = Math.max(left,panelRight);
+        else top = Math.max(top,panel.bottom-viewport.top+padding);
+        const [x,y] = [0,1].map(axis => {
+            const values = points.map(point => point[axis]);
+            return [Math.min(...values),Math.max(...values)];
+        });
+        const center = [x,y].map(([min,max]) => (min+max)/2);
+        const baseScale = Math.min(width,height)*.88/(2*viewRadius);
+        const scale = Math.min((right-left)*.84/Math.max(8,x[1]-x[0]),(bottom-top)*.84/Math.max(8,y[1]-y[0]));
+        zoom = Math.max(.15,Math.min(20,scale/baseScale));
+        yaw = roll = 0;
+        pitch = Math.PI/2;
+        const frame = sketchFrame();
+        const { origin,rows:[screenRight,screenUp] } = cameraFrame();
+        const dx = (left+right-width)/2, dy = (top+bottom-height)/2;
+        cameraPan = subtract(modelPoint(frame,[...center,0]),origin).map((value,i) =>
+            value+(-dx*screenRight[i]+dy*screenUp[i])/(baseScale*zoom));
+        positionProfileMarkers(baseScale*zoom);
+        redraw();
     }
     function clearProfileRepair() {
         repairFirst = repairPlan = intersectionDraft = null;
@@ -6070,6 +6102,8 @@ function startViewer() {
         const boundaries = [...closed.map(drawing => drawing.outline),...loops.map(loop => loop.points.map(([X,Y]) => ({X,Y})))];
         const regions = nestedSketchHoles ? sketchNestedRegions(boundaries) : boundaries.map(() => ({ Holes:[] }));
         const issues = sketchProfileProblems(raw);
+        if (!issues.some(issue => issue.key === focusedProfileIssue)) focusedProfileIssue = null;
+        const activeIssueButton = profileIssues.contains(document.activeElement) ? document.activeElement.dataset.issue : null;
         const svg = name => document.createElementNS("http://www.w3.org/2000/svg",name);
         const toPath = outline => "M "+svgPoints(outline.map(({X,Y}) => [X,Y]))+" Z";
         profileRegions.replaceChildren(...regions.map((region,i) => {
@@ -6083,19 +6117,29 @@ function startViewer() {
             (issues.length ? ` · ${issues.length}${issues.length === 100 ? "+" : ""} ${issues.length === 1 ? "issue" : "issues"}` : "") +
             (incomplete ? " · Active drawing needs attention" : "");
         const markers = [], rows = [];
-        for (const { kind,points } of issues) {
+        let focusedMarker, restoreFocus;
+        for (const { key,kind,points,edges } of issues) {
             const group = svg("g");
             group.dataset.kind = kind;
-            if (points.length > 1) {
+            const focused = key === focusedProfileIssue;
+            group.classList.toggle("focused",focused);
+            if (focused) focusedMarker = group;
+            for (const edge of focused ? edges : []) {
                 const line = svg("path");
-                line.setAttribute("d","M "+svgPoints(points));
+                line.classList.add("affected-edge");
+                line.setAttribute("d","M "+svgPoints(edge));
                 group.append(line);
+            }
+            if (points.length > 1) {
+                const span = svg("path");
+                span.classList.add("issue-span");
+                span.setAttribute("d","M "+svgPoints(points));
+                group.append(span);
             }
             for (const [x,y] of points) {
                 const marker = svg("circle");
                 marker.setAttribute("cx",110+x);
                 marker.setAttribute("cy",110-y);
-                marker.setAttribute("r",1.65);
                 group.append(marker);
             }
             const label = kind === "Gap" ? points.length === 2 ?
@@ -6104,6 +6148,9 @@ function startViewer() {
             const row = document.createElement("li"), button = document.createElement("button");
             button.textContent = `${label} · ${points[0].map(value => shownLength(value,2)).join(", ")}`;
             button.type = "button";
+            button.dataset.issue = key;
+            button.setAttribute("aria-pressed",focused);
+            if (activeIssueButton === key) restoreFocus = button;
             button.onclick = () => {
                 const matrix = sketchSurface.getScreenCTM();
                 const at = ([x,y]) => {
@@ -6119,21 +6166,18 @@ function startViewer() {
                 } else if (sketchModify === "split-intersection" && ["Crossing","Self-intersection"].includes(kind)) {
                     pickProfileRepair(at(points[0]));
                 }
-                markers.forEach(marker => marker.classList.toggle("focused",marker === group));
-                const location = points.length === 2 ? sketchMix(points[0],points[1],.5) : points[0];
-                const frame = sketchFrame();
-                cameraPan = subtract(modelPoint(frame,[...location,0]),modelPoint(frame,[0,0,0]));
-                yaw = roll = 0;
-                pitch = Math.PI/2;
-                zoom = Math.max(zoom,2.4);
-                redraw();
+                focusedProfileIssue = key;
+                focusProfileIssue(points);
+                scheduleProfileInspector();
             };
             row.append(button);
             rows.push(row);
-            markers.push(group);
+            if (!focused) markers.push(group);
         }
+        if (focusedMarker) markers.push(focusedMarker);
         profileMarkers.replaceChildren(...markers);
         profileIssues.replaceChildren(...rows);
+        restoreFocus?.focus({ preventScroll:true });
     }
     function scheduleConstraintStatus() {
         if (constraintStatusFrame) return;
