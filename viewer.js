@@ -3496,9 +3496,7 @@ function startViewer() {
         if (mode === "break") status.textContent = "Click an edge to split it at that point.";
         if (mode === "offset") status.textContent = "Select an original profile or path to offset.";
         if (mode === "extend") status.textContent = "Click near the end of a line, open polyline, arc, or spline to extend it to the nearest intersection.";
-        if (cornerMode) status.textContent = mode === "fillet" ?
-            "Enter a radius and click a shared corner between lines or arcs." :
-            "Enter a setback and click a corner where two lines, or a line and an arc, meet.";
+        if (cornerMode) status.textContent = `Enter a ${mode === "fillet" ? "radius" : "setback"} and click a shared corner between lines or arcs.`;
         if (mode === "project") status.textContent = "Click an existing edge or hole center to project it. Press Esc to draw.";
         if (mode === "dimension") sketchDimensionHint();
         if (relationButtons[mode]) showRelationHint();
@@ -3583,8 +3581,10 @@ function startViewer() {
                 if (Kind === "Chamfer Setback") {
                     const leg = (ref,drawing) => dimensionEdge(ref,drawing) && Number.isInteger(ref.Point) &&
                         [ref.Edge,(ref.Edge+1)%sketchDimensionVertices(drawing).length].includes(ref.Point);
-                    return b && leg(A,a) && (leg(B,b) || b.shape === "Arc" && [0,1].includes(B.Point) &&
-                        B.Edge === undefined && [1,-1].includes(Sense));
+                    const arcEnd = (ref,drawing) => drawing.shape === "Arc" && [0,1].includes(ref.Point) &&
+                        ref.Edge === undefined;
+                    return b && (leg(A,a) && leg(B,b) || [1,-1].includes(Sense) &&
+                        (leg(A,a) || arcEnd(A,a)) && arcEnd(B,b));
                 }
                 if (Kind === "Angle") return (Sense === 1 || Sense === -1) && b &&
                     dimensionEdge(A,a) && dimensionEdge(B,b);
@@ -4322,12 +4322,15 @@ function startViewer() {
             const legs = sketchChamferLegs(dimensionEntityMap(candidates),A,B);
             const corner = sketchChamferCorner(legs,Sense);
             if (!corner) throw new Error("The chamfer sides must meet at a corner.");
-            const arc = legs[1].drawing;
-            const contacts = arc ? chamferSketchLineArc(corner,legs[0].far,arc,B.Point,Value).controls :
-                sketchCornerPoints(corner,...legs.map(leg => leg.far),Value,false);
+            const [a,b] = legs;
+            const contacts = a.drawing ? chamferSketchArcs({ points:a.drawing.points,vertex:A.Point },
+                { points:b.drawing.points,vertex:B.Point },corner,Value).controls : b.drawing ?
+                chamferSketchLineArc(corner,a.far,b.drawing,B.Point,Value).controls :
+                sketchCornerPoints(corner,a.far,b.far,Value,false);
             const seed = candidates.map(item => {
-                if (arc && item.key === B.Drawing)
-                    return { ...item,points:moveSketchArcEndpoint(item.points,B.Point,contacts[1]) };
+                const arcLeg = legs.findIndex(({ ref,drawing }) => drawing && ref.Drawing === item.key);
+                if (arcLeg >= 0)
+                    return { ...item,points:moveSketchArcEndpoint(item.points,legs[arcLeg].ref.Point,contacts[arcLeg]) };
                 const changes = legs.flatMap(({ ref },i) => ref.Drawing === item.key ? [[ref.Point,contacts[i]]] : []);
                 if (!changes.length) return item;
                 const points = item.points.slice();
@@ -5110,7 +5113,7 @@ function startViewer() {
         const arcs = drawings.flatMap((source,index) => source.open &&
             source.shape === "Arc" && !source.instance ? [{ index,source }] : []);
         const peers = [...sources,...arcs];
-        for (const { index,source } of sketchModify === "fillet" ? peers : sources) {
+        for (const { index,source } of peers) {
             const points = source.points;
             const arc = source.shape === "Arc";
             for (const [vertex,point] of points.entries()) {
@@ -5141,7 +5144,8 @@ function startViewer() {
         const corner = source.points[vertex], bothArcs = source.shape === "Arc";
         const edge = vertex === 0 ? 0 : vertex-1;
         const neighbor = source.points[vertex === 0 ? 1 : vertex-1];
-        const geometry = bothArcs ? filletSketchArcs({ points:source.points,vertex },
+        const arcCorner = rounded ? filletSketchArcs : chamferSketchArcs;
+        const geometry = bothArcs ? arcCorner({ points:source.points,vertex },
             { points:peer.source.points,vertex:peer.vertex },corner,size) : rounded ?
             filletSketchLineArc(corner,neighbor,peer.source,peer.vertex,size) :
             chamferSketchLineArc(corner,neighbor,peer.source,peer.vertex,size);
@@ -5165,7 +5169,10 @@ function startViewer() {
         const trimmedFirst = first.piece, trimmedArc = second.piece;
         const connector = { shape:rounded ? "Arc" : "Line",points:controls };
         const trimmed = [...first.trim.slice(1).reverse(),...second.trim];
-        const note = rounded ? "" : `Line setback ${shownLength(size)} ${units} · Arc length setback ${shownLength(size)} ${units}`;
+        const setback = `${shownLength(size)} ${units}`;
+        const note = rounded ? "" : bothArcs ?
+            `First arc length setback ${setback} · Second arc length setback ${setback}` :
+            `Line setback ${setback} · Arc length setback ${setback}`;
         return { preview:rounded ? shapeProfile("Arc",controls) : controls,trimmed,note,plans:[
             { index,source,pieces:[trimmedFirst,connector] },
             { index:peer.index,source:peer.source,pieces:[trimmedArc] }
@@ -5297,6 +5304,7 @@ function startViewer() {
         catch (error) {
             plan.result = null;
             byId("sketch-cut-title").textContent = error.message;
+            byId("sketch-cut-location").hidden = true;
             listIncompatibleConstraints(byId("sketch-cut-constraints"),[]);
             byId("sketch-cut-apply").disabled = true;
             editPreview.removeAttribute("points");
@@ -5320,8 +5328,7 @@ function startViewer() {
         }
         const target = sketchCornerAt(event);
         if (!target) {
-            status.textContent = sketchModify === "fillet" ? "Pick a shared corner between lines or arcs." :
-                "Pick a corner where two lines, or a line and an arc, meet.";
+            status.textContent = "Pick a shared corner between lines or arcs.";
             return;
         }
         reviewSketchCorner(target);
