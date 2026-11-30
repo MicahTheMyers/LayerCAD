@@ -684,8 +684,16 @@ function startViewer() {
                 parts = applyHistoryFeature(parts,step,moves,parameterReplay);
                 parts = preservePositionalOutputs(before,parts,step,parameterReplay);
             }
-            catch (error) { throw new Error(`Step ${index+1} (${step.Label}) failed. ${error.message}`); }
-            trace?.set(step,{ before,after:parts });
+            catch (error) {
+                const message = `Step ${index+1} (${step.Label}) failed. ${error.message}`;
+                if (error instanceof MissingSketchReference) {
+                    error.message = message;
+                    error.step = step;
+                    throw error;
+                }
+                throw new Error(message);
+            }
+            trace?.set(step.Id,{ step,before,after:parts });
         }
         if (parameterReplay) parameterReplay.history = { ...history,Base:base,
             Steps:history.Steps.map(step => parameterReplay.steps.get(step) ?? step) };
@@ -709,15 +717,59 @@ function startViewer() {
     const regionOutputToken = (part,index) => JSON.stringify([
         part.WebFeatureId,sketchProfileIdentity(part,index) ?? "index:"+index
     ]);
+    class MissingSketchReference extends Error {
+        constructor(message,choices,replace) {
+            super(message);
+            this.choices = choices;
+            this.replace = replace;
+        }
+    }
+    function referenceRegionChoices(sketch,excluded = []) {
+        return sketchRegionIndices(sketch).flatMap(index => excluded.includes(index) ? [] : [{
+            index,label:`${sketch.Name} · Profile ${index+1}`,closed:true,
+            paths:sketchRings(sketch,index)
+        }]);
+    }
+    function missingExtrusionProfile(slot,sketch,choices,loop) {
+        const message = loop ? "The loop used by this extrusion no longer closes." :
+            "A profile used by this extrusion was removed or became a hole.";
+        return new MissingSketchReference(message,choices,
+            (record,choice,baseline) => {
+                const Profile = choice.index;
+                const Sources = record.Args.Sources.map((input,i) => i === slot ?
+                    { ...input,Profile,ProfileKey:sketchProfileIdentity(sketch,Profile) } : input);
+                const RegionOutputs = { ...record.Args.RegionOutputs };
+                if (record.Args.Operation === "add" && !record.Args.Body && baseline) {
+                    const source = baseline.step.Args.Sources[slot];
+                    const previous = baseline.before.find(item => item.WebFeatureId === source.Sketch);
+                    const index = locateSketchProfile(previous,source.ProfileKey,source.Profile);
+                    const existing = new Set(baseline.before.map(item => item.WebFeatureId));
+                    const body = baseline.after.find(item => !existing.has(item.WebFeatureId) &&
+                        item.SketchId === previous?.SketchId && item.SketchProfileIndex === index);
+                    if (body) {
+                        for (const token of Object.keys(RegionOutputs)) {
+                            if (RegionOutputs[token] === body.WebFeatureId) delete RegionOutputs[token];
+                        }
+                        RegionOutputs[regionOutputToken(sketch,Profile)] = body.WebFeatureId;
+                    }
+                }
+                return { ...record,Args:{ ...record.Args,Sources,RegionOutputs } };
+            });
+    }
     function extrusionReplayPlan(step,parts,replay) {
-        const args = step.Args, baseline = replay?.baseline?.get(step);
-        const sources = args.Sources.map(record => {
+        const args = step.Args, baseline = replay?.baseline?.get(step.Id);
+        const sources = args.Sources.map((record,slot) => {
             if (record.Target || record.Profile < 0) return record;
             const sketch = parts[featureIndex(parts,record.Sketch)];
             const before = baseline?.before.find(item => item.WebFeatureId === record.Sketch);
             const ProfileKey = record.ProfileKey ?? sketchProfileIdentity(before,record.Profile);
             const Profile = locateSketchProfile(sketch,ProfileKey,record.Profile);
-            if (!isSketchRegion(sketch,Profile)) throw new Error("A profile used by this extrusion was removed or became a hole.");
+            if (!isSketchRegion(sketch,Profile)) {
+                const excluded = args.Sources.flatMap((other,i) => i !== slot && other.Sketch === record.Sketch ?
+                    [locateSketchProfile(sketch,other.ProfileKey,other.Profile)] : []);
+                throw missingExtrusionProfile(slot,sketch,referenceRegionChoices(sketch,excluded),
+                    ProfileKey?.startsWith("loop:"));
+            }
             return { ...record,Profile,ProfileKey };
         });
         const enabled = args.StableRegions || baseline || args.RegionOutputs;
@@ -733,7 +785,12 @@ function startViewer() {
                 const indices = record.Profile < 0 ? sketchRegionIndices(sketch) : [index];
                 return indices.map(i => regionOutputToken(sketch,i));
             });
-            if (tokens.length === oldBodies.length) tokens.forEach((token,i) => { RegionOutputs[token] = oldBodies[i].WebFeatureId; });
+            if (tokens.length === oldBodies.length) {
+                const remapped = new Set(Object.values(RegionOutputs));
+                tokens.forEach((token,i) => {
+                    if (!remapped.has(oldBodies[i].WebFeatureId)) RegionOutputs[token] = oldBodies[i].WebFeatureId;
+                });
+            }
         }
         if (baseline) replay.steps.set(step,{ ...step,Args:{ ...args,Sources:sources,RegionOutputs } });
         return { sources,tag(result,offset,source) {
@@ -753,7 +810,7 @@ function startViewer() {
             const existing = new Set(before.map(item => item.WebFeatureId));
             return after.filter(item => !existing.has(item.WebFeatureId));
         };
-        const baseline = replay?.baseline?.get(step);
+        const baseline = replay?.baseline?.get(step.Id);
         const ids = step.Args.OutputIds ?? (baseline && added(baseline.before,baseline.after).map(item => item.WebFeatureId));
         if (!ids) return after;
         const outputs = added(before,after);
@@ -801,7 +858,7 @@ function startViewer() {
                 const [x,y,z] = subtract(worldPoint(face.Point),worldPoint(anchor.Point));
                 sketch = { ...sketch,X:sketch.X+x,Y:sketch.Y+y,Z:sketch.Z+z };
             }
-            const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values);
+            const rebuilt = rebuildLinkedSketchGeometry(sketch,parts,moves,parameterReplay?.values,true);
             if (parameterReplay && (rebuilt.SketchRelations !== args.Part.SketchRelations ||
                 updatedSketchPatterns(args.Part,parameterReplay.values).length)) {
                 const { X,Y,Z } = args.Part;
@@ -1105,21 +1162,93 @@ function startViewer() {
                 const operation = inputs.find(input => input.name === "Operation")?.selectedOptions[0];
                 const label = operation ? step.Label.split(" · ")[0] + " · " + operation.textContent : step.Label;
                 const steps = history.Steps.map((item,i) => i === index ? { ...item,Label:label,Args:args } : item);
-                const parts = replayFeatureHistory({ ...history,Steps:steps });
-                const selectedId = project.Parts[selected]?.WebFeatureId;
-                const nextSelection = parts.findIndex(part => part.WebFeatureId === selectedId);
-                const minimumVersion = step.Type === "thread" && args.Chamfer > 0 ? 23 : before.Version;
-                if (!changeParts(parts,nextSelection,minimumVersion,before.Bed,{ ...history,Steps:steps })) {
-                    errorText.textContent = status.textContent;
-                    return;
-                }
-                dialog.close();
-                status.textContent = `Rebuilt ${steps.length-index} features.`;
+                rebuildWithReferenceRepair({ ...history,Steps:steps },draft => replayFeatureHistory(draft),(parts,draft) => {
+                    const selectedId = project.Parts[selected]?.WebFeatureId;
+                    const nextSelection = parts.findIndex(part => part.WebFeatureId === selectedId);
+                    const minimumVersion = step.Type === "thread" && args.Chamfer > 0 ? 23 : before.Version;
+                    if (!changeParts(parts,nextSelection,minimumVersion,before.Bed,draft)) {
+                        errorText.textContent = status.textContent;
+                        return;
+                    }
+                    dialog.close();
+                    status.textContent = `Rebuilt ${steps.length-index} features.`;
+                });
             } catch (error) { errorText.textContent = error.message; }
         };
         dialog.showModal();
     }
     byId("history-cancel").onclick = () => byId("history-dialog").close();
+    const referenceDialog = byId("reference-repair-dialog"), referenceChoice = byId("reference-repair-choice");
+    const referencePreview = byId("reference-repair-preview"), referenceError = byId("reference-repair-error");
+    const referenceForm = byId("reference-repair-form");
+    byId("reference-repair-cancel").onclick = () => referenceDialog.close();
+    referenceDialog.onclose = () => { referenceForm.onsubmit = null; };
+    function showReferenceChoices(error,choose) {
+        byId("reference-repair-message").textContent = error.message;
+        referenceError.textContent = "";
+        referenceChoice.replaceChildren(new Option("Choose a replacement",""),...error.choices.map(({ label },i) =>
+            new Option(label,String(i))));
+        const points = error.choices.flatMap(choice => choice.paths.flat());
+        const xs = points.map(([x]) => x), ys = points.map(([,y]) => y);
+        const left = Math.min(...xs), right = Math.max(...xs), bottom = Math.min(...ys), top = Math.max(...ys);
+        const scale = Math.min(234/Math.max(right-left,1),134/Math.max(top-bottom,1));
+        const at = ([x,y]) => [130+(x-(left+right)/2)*scale,80-(y-(top+bottom)/2)*scale].join(",");
+        referencePreview.replaceChildren(...error.choices.map(({ paths,closed },i) => {
+            const graphic = document.createElementNS("http://www.w3.org/2000/svg","path");
+            graphic.classList.toggle("closed",!!closed);
+            graphic.setAttribute("fill-rule","evenodd");
+            graphic.setAttribute("d",paths.map(path => path.length === 1 ?
+                `M${at(path[0])}m-3,0a3,3 0 1,0 6,0a3,3 0 1,0 -6,0` :
+                "M"+path.map(at).join("L")+(closed ? "Z" : "")).join(" "));
+            graphic.onclick = () => {
+                referenceChoice.value = String(i);
+                referenceChoice.dispatchEvent(new Event("change"));
+            };
+            return graphic;
+        }));
+        referenceChoice.onchange = () => {
+            [...referencePreview.children].forEach((path,i) => path.classList.toggle("candidate",referenceChoice.value === String(i)));
+            referenceError.textContent = "";
+        };
+        referenceForm.onsubmit = event => {
+            event.preventDefault();
+            if (referenceChoice.value) choose(error.choices[Number(referenceChoice.value)]);
+        };
+        if (!referenceDialog.open) referenceDialog.showModal();
+        referenceChoice.focus();
+    }
+    function rebuildWithReferenceRepair(history,run,complete,baselineHistory = project.FeatureHistory) {
+        const original = project;
+        let baseline;
+        function attempt(draft) {
+            let result;
+            try { result = run(draft); }
+            catch (error) {
+                if (!(error instanceof MissingSketchReference) || !error.step || !error.choices.length) throw error;
+                showReferenceChoices(error,choice => {
+                    referenceError.textContent = "";
+                    try {
+                        if (project !== original) throw new Error("The project changed. Reopen the edit to try again.");
+                        if (!baseline) {
+                            const trace = new Map();
+                            if (baselineHistory) {
+                                try { replayFeatureHistory(baselineHistory,null,trace); }
+                                catch (error) { if (!(error instanceof MissingSketchReference)) throw error; }
+                            }
+                            baseline = trace;
+                        }
+                        const steps = draft.Steps.map(step => step.Id === error.step.Id ?
+                            error.replace(step,choice,baseline.get(step.Id)) : step);
+                        attempt({ ...draft,Steps:steps });
+                    } catch (failure) { referenceError.textContent = failure.message; }
+                });
+                return;
+            }
+            if (referenceDialog.open) referenceDialog.close();
+            complete(result,draft);
+        }
+        attempt(history);
+    }
     function stepHistory(from, to) {
         if (!from.length) return;
         const current = project;
@@ -1161,8 +1290,16 @@ function startViewer() {
         let index = ref.Index;
         if (ref.Key) index = part.SketchControls?.findIndex(item => item?.Key === ref.Key) ?? -1;
         else if (ref.Loop) index = part.LoopProfiles?.find(item => JSON.stringify(item.Signature) === JSON.stringify(ref.Loop))?.Profile ?? -1;
-        const outline = rail ? part.OpenPaths?.[index-closed.length] : closed[index];
-        if (!outline) throw new Error(rail ? "The selected sweep path is missing or closed." : "The selected sweep profile is missing.");
+        const outline = rail ? part.OpenPaths?.[index-closed.length] : isSketchRegion(part,index) ? closed[index] : null;
+        if (!outline) {
+            const field = rail ? "Rail" : "Profile";
+            const choices = rail ? (part.OpenPaths ?? []).map((path,i) => ({ index:closed.length+i,
+                label:`${part.Name} · Path ${i+1}`,paths:[path.map(({X,Y}) => [X,Y])] })) : referenceRegionChoices(part);
+            throw new MissingSketchReference(rail ? "The selected sweep path is missing or closed." :
+                "The selected sweep profile is missing.",choices,(step,choice) => ({ ...step,
+                Args:{ ...step.Args,[field]:sweepSketchReference(part,choice.index) }
+            }));
+        }
         return { ...part,Profile:rail ? null : outline,AdditionalProfiles:null,OpenPaths:rail ? [outline] : null,
             Constraints:null,Dimensions:null };
     }
@@ -2523,21 +2660,39 @@ function startViewer() {
         sourceProjectionCache.set(part,candidates);
         return candidates;
     }
-    function projectionWorld(parts,ref) {
+    function projectionWorld(parts,ref,projectPoint,recoverable) {
         const part = parts[featureIndex(parts,ref.Target)], locator = ref.Locator;
         const key = JSON.stringify(locator);
-        const feature = projectionCandidates(part).find(item => item.locator.Type === locator.Type &&
+        const candidates = projectionCandidates(part);
+        const feature = candidates.find(item => item.locator.Type === locator.Type &&
             (locator.Local ? item.locator.Local?.every((point,i) => Math.hypot(...subtract(point,locator.Local[i])) < 1e-5) :
                 JSON.stringify(item.locator) === key));
-        if (!feature) throw new Error(`A projected reference on ${part.Name} is missing. Restore the source or remove the projection.`);
+        if (!feature) {
+            const message = `A projected reference on ${part.Name} is missing. Restore the source or replace the projection.`;
+            if (!recoverable || !ref.Points?.length) throw new Error(message);
+            const [x,y] = ref.Points[0];
+            const choices = candidates.flatMap(({ locator,world }) => {
+                if (world.length !== ref.Points.length) return [];
+                const points = world.map(projectPoint), [a,b] = points;
+                if (b && Math.hypot(...subtract(a,b)) < 1e-7) return [];
+                return [{ locator,paths:[points],distance:Math.min(...points.map(([u,v]) => Math.hypot(u-x,v-y))) }];
+            }).sort((a,b) => a.distance-b.distance).slice(0,64).map((choice,i) => ({
+                ...choice,label:`${projectionLabel({ Locator:choice.locator })} ${i+1} · ${choice.paths[0]
+                    .map(point => point.map(value => shownLength(value)).join(", ")).join(" to ")} ${units}`
+            }));
+            throw new MissingSketchReference(message,choices,(step,choice) => ({ ...step,
+                Args:{ ...step.Args,Part:{ ...step.Args.Part,SketchProjections:step.Args.Part.SketchProjections.map(item =>
+                    item.Id === ref.Id ? { ...item,Locator:choice.locator } : item) } }
+            }));
+        }
         return feature.world;
     }
-    function projectReferences(refs,parts,frame,moves) {
+    function projectReferences(refs,parts,frame,moves,recoverable) {
         const sketchMove = moves?.get(frame.WebFeatureId) ?? [0,0,0];
         return refs.map(ref => {
             const bodyMove = moves?.get(ref.Target) ?? [0,0,0];
-            const points = projectionWorld(parts,ref).map(point => projectionLocal(frame,
-                point.map((value,i) => value+bodyMove[i]-sketchMove[i])));
+            const projectPoint = point => projectionLocal(frame,point.map((value,i) => value+bodyMove[i]-sketchMove[i]));
+            const points = projectionWorld(parts,ref,projectPoint,recoverable).map(projectPoint);
             return { ...ref,Points:points };
         });
     }
@@ -6141,8 +6296,8 @@ function startViewer() {
             parameterSketchSources(project).some(part => renamePart(part) !== part)) replayFeatureHistory(history,null,trace);
         const Steps = history.Steps.map(step => {
             if (step.Type === "sketch") return { ...step,Args:{ ...step.Args,Part:renamePart(step.Args.Part) } };
-            if (step.Type === "capture" && trace.has(step)) return { ...step,
-                Input:featureFingerprint(trace.get(step).before.map(renamePart)),Changes:step.Changes.map(renamePart) };
+            if (step.Type === "capture" && trace.has(step.Id)) return { ...step,
+                Input:featureFingerprint(trace.get(step.Id).before.map(renamePart)),Changes:step.Changes.map(renamePart) };
             return step;
         });
         return { ...project,Parts,FeatureHistory:{ ...history,Base:history.Base.map(renamePart),Steps } };
@@ -6211,7 +6366,7 @@ function startViewer() {
         return kind === "length" ? shownLength(value)+" "+units :
             Number(value.toPrecision(9))+(kind === "angle" ? "°" : "");
     }
-    function previewParameterChanges(records,values,snapshot) {
+    function previewParameterChanges(records,values,snapshot,originalHistory) {
         const { Parts,FeatureHistory:priorHistory } = snapshot;
         let changed = false, patternTopology = false;
         for (const part of parameterSketchSources(snapshot)) {
@@ -6225,7 +6380,7 @@ function startViewer() {
             return { records,parts,history:{ Schema:1,Base:parts,Steps:[] },rebuilt:true };
         }
         const baseline = patternTopology ? new Map() : null;
-        if (baseline) replayFeatureHistory(priorHistory,null,baseline);
+        if (baseline) replayFeatureHistory(originalHistory,null,baseline);
         const replay = { values,steps:new Map(),baseline };
         const parts = replayFeatureHistory(priorHistory,replay);
         return { records,parts,history:replay.history,rebuilt:true };
@@ -6258,66 +6413,70 @@ function startViewer() {
             }
             const values = evaluateSketchParameters(records);
             rows.forEach((row,i) => { row.querySelector("output").textContent = formatParameter(values.get(records[i].Name)); });
-            const preview = previewParameterChanges(records,values,snapshot);
-            const before = new Map(snapshot.Parts.map(part => [part.WebFeatureId,part]));
-            const changes = [...renames].map(([original,name]) => `Rename ${original} → ${name}. Update references in saved formulas.`);
-            records.forEach((item,i) => {
-                if (item.Formula !== draft[i].Formula) changes.push(`${item.Name} · ${draft[i].Formula} → ${item.Formula}`);
-            });
-            let dimensions = 0, bodies = 0, patterns = 0, sketches = 0;
-            for (const part of preview.parts) {
-                const prior = before.get(part.WebFeatureId);
-                if (part === prior) continue;
-                if (part.Kind === "Sketch") {
-                    const outlines = sketch => [sketch?.Profile,sketch?.AdditionalProfiles,sketch?.OpenPaths,
-                        sketch?.ConstructionGeometry?.map(guide => guide.Outline)];
-                    if (JSON.stringify(outlines(prior)) !== JSON.stringify(outlines(part))) {
-                        sketches++;
-                        changes.push(part.Name+" · Sketch geometry updated");
-                    }
-                    part.SketchRelations?.forEach((item,i) => {
-                        const original = prior?.SketchRelations?.[i];
-                        if (item.Formula && original && Math.abs(item.Value-original.Value) > 1e-9) {
-                            dimensions++;
-                            changes.push(`${part.Name} · ${item.Kind} · ${dimensionCaption(original)} → ${dimensionCaption(item)}`);
-                        }
-                    });
-                    const previousPatterns = prior ? savedSketchPatterns(prior) : new Map();
-                    for (const [group,{ rule,copies }] of savedSketchPatterns(part)) {
-                        const original = previousPatterns.get(group)?.copies ?? [];
-                        const { added,removed,moved } = sketchCopyDifference(original,copies);
-                        if (!added.length && !removed.length && !moved.length) continue;
-                        patterns++;
-                        changes.push(`${part.Name} · ${linkedCopyName(rule.Type)} · ${original.length} → ${copies.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`);
-                    }
-                } else if (!prior || featureFingerprint([part]) !== featureFingerprint([prior])) {
-                    bodies++;
-                    changes.push(`${part.Name} · ${prior ? "Rebuilt" : "Added"}`);
-                }
-            }
-            const remaining = new Set(preview.parts.map(part => part.WebFeatureId));
-            for (const part of project.Parts) if (part.Kind !== "Sketch" && !remaining.has(part.WebFeatureId)) {
-                bodies++;
-                changes.push(`${part.Name} · Removed by rebuild`);
-            }
-            parametersChanges.replaceChildren(...changes.slice(0,100).map(change => {
-                const item = document.createElement("li");
-                item.textContent = change;
-                return item;
-            }));
-            parametersChanges.hidden = !changes.length;
-            const sketchSummary = sketches ? ` · ${sketches} ${sketches === 1 ? "sketch" : "sketches"}` : "";
-            const patternSummary = patterns ? ` · ${patterns} ${patterns === 1 ? "pattern" : "patterns"}` : "";
-            parametersSummary.textContent = dimensions || bodies || patterns || sketches ?
-                `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${sketchSummary}${patternSummary}.` :
-                renames.size ? "No geometry changes. Formula references will update." : "No geometry changes.";
-            parameterPreview = { ...preview,project };
-            parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !preview.rebuilt && !renames.size;
+            rebuildWithReferenceRepair(snapshot.FeatureHistory,history => previewParameterChanges(records,values,
+                { ...snapshot,FeatureHistory:history },snapshot.FeatureHistory),
+                preview => showParameterChangePreview(records,draft,renames,snapshot,preview),snapshot.FeatureHistory);
         } catch (error) {
             parametersError.textContent = error.message;
             parametersError.hidden = false;
         }
     };
+    function showParameterChangePreview(records,draft,renames,snapshot,preview) {
+        const before = new Map(snapshot.Parts.map(part => [part.WebFeatureId,part]));
+        const changes = [...renames].map(([original,name]) => `Rename ${original} → ${name}. Update references in saved formulas.`);
+        records.forEach((item,i) => {
+            if (item.Formula !== draft[i].Formula) changes.push(`${item.Name} · ${draft[i].Formula} → ${item.Formula}`);
+        });
+        let dimensions = 0, bodies = 0, patterns = 0, sketches = 0;
+        for (const part of preview.parts) {
+            const prior = before.get(part.WebFeatureId);
+            if (part === prior) continue;
+            if (part.Kind === "Sketch") {
+                const outlines = sketch => [sketch?.Profile,sketch?.AdditionalProfiles,sketch?.OpenPaths,
+                    sketch?.ConstructionGeometry?.map(guide => guide.Outline)];
+                if (JSON.stringify(outlines(prior)) !== JSON.stringify(outlines(part))) {
+                    sketches++;
+                    changes.push(part.Name+" · Sketch geometry updated");
+                }
+                part.SketchRelations?.forEach((item,i) => {
+                    const original = prior?.SketchRelations?.[i];
+                    if (item.Formula && original && Math.abs(item.Value-original.Value) > 1e-9) {
+                        dimensions++;
+                        changes.push(`${part.Name} · ${item.Kind} · ${dimensionCaption(original)} → ${dimensionCaption(item)}`);
+                    }
+                });
+                const previousPatterns = prior ? savedSketchPatterns(prior) : new Map();
+                for (const [group,{ rule,copies }] of savedSketchPatterns(part)) {
+                    const original = previousPatterns.get(group)?.copies ?? [];
+                    const { added,removed,moved } = sketchCopyDifference(original,copies);
+                    if (!added.length && !removed.length && !moved.length) continue;
+                    patterns++;
+                    changes.push(`${part.Name} · ${linkedCopyName(rule.Type)} · ${original.length} → ${copies.length} copies · ${added.length} added · ${moved.length} changed · ${removed.length} removed`);
+                }
+            } else if (!prior || featureFingerprint([part]) !== featureFingerprint([prior])) {
+                bodies++;
+                changes.push(`${part.Name} · ${prior ? "Rebuilt" : "Added"}`);
+            }
+        }
+        const remaining = new Set(preview.parts.map(part => part.WebFeatureId));
+        for (const part of project.Parts) if (part.Kind !== "Sketch" && !remaining.has(part.WebFeatureId)) {
+            bodies++;
+            changes.push(`${part.Name} · Removed by rebuild`);
+        }
+        parametersChanges.replaceChildren(...changes.slice(0,100).map(change => {
+            const item = document.createElement("li");
+            item.textContent = change;
+            return item;
+        }));
+        parametersChanges.hidden = !changes.length;
+        const sketchSummary = sketches ? ` · ${sketches} ${sketches === 1 ? "sketch" : "sketches"}` : "";
+        const patternSummary = patterns ? ` · ${patterns} ${patterns === 1 ? "pattern" : "patterns"}` : "";
+        parametersSummary.textContent = dimensions || bodies || patterns || sketches ?
+            `${dimensions} ${dimensions === 1 ? "dimension" : "dimensions"} and ${bodies} ${bodies === 1 ? "body" : "bodies"} will update${sketchSummary}${patternSummary}.` :
+            renames.size ? "No geometry changes. Formula references will update." : "No geometry changes.";
+        parameterPreview = { ...preview,project };
+        parametersApply.disabled = JSON.stringify(records) === JSON.stringify(project.Parameters ?? []) && !preview.rebuilt && !renames.size;
+    }
     parametersApply.onclick = () => {
         if (!parameterPreview || parameterPreview.project !== project) { invalidateParameterPreview(); return; }
         const { records,parts,history,rebuilt } = parameterPreview, target = project.Parts[selected]?.WebFeatureId;
@@ -6330,7 +6489,7 @@ function startViewer() {
         parametersDialog.close();
         status.textContent = rebuilt ? "Project parameters saved and dependent geometry rebuilt." : "Project parameters saved.";
     };
-    function rebuildLinkedSketchGeometry(part,upstream,moves,values) {
+    function rebuildLinkedSketchGeometry(part,upstream,moves,values,recoverable = false) {
         const hasCopies = part.SketchControls?.some(controls => controls?.Instance) ||
             part.LoopSources?.some(source => source.Controls?.Instance) ||
             part.ConstructionGeometry?.some(guide => guide.Controls?.Instance);
@@ -6339,7 +6498,7 @@ function startViewer() {
         const patterns = updatedSketchPatterns(part,values);
         if (!part.SketchProjections?.length && !hasCopies && !dimensionChanged && !patterns.length) return part;
         const SketchProjections = part.SketchProjections?.length &&
-            projectReferences(part.SketchProjections,upstream,part,moves);
+            projectReferences(part.SketchProjections,upstream,part,moves,recoverable);
         const { entries } = restoreSketchEntries(part);
         const items = entries.map(entry => entry.drawing);
         const explicit = readSketchRelations(SketchRelations,items);
@@ -7270,19 +7429,19 @@ function startViewer() {
                         }
                         const profile = closed.findIndex(drawing => drawing.originalProfile === source.Profile);
                         if (profile < 0) {
-                            if (previous.LoopProfiles?.some(loop => loop.Profile === source.Profile))
-                                throw new Error(`The loop used by ${step.Label} no longer closes.`);
-                            throw new Error(`The profile used by ${step.Label} was removed.`);
+                            return { ...source,ProfileKey:source.ProfileKey ?? sketchProfileIdentity(previous,source.Profile) ??
+                                "removed:"+source.Profile };
                         }
                         return { ...source,Profile:profile,ProfileKey:sketchProfileIdentity(list[index],profile) };
                     }) } };
                 });
                 history = { ...history,Steps:steps };
-                const rebuilt = replayFeatureHistory(history);
-                if (!changeParts(rebuilt,rebuilt.findIndex(part => part.WebFeatureId === previous.WebFeatureId),
-                    version,project.Bed,history)) return;
-                showSketch(false);
-                status.textContent = "Sketch saved and later features rebuilt.";
+                rebuildWithReferenceRepair(history,draft => replayFeatureHistory(draft),(rebuilt,draft) => {
+                    if (!changeParts(rebuilt,rebuilt.findIndex(part => part.WebFeatureId === previous.WebFeatureId),
+                        version,project.Bed,draft)) return;
+                    showSketch(false);
+                    status.textContent = "Sketch saved and later features rebuilt.";
+                });
                 return;
             }
             const parts = extrude ? extrudeSketch(list, index, height, operation, bodyIndex) : list;
