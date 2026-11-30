@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-73">
+<link rel="stylesheet" href="style.css?v=workspace-74">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -191,6 +191,7 @@
       <g id="sketch-relation-markers" aria-hidden="true"/>
       <circle id="drawing-snap" r="2.5" hidden aria-hidden="true"/>
       </g>
+      <g id="sketch-constraint-badges" aria-label="Geometric constraints"></g>
     </svg>
     <div id="sketch-mobility-key"><span>Movable</span><span>Fixed</span></div>
     <aside id="sketch-profile-panel" aria-label="Sketch Profile Inspector" hidden>
@@ -220,7 +221,17 @@
   </div>
   <input id="inline-dimension" type="number" step="any" min="0.01" aria-label="Sketch dimension in millimeters" hidden>
   </div>
-  <aside id="vertices-panel" hidden><h2>Vertices</h2><output id="sketch-constraint-status" aria-live="polite"></output><details><summary>Reference image</summary><div class="tool-popover">
+  <aside id="vertices-panel" hidden><h2>Vertices</h2><output id="sketch-constraint-status" aria-live="polite"></output>
+    <section id="sketch-constraint-selection" aria-label="Selected constraint" hidden>
+      <strong id="sketch-selected-constraint-name"></strong>
+      <p id="sketch-selected-constraint-geometry"></p>
+      <div>
+        <button id="sketch-constraint-edit" type="button">Edit</button>
+        <button id="sketch-constraint-toggle" type="button">Disable</button>
+        <button id="sketch-constraint-remove" type="button">Remove</button>
+      </div>
+    </section>
+    <details><summary>Reference image</summary><div class="tool-popover">
       <label class="open">Choose image<input id="reference-file" type="file" accept="image/png,image/jpeg"></label>
       <button id="reference-settings" type="button" disabled>Image settings</button>
       <button id="reference-calibrate" type="button" disabled>Calibrate image</button>
@@ -344,6 +355,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-25" defer></script><script src="viewer.js?v=workspace-73" defer></script>
+<script src="sketch.js?v=editor-26" defer></script><script src="viewer.js?v=workspace-74" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
