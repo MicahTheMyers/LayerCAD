@@ -3405,6 +3405,11 @@ function startViewer() {
                     !Reference && axis < 0 && Kind !== "Angle" && Value === 0) return false;
                 if (Kind === "Length") return dimensionEdge(A,a);
                 if (Kind === "Radius" || Kind === "Diameter") return isSketchCurve(a);
+                if (Kind === "Chamfer Setback") {
+                    const leg = (ref,drawing) => dimensionEdge(ref,drawing) && Number.isInteger(ref.Point) &&
+                        [ref.Edge,(ref.Edge+1)%sketchDimensionVertices(drawing).length].includes(ref.Point);
+                    return b && leg(A,a) && leg(B,b);
+                }
                 if (Kind === "Angle") return (Sense === 1 || Sense === -1) && b &&
                     dimensionEdge(A,a) && dimensionEdge(B,b);
                 return b && (axis < 0 || Sense === 1 || Sense === -1) && dimensionPoint(A,a) && dimensionPoint(B,b);
@@ -3903,7 +3908,7 @@ function startViewer() {
         if (inspectedRelation && relations.includes(inspectedRelation)) {
             for (const ref of sketchRelationReferences(inspectedRelation)) markers.push([ref,"inspected"]);
         }
-        for (const item of sketchCutPlan?.result.discardedDetails ?? repairPlan?.result.discardedDetails ?? []) {
+        for (const item of sketchCutPlan?.result?.discardedDetails ?? repairPlan?.result.discardedDetails ?? []) {
             for (const ref of item.relation ? sketchRelationReferences(item.relation) : [conflictReference(item)])
                 markers.push([ref,"cut-incompatible"]);
         }
@@ -4107,6 +4112,20 @@ function startViewer() {
         const resolve = (items,pin) => resolveRelations(items,relations,pin,refs);
         const { Kind,A,B,Value,Sense } = relation;
         const moving = candidates.find(item => item.key === (B ?? A).Drawing);
+        if (Kind === "Chamfer Setback") {
+            const legs = sketchChamferLegs(dimensionEntityMap(candidates),A,B);
+            const corner = sketchChamferCorner(legs);
+            if (!corner) throw new Error("The chamfer sides must meet at a corner.");
+            const contacts = sketchCornerPoints(corner,...legs.map(leg => leg.far),Value,false);
+            const seed = candidates.map(item => {
+                const changes = legs.flatMap(({ ref },i) => ref.Drawing === item.key ? [[ref.Point,contacts[i]]] : []);
+                if (!changes.length) return item;
+                const points = item.points.slice();
+                for (const [index,point] of changes) points[index] = point;
+                return { ...item,points };
+            });
+            return resolve(seed);
+        }
         if (moving.shape === "Arc" && ["Radius","Diameter"].includes(Kind)) {
             const seed = resizeTangentFillet(candidates,moving,Kind === "Diameter" ? Value/2 : Value,existing);
             if (seed) {
@@ -4801,12 +4820,14 @@ function startViewer() {
         commitRelationEdit(drawings,result.drawings,result.relations);
         status.textContent = message+(result.discarded ? ` Removed ${result.discarded} incompatible constraint${result.discarded === 1 ? "" : "s"}.` : "");
     }
-    function applyOrReviewSketchCut(result,message) {
-        if (!result.discarded) { commitSketchCut(result,message); return; }
-        sketchCutPlan = { result,message,base:drawings.slice(),baseRelations:relations };
-        byId("sketch-cut-title").textContent = "This edit removes the highlighted constraints";
+    function applyOrReviewSketchCut(result,message,corner = null) {
+        if (!result.discarded && !corner) { commitSketchCut(result,message); return; }
+        sketchCutPlan = { result,message,corner,base:drawings.slice(),baseRelations:relations,baseProjections:sketchProjections };
+        byId("sketch-cut-title").textContent = result.discarded ? "This edit removes the highlighted constraints" :
+            "This edit keeps the existing constraints";
         listIncompatibleConstraints(byId("sketch-cut-constraints"),result.discardedDetails);
         sketchCutReview.hidden = false;
+        byId("sketch-cut-apply").disabled = false;
         paintRelationMarkers();
     }
     byId("sketch-cut-cancel").onclick = () => {
@@ -4814,15 +4835,19 @@ function startViewer() {
         paintRelationMarkers();
         plane.focus({ preventScroll:true });
     };
+    function currentSketchCut({ base,baseRelations,baseProjections }) {
+        return baseRelations === relations && baseProjections === sketchProjections && base.length === drawings.length &&
+            base.every((item,i) => item.instance || item === drawings[i]);
+    }
     byId("sketch-cut-apply").onclick = () => {
-        if (!sketchCutPlan) return;
-        const { result,message,base,baseRelations } = sketchCutPlan;
+        if (!sketchCutPlan?.result) return;
+        const { result,message,corner } = sketchCutPlan;
         try {
-            if (baseRelations !== relations || base.length !== drawings.length ||
-                base.some((item,i) => !item.instance && item !== drawings[i]))
+            if (!currentSketchCut(sketchCutPlan))
                 throw new Error("The sketch changed. Pick the cut again.");
             clearSketchCutReview();
             commitSketchCut(result,message);
+            if (corner) setSketchModify(null);
         } catch (error) { status.textContent = error.message; }
         plane.focus({ preventScroll:true });
     };
@@ -4838,7 +4863,7 @@ function startViewer() {
         const end = extendCache.get(key);
         return { index:hit.index,source,vertex,end };
     }
-    function sketchCornerEdit(event) {
+    function sketchCornerAt(event) {
         const matrix = sketchSurface.getScreenCTM();
         const tolerance = event.pointerType === "touch" ? 18 : 12;
         let best = tolerance, target = null;
@@ -4866,32 +4891,43 @@ function startViewer() {
                 best = distance;
             }
         }
-        if (!target) return null;
+        return target;
+    }
+    function planSketchCorner(target) {
         const { index,source,vertex,peer } = target;
         const points = source.points, rounded = sketchModify === "fillet";
         const previous = peer ? points[vertex ? vertex-1 : 1] : points[(vertex-1+points.length)%points.length];
         const next = peer ? peer.source.points[peer.vertex ? peer.vertex-1 : 1] : points[(vertex+1)%points.length];
-        const controls = sketchCornerPoints(points[vertex],previous,next,readLength(cornerSize),rounded);
+        const Value = readLength(cornerSize);
+        const controls = sketchCornerPoints(points[vertex],previous,next,Value,rounded);
         const [a,b] = controls;
         const connector = { shape:rounded ? "Arc" : "Line",points:controls };
         const preview = rounded ? shapeProfile("Arc",controls) : controls;
-        const join = (piece,end,connectorEnd) => {
+        const leg = (piece,end) => {
             const { key,points } = piece.drawing;
-            const Point = end ? points.length-1 : 0;
+            return { Drawing:key,Point:end ? points.length-1 : 0,Edge:end ? points.length-2 : 0 };
+        };
+        const join = (piece,end,connectorEnd) => {
+            const { Drawing,Point,Edge } = leg(piece,end);
             return { Kind:rounded ? "Tangent" : "Coincident",
-                A:{ Drawing:key,Point,Edge:rounded ? (end ? points.length-2 : 0) : undefined },
+                A:{ Drawing,Point,Edge:rounded ? Edge : undefined },
                 B:{ Drawing:connector.drawing.key,Point:connectorEnd } };
         };
-        const connectors = () => rounded ? [{ Kind:"Radius",A:{ Drawing:connector.drawing.key },Value:readLength(cornerSize) }] : [];
+        const radius = () => ({ Kind:"Radius",A:{ Drawing:connector.drawing.key },Value });
+        const setback = (A,B) => ({ Kind:"Chamfer Setback",A,B,Value });
         if (peer) {
-            const shorten = (path,vertex,end) => ({
-                shape:path.shape,points:path.points.map((point,i) => i === vertex ? end : point),
-                pointMap:identitySketchIndices(path.points.length),edgeMap:identitySketchIndices(path.points.length-1)
-            });
+            const shorten = (path,vertex,end) => {
+                const pointMap = identitySketchIndices(path.points.length);
+                pointMap.delete(vertex);
+                return { shape:path.shape,points:path.points.map((point,i) => i === vertex ? end : point),
+                    pointMap,edgeMap:identitySketchIndices(path.points.length-1) };
+            };
             const first = shorten(source,vertex,a), second = shorten(peer.source,peer.vertex,b);
+            const aEnd = vertex > 0, bEnd = peer.vertex > 0;
             return { preview,plans:[{ index,source,pieces:[first,connector] },
                 { index:peer.index,source:peer.source,pieces:[second] }],
-                addRelations:() => [join(first,vertex > 0,0),join(second,peer.vertex > 0,1),...connectors()] };
+                addRelations:() => [join(first,aEnd,0),join(second,bEnd,1),
+                    rounded ? radius() : setback(leg(first,aEnd),leg(second,bEnd))] };
         }
         if (!rounded) {
             const pointMap = new Map(), edgeMap = new Map();
@@ -4901,7 +4937,11 @@ function startViewer() {
             }
             const piece = { shape:source.open ? "Open path" : "Polygon",open:source.open,
                 points:[...points.slice(0,vertex),a,b,...points.slice(vertex+1)],pointMap,edgeMap };
-            return { preview,plans:[{ index,source,pieces:[piece] }],addRelations:() => [] };
+            return { preview,plans:[{ index,source,pieces:[piece] }],addRelations:() => {
+                const Drawing = piece.drawing.key;
+                return [setback({ Drawing,Point:vertex,Edge:(vertex+points.length)%(points.length+1) },
+                    { Drawing,Point:vertex+1,Edge:vertex+1 })];
+            } };
         }
         if (!source.open) {
             const indices = Array.from({ length:points.length-1 },(_,i) => (vertex+i+1)%points.length);
@@ -4909,7 +4949,7 @@ function startViewer() {
             const path = { shape:"Open path",points:[b,...indices.map(i => points[i]),a],
                 pointMap,edgeMap:new Map([[vertex,0],...pointMap]) };
             return { preview,plans:[{ index,source,pieces:[path,connector] }],
-                addRelations:() => [join(path,true,0),join(path,false,1),...connectors()] };
+                addRelations:() => [join(path,true,0),join(path,false,1),radius()] };
         }
         const before = { shape:"Open path",points:[...points.slice(0,vertex),a],
             pointMap:identitySketchIndices(vertex),edgeMap:identitySketchIndices(vertex) };
@@ -4917,8 +4957,31 @@ function startViewer() {
         const after = { shape:"Open path",points:[b,...points.slice(vertex+1)],
             pointMap:afterMap,edgeMap:new Map([[vertex,0],...[...afterMap].slice(0,-1)]) };
         return { preview,plans:[{ index,source,pieces:[before,connector,after] }],
-            addRelations:() => [join(before,true,0),join(after,false,1),...connectors()] };
+            addRelations:() => [join(before,true,0),join(after,false,1),radius()] };
     }
+    function reviewSketchCorner(target) {
+        const plan = planSketchCorner(target);
+        const result = preparePartitionRepair(plan.plans,[],[],{ connectCurves:plan.addRelations });
+        editPreview.setAttribute("points",svgPoints(plan.preview));
+        applyOrReviewSketchCut(result,sketchModify === "fillet" ? "Rounded the sketch corner." : "Chamfered the sketch corner.",target);
+    }
+    cornerSize.oninput = () => {
+        const plan = sketchCutPlan;
+        if (!plan?.corner) return;
+        try {
+            if (!currentSketchCut(plan))
+                throw new Error("The sketch changed. Pick the corner again.");
+            reviewSketchCorner(plan.corner);
+        }
+        catch (error) {
+            plan.result = null;
+            byId("sketch-cut-title").textContent = error.message;
+            listIncompatibleConstraints(byId("sketch-cut-constraints"),[]);
+            byId("sketch-cut-apply").disabled = true;
+            editPreview.removeAttribute("points");
+            paintRelationMarkers();
+        }
+    };
     function applyEdgeEdit(event) {
         if (sketchModify === "extend") {
             const hit = extendEditAt(event);
@@ -4930,9 +4993,9 @@ function startViewer() {
             commitSketchEdits([{ index,source,pieces:[piece] }],() => [],"Extended to the nearest intersection.",true);
             return;
         }
-        const plan = sketchCornerEdit(event);
-        if (!plan) { status.textContent = "Pick a corner where two straight edges meet."; return; }
-        commitSketchEdits(plan.plans,plan.addRelations,sketchModify === "fillet" ? "Rounded the sketch corner." : "Chamfered the sketch corner.");
+        const target = sketchCornerAt(event);
+        if (!target) { status.textContent = "Pick a corner where two straight edges meet."; return; }
+        reviewSketchCorner(target);
     }
     function paintEdgeEditPreview(event) {
         editPreview.removeAttribute("points");
@@ -4941,8 +5004,8 @@ function startViewer() {
                 const hit = extendEditAt(event);
                 if (hit?.end) editPreview.setAttribute("points",svgPoints([hit.source.points[hit.vertex],hit.end]));
             } else {
-                const plan = sketchCornerEdit(event);
-                if (plan) editPreview.setAttribute("points",svgPoints(plan.preview));
+                const target = sketchCornerAt(event);
+                if (target) editPreview.setAttribute("points",svgPoints(planSketchCorner(target).preview));
             }
         } catch { /* A radius or setback that does not fit has no preview. */ }
     }
@@ -5696,15 +5759,18 @@ function startViewer() {
                         }
                         return;
                     }
-                    let span = segmentDimensions(source.locks.Tool) ? selected(source.key,i) : null;
-                    if (!span && source.locks.Tool === "Rectangle" && source.axisAligned) {
+                    const span = segmentDimensions(source.locks.Tool) ? selected(source.key,i) : null;
+                    let record = span && lengthRecords(span,{ Value })[0];
+                    if (!record && source.locks.Tool === "Rectangle" && source.axisAligned) {
                         const values = source.points.map(point => point[i]);
                         const lo = Math.min(...values), hi = Math.max(...values);
-                        const a = source.points.find(point => point[i] === lo);
-                        const b = source.points.find(point => point[i] === hi && point[1-i] === a[1-i]);
-                        if (b && Math.abs(hi-lo-Value) <= 1e-7) span = { a,b };
+                        if (Math.abs(hi-lo-Value) <= 1e-7) {
+                            const left = source.points.filter(point => point[i] === lo);
+                            const right = source.points.filter(point => point[i] === hi);
+                            record = left.flatMap(a => right.filter(b => b[1-i] === a[1-i])
+                                .flatMap(b => lengthRecords({ a,b },{ Value })))[0];
+                        }
                     }
-                    const record = span && lengthRecords(span,{ Value })[0];
                     if (record) { keptLocks.add(i); carried.push(record); }
                 });
                 source.rules.forEach((rule,i) => {
@@ -6122,7 +6188,7 @@ function startViewer() {
     function dimensionCaption({ Kind,Value,Reference },measured = Value) {
         const rounded = Kind === "Angle" ? Number(measured.toFixed(2))+"°" :
             shownLength(measured,units === "in" ? 4 : 3)+" "+units;
-        const prefix = { Radius:"R ",Diameter:"⌀ ","Horizontal Distance":"H ","Vertical Distance":"V " };
+        const prefix = { Radius:"R ",Diameter:"⌀ ","Horizontal Distance":"H ","Vertical Distance":"V ","Chamfer Setback":"Setback " };
         const label = (prefix[Kind] ?? "") + rounded;
         return Reference ? "(" + label + ")" : label;
     }
