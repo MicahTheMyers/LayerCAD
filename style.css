@@ -257,7 +257,7 @@ main { border: 0; }
 #sketch-constraint-badges g:is(:hover,:focus,[aria-pressed=true]) rect { fill: #725336; stroke: #ffcd8c; }
 #sketch-constraint-badges .suppressed rect { fill: #172331; stroke-dasharray: 3 2; }
 #sketch-constraint-badges .conflict rect { stroke: #ff707e; }
-.sketch-select-mode #sketch-constraint-badges g, .sketch-modifying #sketch-constraint-badges g,
+.sketch-select-mode #sketch-constraint-badges g, .sketch-modifying #sketch-constraint-badges g:not(.conflict),
 #sketch-constraint-badges.placing g { pointer-events: none; }
 #sketch-driving-dimensions .suppressed :is(path,text) { opacity: .55; }
 #sketch-driving-dimensions .inspected text { fill: #ffcd8c; }
@@ -330,6 +330,13 @@ main { border: 0; }
 #sketch-dimension-form .dimension-reference { justify-content: flex-start; }
 #sketch-dimension-value { width: 45%; padding: 4px; background: #101a29; border: 1px solid #526981; border-radius: 4px; color: inherit; }
 #sketch-dimension-error { margin: 0; color: #ffb2bf; }
+#sketch-dimension-blockers { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; max-height: 24vh; overflow: auto; }
+#sketch-dimension-blockers[hidden] { display: none; }
+#sketch-dimension-blockers button { width: 100%; text-align: left; color: #ffd0d5; border-color: #a25b69; }
+#sketch-drag-limit { pointer-events: none; }
+#sketch-drag-limit[hidden] { display: none; }
+#sketch-drag-limit :is(path,circle) { stroke: #ff8591; stroke-width: 1.7; vector-effect: non-scaling-stroke; fill: none; }
+#sketch-drag-limit path { stroke-dasharray: 4 3; }
 #sketch-mobility { pointer-events: none; }
 #sketch-mobility :is(.fixed-lines,.free-lines) { fill: none; stroke-width: 1.6; vector-effect: non-scaling-stroke; }
 #sketch-mobility .fixed-lines { stroke: #a9bccf; }
