@@ -109,8 +109,10 @@ function sketchFormulaDimension(formula,kind,units,parameters) {
     if (value.kind !== "scalar" && value.kind !== expected)
         throw new Error(expected === "angle" ? "This dimension needs an angle." : "This dimension needs a length.");
     const resolved = value.value*(value.kind === "scalar" && expected === "length" && units === "in" ? 25.4 : 1);
-    if (expected === "angle" ? resolved < 0 || resolved > 180 : resolved <= 0 || resolved > 10000)
-        throw new Error(expected === "angle" ? "Enter an angle from 0° to 180°." : "Enter a length greater than zero and at most 10,000 mm.");
+    const allowsZero = sketchDimensionAxis(kind) >= 0;
+    if (expected === "angle" ? resolved < 0 || resolved > 180 : resolved < 0 || resolved > 10000 || !allowsZero && resolved === 0)
+        throw new Error(expected === "angle" ? "Enter an angle from 0° to 180°." : allowsZero ?
+            "Enter a distance from 0 to 10,000 mm." : "Enter a length greater than zero and at most 10,000 mm.");
     return resolved;
 }
 
@@ -183,20 +185,26 @@ function sketchCurveCenter([a,b,c]) {
 const sketchRelationReferences = ({ A,B,Axis }) => [A,B,Axis].filter(Boolean);
 const sketchRelationActive = relation => !relation.Reference && !relation.Suppressed;
 
-const sketchDimensionKinds = ["Distance","Length","Angle","Radius","Diameter"];
+const sketchDimensionKinds = ["Distance","Horizontal Distance","Vertical Distance","Length","Angle","Radius","Diameter"];
+const sketchDimensionAxis = kind => kind === "Horizontal Distance" ? 0 : kind === "Vertical Distance" ? 1 : -1;
 const isSketchDimension = ({ Kind }) => sketchDimensionKinds.includes(Kind);
 const hasGeneratedDimensionEdges = ({ shape }) => ["Hexagon","Three-point rectangle"].includes(shape);
 const sketchDimensionVertices = drawing => hasGeneratedDimensionEdges(drawing) ?
     shapeProfile(drawing.shape,drawing.points) : drawing.points;
 const sketchScalarAngle = (u,v) => Math.atan2(u[0]*v[1]-u[1]*v[0],u[0]*v[0]+u[1]*v[1]);
 const sketchDelta = (a,b) => [b[0]-a[0],b[1]-a[1]];
+const sketchReferencePoint = (ref,drawing) => ref.Center ? sketchCurveCenter(drawing.points) :
+    ref.ProfilePoint !== undefined ? sketchDimensionVertices(drawing)[ref.ProfilePoint] : drawing.points[ref.Point];
+const sketchReferenceControls = (ref,drawing) => ref.Center || ref.ProfilePoint !== undefined ?
+    drawing.points : [sketchReferencePoint(ref,drawing)];
+function sketchReferenceSegment(drawing,{ Edge }) {
+    const points = sketchDimensionVertices(drawing);
+    return [points[Edge],points[(Edge+1)%points.length]];
+}
 
 function sketchDimensionGeometry(drawings,{ Kind,A,B }) {
     const first = drawings.get(A.Drawing), second = B && drawings.get(B.Drawing);
-    const edge = (drawing,{ Edge }) => {
-        const points = sketchDimensionVertices(drawing);
-        return [points[Edge],points[(Edge+1)%points.length]];
-    };
+    const edge = sketchReferenceSegment;
     const edgeControls = (drawing,ref) => hasGeneratedDimensionEdges(drawing) ? drawing.points : edge(drawing,ref);
     if (Kind === "Angle") {
         const guides = () => [edge(first,A),edge(second,B)];
@@ -204,16 +212,18 @@ function sketchDimensionGeometry(drawings,{ Kind,A,B }) {
             sketchScalarAngle(...guides().map(pair => sketchDelta(...pair)))*180/Math.PI };
     }
     const radial = Kind === "Radius" || Kind === "Diameter";
-    const onPoint = (ref,drawing) => ref.Center ? sketchCurveCenter(drawing.points) :
-        ref.ProfilePoint !== undefined ? sketchDimensionVertices(drawing)[ref.ProfilePoint] : drawing.points[ref.Point];
-    const pointControls = (ref,drawing) => ref.Center || ref.ProfilePoint !== undefined ? drawing.points : [onPoint(ref,drawing)];
+    const axis = sketchDimensionAxis(Kind);
     const guides = radial ? () => {
         const points = first.points, center = sketchCurveCenter(points), rim = points[points.length === 2 ? 1 : 0];
         return [[Kind === "Radius" ? center : [2*center[0]-rim[0],2*center[1]-rim[1]],rim]];
-    } : Kind === "Length" ? () => [edge(first,A)] : () => [[onPoint(A,first),onPoint(B,second)]];
+    } : Kind === "Length" ? () => [edge(first,A)] :
+        () => [[sketchReferencePoint(A,first),sketchReferencePoint(B,second)]];
     const controls = radial ? first.points : Kind === "Length" ? edgeControls(first,A) :
-        [...pointControls(A,first),...pointControls(B,second)];
-    return { controls, guides, measure:() => Math.hypot(...sketchDelta(...guides()[0])) };
+        [...sketchReferenceControls(A,first),...sketchReferenceControls(B,second)];
+    return { controls, guides, measure:() => {
+        const delta = sketchDelta(...guides()[0]);
+        return axis < 0 ? Math.hypot(...delta) : delta[axis];
+    } };
 }
 
 function sketchConstraintRows(drawings,relations,pinned = new Set()) {
@@ -230,8 +240,8 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
     const dot = ([x,y],[u,v]) => x*u+y*v;
     const cross = ([x,y],[u,v]) => x*v-y*u;
     const rows = [];
-    function row(points,value,movable = points) {
-        rows.push({ value,points:[...new Set(points)],movable:[...new Set(movable)].filter(point => !pinned.has(point)) });
+    function row(points,value,movable = points,boundary = false) {
+        rows.push({ value,boundary,points:[...new Set(points)],movable:[...new Set(movable)].filter(point => !pinned.has(point)) });
     }
     function join(a,b) {
         for (const axis of [0,1]) row([a,b],() => a[axis]-b[axis]);
@@ -254,6 +264,7 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
             const movable = radial && find(A).shape === "Circle" && !pinned.has(controls[1]) ?
                 controls.slice(1) : controls;
             row(controls,() => {
+                if (sketchDimensionAxis(Kind) >= 0) return measure()-Sense*Value;
                 if (Kind !== "Angle") return measure()-Value;
                 const delta = (measure()-Sense*Value)*Math.PI/180;
                 return Math.atan2(Math.sin(delta),Math.cos(delta));
@@ -261,6 +272,23 @@ function sketchConstraintRows(drawings,relations,pinned = new Set()) {
         }
         if (Kind === "VertexRule") vertexRule(find(A).points,Rule);
         if (Kind === "Coincident") join(point(A),point(B));
+        if (Kind === "Midpoint" || Kind === "PointOnCurve") {
+            const source = find(A), target = find(B);
+            const controls = B.Edge === undefined || hasGeneratedDimensionEdges(target) ? target.points : edge(B);
+            const involved = [...sketchReferenceControls(A,source),...controls];
+            const contact = () => {
+                const p = sketchReferencePoint(A,source);
+                const hit = Kind === "Midpoint" ? { foot:sketchMix(...sketchReferenceSegment(target,B),.5) } :
+                    sketchCurveContact(target,B,p);
+                return { p,...hit };
+            };
+            for (const axis of [0,1]) row(involved,() => {
+                const { p,foot } = contact();
+                return p[axis]-foot[axis];
+            });
+            if (Kind === "PointOnCurve" && (B.Edge !== undefined || target.open))
+                row(involved,() => contact().outside,involved,true);
+        }
         if (Kind === "Fix") {
             const a = point(A);
             for (const axis of [0,1]) row([a],() => a[axis]-Position[axis]);
@@ -395,7 +423,8 @@ function solveSketchRelations(drawings,relations,pin = null) {
     }
     if (!satisfies()) throw new Error("These constraints or locked dimensions conflict with the requested change.");
     const controlledRims = new Set(relations.flatMap(relation => sketchRelationReferences(relation)
-        .filter(ref => ["Equal","Radius","Diameter"].includes(relation.Kind) || ref.Point === 1)
+        .filter(ref => ["Equal","Radius","Diameter"].includes(relation.Kind) || ref.Point === 1 ||
+            relation.Kind === "PointOnCurve" && ref === relation.B)
         .map(ref => ref.Drawing)));
     next.forEach((drawing,i) => {
         if (drawing === drawings[i] || drawing.shape !== "Circle" || drawing.locks || drawing.rules.length ||
@@ -436,7 +465,8 @@ function analyzeSketchFreedom(drawings,relations,includeGeometry = false) {
             row.delete(first);
         }
     }
-    for (const { value,points } of sketchConstraintRows(drawings,relations)) {
+    for (const { value,points,boundary } of sketchConstraintRows(drawings,relations)) {
+        if (boundary && value() <= 1e-8) continue;
         const row = new Map();
         let magnitude = 0;
         for (const point of points) for (const axis of [0,1]) {
@@ -623,7 +653,8 @@ function projectSketchDrag(drawings,relations,key,handle,target,valid) {
     }
     function linearize() {
         const basis = [];
-        for (const { points,value } of rows) {
+        for (const { points,value,boundary } of rows) {
+            if (boundary && value() <= tolerance) continue;
             const vector = gradient(points,value);
             let rhs = -value();
             if (!Number.isFinite(rhs)) throw new Error("Sketch drag is singular.");
@@ -784,6 +815,90 @@ function splineAt(points,span,t) {
     const a = points[first], b = points[first+1], d = points[next], h = points[next+1];
     const s = 1-t;
     return a.map((value,i) => s**3*value+3*s*s*t*b[i]+3*s*t*t*(2*d[i]-h[i])+t**3*d[i]);
+}
+
+function sketchCurveContact(drawing,ref,point) {
+    const along = (origin,direction) => {
+        const length = Math.hypot(...direction);
+        const unit = direction.map(value => value/length);
+        const offset = sketchDelta(origin,point);
+        const position = offset[0]*unit[0]+offset[1]*unit[1];
+        return { foot:origin.map((value,i) => value+position*unit[i]),position,length };
+    };
+    if (ref.Edge !== undefined) {
+        const [a,b] = sketchReferenceSegment(drawing,ref);
+        const { foot,position,length } = along(a,sketchDelta(a,b));
+        return { foot,outside:Math.max(0,-position,position-length) };
+    }
+    const foot = closestSketchCurvePoint(drawing,point);
+    if (!drawing.open) return { foot,outside:0 };
+    const { points,shape } = drawing;
+    const end = shape === "Arc" ? 1 : points.length-2;
+    if (foot !== points[0] && foot !== points[end]) return { foot,outside:0 };
+    // Use the endpoint tangent for the normal equation and enforce the end separately.
+    // This leaves the inward direction available when dragging a point already at the end.
+    let tangent;
+    if (shape === "Arc") {
+        const [x,y] = sketchDelta(sketchCurveCenter(points),foot);
+        tangent = [-y,x];
+    } else {
+        const index = foot === points[0] ? 0 : end;
+        tangent = sketchDelta(foot,points[index+1]);
+        if (Math.hypot(...tangent) < 1e-8) tangent = sketchDelta(foot,points[index === 0 ? 2 : end-2]);
+    }
+    const projected = along(foot,tangent);
+    return { foot:projected.foot,outside:Math.abs(projected.position) };
+}
+
+function closestSketchCurvePoint(drawing,point) {
+    const { points,shape } = drawing;
+    const distance = ([x,y]) => (x-point[0])**2+(y-point[1])**2;
+    if (!splineShape(shape)) {
+        const center = sketchCurveCenter(points);
+        const rim = shape === "Circle" ? points[1] : points[0];
+        const radius = Math.hypot(...sketchDelta(center,rim)), delta = sketchDelta(center,point);
+        const length = Math.hypot(...delta);
+        if (!length) return rim;
+        const hit = center.map((value,i) => value+delta[i]*radius/length);
+        if (shape !== "Arc") return hit;
+        const [start,sweep] = sketchArcAngles(points,center), turn = 2*Math.PI;
+        const angle = ((Math.sign(sweep)*(Math.atan2(delta[1],delta[0])-start))%turn+turn)%turn;
+        return angle <= Math.abs(sweep) ? hit : distance(points[0]) <= distance(points[1]) ? points[0] : points[1];
+    }
+    let nearest = points[0], best = distance(nearest);
+    const consider = sample => {
+        const score = distance(sample);
+        if (score < best) { best = score; nearest = sample; }
+    };
+    const spans = points.length/2-Number(drawing.open);
+    for (let i = 0; i < spans; i++) {
+        const next = (i*2+2)%points.length;
+        const [a,b] = points.slice(i*2,i*2+2), d = points[next];
+        const c = d.map((value,j) => 2*value-points[next+1][j]);
+        const derivative = t => {
+            const s = 1-t, position = splineAt(points,i,t);
+            return position.reduce((sum,value,j) => sum+(value-point[j])*
+                (s*s*(b[j]-a[j])+2*s*t*(c[j]-b[j])+t*t*(d[j]-c[j])),0);
+        };
+        consider(d);
+        let previous = derivative(0);
+        // Bracket local distance minima, then refine on the original cubic rather than its display segments.
+        const samples = 16;
+        for (let j = 1; j <= samples; j++) {
+            const at = j/samples, value = derivative(at);
+            if (previous <= 0 && value >= 0) {
+                let left = (j-1)/samples, right = at;
+                for (let k = 0; k < 34; k++) {
+                    const middle = (left+right)/2;
+                    if (derivative(middle) < 0) left = middle;
+                    else right = middle;
+                }
+                consider(splineAt(points,i,(left+right)/2));
+            }
+            previous = value;
+        }
+    }
+    return nearest;
 }
 
 function shapeProfile(shape, points) {

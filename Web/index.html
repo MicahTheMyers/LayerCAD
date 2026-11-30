@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-74">
+<link rel="stylesheet" href="style.css?v=workspace-75">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -55,6 +55,8 @@
         <option value="clear">Clear constraints</option>
       </select>
       <button id="constraint-coincident" type="button" aria-pressed="false">Coincident Points</button>
+      <button id="constraint-midpoint" type="button" aria-pressed="false">Midpoint</button>
+      <button id="constraint-pointoncurve" type="button" aria-pressed="false">Point on Curve</button>
       <button id="constraint-tangent" type="button" aria-pressed="false">Tangent</button>
       <button id="constraint-equal" type="button" aria-pressed="false">Equal Size</button>
       <button id="constraint-parallel" type="button" aria-pressed="false">Parallel</button>
@@ -65,7 +67,7 @@
   </div></details></div><span>Modify</span></div>
   <div class="ribbon-group"><div class="ribbon-row">
     <button id="sketch-dimension" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Sketch Dimension" title="Sketch Dimension (D)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v16M21 4v16M4 12h16M8 8l-4 4 4 4m8-8 4 4-4 4"/></svg></button>
-    <select id="sketch-dimension-kind" aria-label="Dimension type" hidden><option>Auto</option><option>Distance</option><option>Length</option><option>Angle</option><option>Radius</option><option>Diameter</option></select>
+    <select id="sketch-dimension-kind" aria-label="Dimension type" hidden><option>Auto</option><option>Distance</option><option>Horizontal Distance</option><option>Vertical Distance</option><option>Length</option><option>Angle</option><option>Radius</option><option>Diameter</option></select>
   </div><span>Dimension</span></div>
   <div class="ribbon-group"><div class="ribbon-row">
     <button id="sketch-construction" class="ribbon-icon" type="button" aria-pressed="false" aria-label="Construction geometry" title="Construction geometry (X)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h20" stroke-dasharray="4 2 1 2"/><path d="M12 5v14"/></svg></button>
@@ -355,6 +357,6 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-26" defer></script><script src="viewer.js?v=workspace-74" defer></script>
+<script src="sketch.js?v=editor-27" defer></script><script src="viewer.js?v=workspace-75" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
