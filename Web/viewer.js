@@ -2573,6 +2573,8 @@ function startViewer() {
     const sketchOrigin = byId("sketch-origin");
     const drawingSnap = byId("drawing-snap");
     const modifyPreview = byId("sketch-modify-preview");
+    const sketchCutReview = byId("sketch-cut-review");
+    let sketchCutPlan = null;
     const topologyUndo = [], topologyRedo = [];
     let sketchModify = null, firstCombineProfile = -1;
     let drawingDrag = null, drawingMove = null;
@@ -3290,6 +3292,7 @@ function startViewer() {
         return switchDrawing(-1,tool);
     }
     function setSketchModify(mode) {
+        clearSketchCutReview();
         const wasRepair = isProfileRepair(sketchModify);
         if (mode && sketchSelectionMode) setSketchSelectionMode(null);
         sketchModify = mode;
@@ -3900,6 +3903,10 @@ function startViewer() {
         if (inspectedRelation && relations.includes(inspectedRelation)) {
             for (const ref of sketchRelationReferences(inspectedRelation)) markers.push([ref,"inspected"]);
         }
+        for (const item of sketchCutPlan?.result.discardedDetails ?? repairPlan?.result.discardedDetails ?? []) {
+            for (const ref of item.relation ? sketchRelationReferences(item.relation) : [conflictReference(item)])
+                markers.push([ref,"cut-incompatible"]);
+        }
         if (failedConstraint) {
             for (const item of failedConstraint.items) {
                 const refs = item.relation ? sketchRelationReferences(item.relation) : [conflictReference(item)];
@@ -4487,7 +4494,7 @@ function startViewer() {
     const extendCache = new Map();
     const cornerShape = drawing => isSketchStraight(drawing) ||
         ["Rectangle","Triangle","Hexagon","Three-point rectangle"].includes(drawing.shape);
-    const analyticTrim = drawing => drawing.shape === "Arc" || splineShape(drawing.shape);
+    const analyticTrim = drawing => isSketchCurve(drawing) || splineShape(drawing.shape);
     for (const mode of sketchEditTools) {
         byId("sketch-"+mode).onclick = event => {
             const menu = event.currentTarget.closest("details");
@@ -4555,14 +4562,15 @@ function startViewer() {
         const nearest = sketchEdgeHit(event);
         if (!nearest) return null;
         const drawing = drawings[nearest.index], construction = !!drawing.construction;
-        if (sketchModify === "trim" && analyticTrim(drawing)) {
-            if (!curveTrimCache.has(drawing)) curveTrimCache.set(drawing,sketchCurveCuts(drawing,
-                drawings.filter(other => other !== drawing)));
+        if (!curveTrimCache.has(drawing) && (analyticTrim(drawing) || cornerShape(drawing)))
+            curveTrimCache.set(drawing,sketchCurveCuts(drawing,drawings.filter(other =>
+                other !== drawing && (!construction || other.construction))));
+        if (analyticTrim(drawing)) {
             return { ...nearest, ...trimmedSketchCurve(drawing,curveTrimCache.get(drawing),nearest.edge,nearest.t),analytic:true };
         }
         return { ...nearest, ...trimSketchSegment(drawings.map(drawing => ({
             ...drawing, points:!!drawing.construction === construction ? drawing.outline.map(({X,Y})=>[X,Y]) : []
-        })),nearest.index,nearest.edge,nearest.t) };
+        })),nearest.index,nearest.edge,nearest.t,curveTrimCache.get(drawing)?.cuts) };
     }
     function sketchProfileAt(event,eligible = () => true) {
         const local = new DOMPoint(event.clientX,event.clientY).matrixTransform(sketchSurface.getScreenCTM().inverse());
@@ -4597,11 +4605,15 @@ function startViewer() {
             return value === undefined ? [] : Array.isArray(value) ? value : [value];
         };
         const byKey = new Map(), byIndex = new Map(), retained = [], previous = project.Parts[editing];
-        let discarded = 0;
+        const discardedDetails = [];
         for (const { index,source,pieces } of plans) {
             if (source.instance) throw new Error("Edit the original drawing to update its linked copies.");
             if (pieces.length !== 1 && items.some(item => item.instance?.Source === source.key))
                 throw new Error("Remove the linked copies before splitting or removing their original.");
+            if (source.open && pieces.length > 1 && project.FeatureHistory?.Steps.some(step =>
+                step.Type === "sweep" && step.Args.Rail.Target === previous?.WebFeatureId &&
+                step.Args.Rail.Key === source.key))
+                throw new Error("This path drives a sweep. Use a copy to split the path.");
             byKey.set(source.key,pieces);
             byIndex.set(index,pieces);
             const oldLoops = (previous?.LoopProfiles ?? []).filter(loop => loop.Keys.includes(source.key));
@@ -4666,9 +4678,16 @@ function startViewer() {
         }
         for (const { source,keptRules,keptLocks,keptPins } of retained) {
             transfer?.recover(source,keptRules,keptLocks,keptPins);
-            discarded += source.rules.length-keptRules.size +
-                (source.locks?.Values.filter(Boolean).length ?? 0)-keptLocks.size +
-                (source.projectionPins?.length ?? 0)-keptPins.size;
+            source.rules.forEach((rule,i) => {
+                if (!keptRules.has(i)) discardedDetails.push({ drawing:source.key,rule });
+            });
+            source.locks?.Values.forEach((value,axis) => {
+                if (value && !keptLocks.has(axis)) discardedDetails.push({ drawing:source.key,axis,tool:source.locks.Tool });
+            });
+            source.projectionPins?.forEach(({ Vertex,Id },i) => {
+                if (!keptPins.has(i)) discardedDetails.push({ relation:{ Kind:"Fix",ProjectionId:Id,
+                    A:{ Drawing:source.key,Point:Vertex } } });
+            });
         }
         const next = items.flatMap((drawing,i) => byIndex.has(i) ? byIndex.get(i).map(piece => piece.drawing) : [drawing]);
         function remap(ref) {
@@ -4709,14 +4728,15 @@ function startViewer() {
                 return sketchConstraintRows(next.filter(drawing => keys.has(drawing.key)),[item])
                     .every(row => Math.abs(row.value()) <= 1e-7);
             });
-            if (!valid) discarded++;
+            if (!valid) discardedDetails.push({ relation });
             return valid ? [valid] : [];
         });
-        if (conflictMessage && discarded) throw new Error(conflictMessage);
+        if (conflictMessage && discardedDetails.length) throw new Error(conflictMessage);
         const additions = addRelations(nextRelations);
         if (nextRelations.length+additions.length > 128 || next.length > 64)
             throw new Error("This edit would exceed the sketch's drawing or constraint limit.");
-        return { drawings:regenerateLinkedDrawings(next),relations:[...nextRelations,...additions],discarded };
+        return { drawings:regenerateLinkedDrawings(next),relations:[...nextRelations,...additions],
+            discarded:discardedDetails.length,discardedDetails };
     }
     function commitSketchEdits(plans,addRelations,message,keepAll = false) {
         const next = prepareSketchEdits(plans,addRelations,keepAll ?
@@ -4726,22 +4746,86 @@ function startViewer() {
         status.textContent = message + (discarded ?
             ` Removed ${discarded} incompatible constraint${discarded === 1 ? "" : "s"}.` : "");
     }
-    function applyCurveTrim(hit) {
-        const source = drawings[hit.index];
-        const pieces = hit.pieces;
-        commitSketchEdits([{ index:hit.index,source,pieces }],() => {
-            if (source.shape === "Arc" && pieces.length === 2) {
-                const [A,B] = pieces.map(piece => ({ Drawing:piece.drawing.key }));
-                return [{ Kind:"Concentric",A,B },{ Kind:"Equal",A,B }];
-            }
-            return pieces.slice(1).flatMap((piece,i) => {
-                const first = pieces[i].drawing, second = piece.drawing;
-                const end = first.points.length-2;
-                return sketchPointsMatch(first.points[end],second.points[0]) ?
-                    [{ Kind:"Tangent",A:{ Drawing:first.key,Point:end },B:{ Drawing:second.key,Point:0 } }] : [];
-            });
-        },"Trimmed the curve.");
+    function cutSourceEdge(source,edge) {
+        return { source,edge,a:source.points[edge],b:source.points[(edge+1)%source.points.length] };
     }
+    function planSketchTrim(hit) {
+        const source = hit.analytic ? drawings[hit.index] : straightEditSource(drawings[hit.index]);
+        const pieces = hit.analytic ? hit.pieces : hit.retain.flatMap(stops => splitStraightBoundary(source,stops));
+        const result = preparePartitionRepair([{ index:hit.index,source,pieces }],
+            hit.analytic ? [] : [cutSourceEdge(source,hit.edge)],[],{ connectCurves:plans => connectSplitCurves(plans,false) });
+        if (!hit.analytic && !result.relations.length && result.drawings.every(item => item.profileOrigin === undefined))
+            result.drawings = closeSketchPaths(result.drawings);
+        return result;
+    }
+    function planSketchBreak(hit) {
+        const analytic = analyticTrim(drawings[hit.index]);
+        const source = analytic ? drawings[hit.index] : straightEditSource(drawings[hit.index]);
+        const curve = sketchEditCurve(source);
+        let station = curve.station(hit.edge,hit.t);
+        if (!analytic && Math.abs(station-Math.round(station)) < 1e-8) station = Math.round(station);
+        if (source.open && (station <= 1e-8 || station >= curve.end-1e-8))
+            throw new Error("Pick a point inside the path to split it.");
+        if (!source.open && Math.abs(station-curve.end) < 1e-8) station = 0;
+        const stops = source.open ? [0,station,curve.end] : [station,station+curve.end];
+        if (!source.open && isSketchCurve(source)) stops.splice(1,0,station+curve.end/2);
+        const pieces = analytic ? sketchCurvePieces(source,curve,stops.slice(1).map((end,i) => [stops[i],end])) :
+            splitStraightBoundary(source,stops);
+        const changes = !analytic && !Number.isInteger(station) ? [cutSourceEdge(source,hit.edge)] : [];
+        const nodes = [curve.at(station)];
+        if (!source.open && isSketchCurve(source)) nodes.push(curve.at(stops[1]));
+        return { point:nodes[0],result:preparePartitionRepair([{ index:hit.index,source,pieces }],changes,nodes,
+            { connectCurves:connectSplitCurves }) };
+    }
+    function paintSketchBreakPoint([x,y]) {
+        editPreview.setAttribute("points",svgPoints([[x,y+.9],[x+.9,y],[x,y-.9],[x-.9,y],[x,y+.9]]));
+    }
+    function clearSketchCutReview() {
+        if (!sketchCutPlan) return;
+        sketchCutPlan = null;
+        sketchCutReview.hidden = true;
+        modifyPreview.removeAttribute("points");
+        editPreview.removeAttribute("points");
+    }
+    function listIncompatibleConstraints(list,items) {
+        list.hidden = !items.length;
+        list.replaceChildren(...items.map(item => {
+            const row = document.createElement("li");
+            row.textContent = blockerText(item);
+            return row;
+        }));
+    }
+    function commitSketchCut(result,message) {
+        modifyPreview.removeAttribute("points");
+        editPreview.removeAttribute("points");
+        commitRelationEdit(drawings,result.drawings,result.relations);
+        status.textContent = message+(result.discarded ? ` Removed ${result.discarded} incompatible constraint${result.discarded === 1 ? "" : "s"}.` : "");
+    }
+    function applyOrReviewSketchCut(result,message) {
+        if (!result.discarded) { commitSketchCut(result,message); return; }
+        sketchCutPlan = { result,message,base:drawings.slice(),baseRelations:relations };
+        byId("sketch-cut-title").textContent = "This edit removes the highlighted constraints";
+        listIncompatibleConstraints(byId("sketch-cut-constraints"),result.discardedDetails);
+        sketchCutReview.hidden = false;
+        paintRelationMarkers();
+    }
+    byId("sketch-cut-cancel").onclick = () => {
+        clearSketchCutReview();
+        paintRelationMarkers();
+        plane.focus({ preventScroll:true });
+    };
+    byId("sketch-cut-apply").onclick = () => {
+        if (!sketchCutPlan) return;
+        const { result,message,base,baseRelations } = sketchCutPlan;
+        try {
+            if (baseRelations !== relations || base.length !== drawings.length ||
+                base.some((item,i) => !item.instance && item !== drawings[i]))
+                throw new Error("The sketch changed. Pick the cut again.");
+            clearSketchCutReview();
+            commitSketchCut(result,message);
+        } catch (error) { status.textContent = error.message; }
+        plane.focus({ preventScroll:true });
+    };
     function extendEditAt(event) {
         const hit = sketchEdgeHit(event,item => item.open && isSketchStraight(item) && !item.instance);
         if (!hit) return null;
@@ -4863,6 +4947,7 @@ function startViewer() {
         } catch { /* A radius or setback that does not fit has no preview. */ }
     }
     function applySketchModify(event) {
+        if (sketchCutPlan) return;
         if (isProfileRepair(sketchModify)) { pickProfileRepair(event); return; }
         if (sketchModify === "dimension") { pickSketchDimension(event); return; }
         if (sketchModify === "project") { addSketchProjection(event); return; }
@@ -4888,32 +4973,22 @@ function startViewer() {
                 }
                 return;
             }
-            const hit = sketchSegmentAt(event);
-            if (!hit?.removed.length) return;
-            if (hit.analytic) { applyCurveTrim(hit); return; }
             if (sketchModify === "break") {
-                const drawing = drawings[hit.index];
-                const points = drawing.outline.map(({X,Y}) => [X,Y]);
-                const pieces = breakSketchSegment({ ...drawing,points },hit.edge,hit.t);
-                if (pieces.some(path => path.length > 256)) throw new Error("The resulting path has too many vertices.");
-                const next = drawings.slice();
-                next.splice(hit.index,1,...pieces.map(path => ({ open:true,points:path,shape:"Open path",construction:drawing.construction,
-                    outline:path.map(([X,Y])=>({X,Y})),rules:[] })));
-                replaceSketchDrawings(next,"Sketch edge split at the selected point.");
+                const hit = sketchEdgeHit(event);
+                if (!hit) return;
+                const { result,point } = planSketchBreak(hit);
+                paintSketchBreakPoint(point);
+                applyOrReviewSketchCut(result,"Sketch edge split at the selected point.");
                 return;
             }
+            const hit = sketchSegmentAt(event);
+            if (!hit?.removed.length) return;
             if (hit.shared >= 0) {
                 replaceSketchDrawings(combinedSketchDrawings(hit.index,hit.shared),"Trimmed the shared edge and joined the profiles.");
                 return;
             }
-            if (hit.pieces.some(points => points.length > 256)) throw new Error("The trimmed path exceeds 256 vertices.");
-            const next = drawings.slice();
-            next.splice(hit.index,1,...hit.pieces.map(points => ({
-                open:true, construction:drawings[hit.index].construction,
-                points, outline:points.map(([X,Y])=>({X,Y})), shape:"Open path", rules:[]
-            })));
-            const joined = closeSketchPaths(next);
-            replaceSketchDrawings(joined,joined === next ? "Trimmed sketch segment." : "Trimmed segment and closed the connected outline.");
+            modifyPreview.setAttribute("points",svgPoints(hit.removed));
+            applyOrReviewSketchCut(planSketchTrim(hit),hit.analytic ? "Trimmed the curve." : "Trimmed sketch segment.");
         } catch (error) { status.textContent = error.message; }
     }
     function stepSketchTopology(from,to) {
@@ -5285,6 +5360,7 @@ function startViewer() {
     }
     function clearProfileRepair() {
         repairFirst = repairPlan = intersectionDraft = null;
+        listIncompatibleConstraints(byId("sketch-repair-constraints"),[]);
         const mode = sketchModify;
         const active = isProfileRepair(mode);
         repairControls.hidden = !active;
@@ -5384,6 +5460,8 @@ function startViewer() {
             result,description,draft:intersectionDraft?.draft };
         repairApply.disabled = false;
         repairMessage.textContent = instruction;
+        listIncompatibleConstraints(byId("sketch-repair-constraints"),result.discardedDetails ?? []);
+        paintRelationMarkers();
     }
     function previewEndpointJoin(A,B) {
         const point = (items,ref) => items.find(item => item.key === ref.Drawing)?.points[ref.Point];
@@ -5808,27 +5886,27 @@ function startViewer() {
                 throw new Error("A linked sweep uses this drawing. Split a copy to keep that sweep intact.");
             return { index,source,pieces };
         });
-        function connectCurves(plans) {
-            const additions = [];
-            for (const { source,pieces } of plans) {
-                const items = pieces.map(piece => piece.drawing);
-                if (isSketchStraight(source) || !items.length) continue;
-                if (items[0].shape === "Arc") for (const item of items.slice(1)) {
-                    const A = { Drawing:items[0].key }, B = { Drawing:item.key };
-                    additions.push({ Kind:"Concentric",A,B },{ Kind:"Equal",A,B });
-                }
-                const neighbors = source.open ? items.slice(1) : [...items.slice(1),items[0]];
-                for (const [i,next] of neighbors.entries()) {
-                    const prior = items[i], arc = prior.shape === "Arc";
-                    const A = { Drawing:prior.key,Point:arc ? 1 : prior.points.length-2 };
-                    const B = { Drawing:next.key,Point:0 };
-                    if (!sameRelationReference(A,B) && sketchPointsMatch(prior.points[A.Point],next.points[B.Point]))
-                        additions.push({ Kind:arc ? "Coincident" : "Tangent",A,B });
-                }
+        return preparePartitionRepair(plans,changes,[intersection.point],{ connectCurves:connectSplitCurves,items });
+    }
+    function connectSplitCurves(plans,keepClosed = true) {
+        const additions = [];
+        for (const { source,pieces } of plans) {
+            const items = pieces.map(piece => piece.drawing);
+            if (isSketchStraight(source) || !items.length) continue;
+            if (items[0].shape === "Arc") for (const item of items.slice(1)) {
+                const A = { Drawing:items[0].key }, B = { Drawing:item.key };
+                additions.push({ Kind:"Concentric",A,B },{ Kind:"Equal",A,B });
             }
-            return additions;
+            const neighbors = source.open || !keepClosed ? items.slice(1) : [...items.slice(1),items[0]];
+            for (const [i,next] of neighbors.entries()) {
+                const prior = items[i], arc = prior.shape === "Arc";
+                const A = { Drawing:prior.key,Point:arc ? 1 : prior.points.length-2 };
+                const B = { Drawing:next.key,Point:0 };
+                if (!sameRelationReference(A,B) && sketchPointsMatch(prior.points[A.Point],next.points[B.Point]))
+                    additions.push({ Kind:arc ? "Coincident" : "Tangent",A,B });
+            }
         }
-        return preparePartitionRepair(plans,changes,[intersection.point],{ connectCurves,items });
+        return additions;
     }
     function previewIntersection(event) {
         let items = drawings;
@@ -5854,6 +5932,8 @@ function startViewer() {
     }
     function pickProfileRepair(event) {
         repairPlan = null;
+        listIncompatibleConstraints(byId("sketch-repair-constraints"),[]);
+        paintRelationMarkers();
         repairApply.disabled = true;
         repairPreview.replaceChildren();
         try {
@@ -7301,6 +7381,7 @@ function startViewer() {
         }
         if (!event.isPrimary || pointers.get(event.pointerId)?.orbit || rules.length || calibration) return;
         if (sketchModify) {
+            if (sketchCutPlan) return;
             if (sketchModify === "project") {
                 projectionHover = projectionHit(event);
                 paintSketchProjections();
@@ -7317,6 +7398,14 @@ function startViewer() {
                 const hit = sketchSegmentAt(event);
                 if (hit?.removed.length) modifyPreview.setAttribute("points",svgPoints(hit.removed));
                 else modifyPreview.removeAttribute("points");
+            }
+            if (sketchModify === "break") {
+                const hit = sketchEdgeHit(event);
+                if (!hit) editPreview.removeAttribute("points");
+                else {
+                    const curve = sketchEditCurve(drawings[hit.index]);
+                    paintSketchBreakPoint(curve.at(curve.station(hit.edge,hit.t)));
+                }
             }
             if (sketchModify === "offset") {
                 const source = drawings[sketchOffsetSourceAt(event)];
@@ -7370,8 +7459,10 @@ function startViewer() {
         preview.setAttribute("points", svgPoints(draft));
     }
     plane.addEventListener("pointerleave", () => {
-        if (sketchModify === "trim") modifyPreview.removeAttribute("points");
-        editPreview.removeAttribute("points");
+        if (!sketchCutPlan) {
+            if (sketchModify === "trim") modifyPreview.removeAttribute("points");
+            editPreview.removeAttribute("points");
+        }
         relationHover = null;
         projectionHover = null;
         drawSketch();
@@ -7697,7 +7788,8 @@ function startViewer() {
         } else if (key === "s" && !command) {
             action = () => document.querySelector('[data-shape="Spline"]').click();
         } else if (key === "enter" && !event.target.closest?.("button")) {
-            action = isProfileRepair(sketchModify) ? () => repairApply.click() :
+            action = sketchCutPlan ? () => byId("sketch-cut-apply").click() :
+                isProfileRepair(sketchModify) ? () => repairApply.click() :
                 ["Open path","Spline"].includes(shape.value) && points.length ? () => startDrawing() :
                     () => byId("finish-sketch").click();
         } else if (key === "escape") {

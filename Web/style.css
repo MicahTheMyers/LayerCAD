@@ -239,6 +239,10 @@ main { border: 0; }
 #sketch-profile-repairs button { min-height: 27px; }
 #sketch-profile-repairs button[aria-pressed="true"] { background: #245a59; }
 #sketch-repair-controls { display: grid; gap: 5px; }
+#sketch-cut-review { position: absolute; right: 12px; top: 102px; width: min(300px,calc(100% - 24px)); padding: 10px; border: 1px solid #926471; border-radius: 6px; background: #172435; z-index: 5; }
+#sketch-cut-review > div { display: flex; gap: 7px; justify-content: end; }
+#sketch-cut-constraints, #sketch-repair-constraints { margin: 6px 0; padding-left: 20px; color: #ffc3ca; max-height: 23vh; overflow: auto; }
+#sketch-relation-markers .cut-incompatible { stroke: #ff707e; stroke-width: 3; }
 #sketch-repair-message { color: #bcdfed; }
 #sketch-repair-preview { pointer-events: none; }
 #sketch-repair-preview :is(path,circle) { vector-effect: non-scaling-stroke; stroke-width: 2.5; }

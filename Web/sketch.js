@@ -408,7 +408,14 @@ function solveSketchRelations(drawings,relations,pin = null) {
     const rows = sketchConstraintRows(next.filter(drawing => involved.has(drawing.key)),relations,pinned);
     const tolerance = 1e-8;
     const satisfies = () => rows.every(row => Math.abs(row.value()) <= tolerance);
-    for (let pass = 0; pass < 240 && !satisfies(); pass++) {
+    let lastError = Infinity;
+    for (let pass = 0; pass < 720 && !satisfies(); pass++) {
+        if (pass > 0 && pass%60 === 0) {
+            const error = rows.reduce((largest,row) => Math.max(largest,Math.abs(row.value())),0);
+            // Split spans add joins to the solve. Give a converging sketch time to settle.
+            if (pass >= 240 && !(error < lastError*.9)) break;
+            lastError = error;
+        }
         for (const { value,movable } of rows) {
             const residual = value();
             if (!Number.isFinite(residual)) throw new Error("The constraint would collapse a line or flatten an arc.");
@@ -961,16 +968,6 @@ function shapeProfile(shape, points) {
     });
 }
 
-function breakSketchSegment(drawing,edge,t) {
-    const points = drawing.points, a = points[edge], b = points[(edge+1)%points.length];
-    const split = a.map((value,axis) => value+(b[axis]-value)*t);
-    const left = points.slice(0,edge+1), right = points.slice(edge+1);
-    if (t > 1e-8) left.push(split);
-    if (t < 1-1e-8) right.unshift(split);
-    if (drawing.open) return [left,right].filter(path => path.length > 1);
-    return [[...right,...left]];
-}
-
 const sketchMix = (a,b,t) => a.map((value,i) => value+(b[i]-value)*t);
 const sketchCross2 = ([x,y],[u,v]) => x*v-y*u;
 
@@ -1515,7 +1512,7 @@ function sketchProfileProblems(drawings,limit = 100) {
     return issues;
 }
 
-function trimSketchSegment(drawings, drawingIndex, edge, position) {
+function trimSketchSegment(drawings, drawingIndex, edge, position, exactCuts = null) {
     const drawing = drawings[drawingIndex], loop = drawing.points;
     const count = loop.length - (drawing.open ? 1 : 0);
     const tolerance = 1e-8;
@@ -1524,9 +1521,11 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
     const dot = (a,b) => a[0]*b[0]+a[1]*b[1];
     const circular = ["Circle","Ellipse","Three-point circle"].includes(drawing.shape);
     const cuts = circular ? [] : [edge,edge+1];
+    for (const cut of exactCuts ?? []) if (cut > edge+tolerance && cut < edge+1-tolerance) cuts.push(cut);
     for (let i = circular ? 0 : edge; i < (circular ? count : edge+1); i++) {
         const a = loop[i], line = difference(loop[(i+1)%loop.length],a);
         drawings.forEach((other,index) => {
+            if (exactCuts && index !== drawingIndex) return;
             if (index === drawingIndex && circular) return;
             const edges = other.points.length - (other.open ? 1 : 0);
             for (let j = 0; j < edges; j++) {
@@ -1564,8 +1563,9 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
         return points;
     };
     const removed = path(start,end);
-    const pieces = (drawing.open ? [path(0,start),path(end,count)] : [path(end,start+count)])
-        .filter(points => points.length >= 2);
+    const retain = (drawing.open ? [[0,start],[end,count]] : [[end,start+count]])
+        .filter(([a,b]) => b-a > tolerance);
+    const pieces = retain.map(([a,b]) => path(a,b));
     const shared = drawing.open || removed.length !== 2 ? -1 : drawings.findIndex((other,index) => {
         if (index === drawingIndex || other.open) return false;
         return other.points.some((a,i) => {
@@ -1576,7 +1576,7 @@ function trimSketchSegment(drawings, drawingIndex, edge, position) {
             });
         });
     });
-    return { removed,pieces,shared };
+    return { removed,pieces,retain,shared };
 }
 
 if (typeof module !== "undefined") module.exports={extrudeProfile,binaryStl,shapeProfile,solveSketchRelations,
