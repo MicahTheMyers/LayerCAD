@@ -213,6 +213,14 @@ function sketchChamferLegs(drawings,A,B) {
 }
 function sketchChamferCorner(legs,sense) {
     const [a,b] = legs;
+    if (a.drawing && b.drawing) {
+        const supports = legs.flatMap(({ drawing,contact }) => {
+            const center = sketchCurveCenter(drawing.points);
+            return [center,Math.hypot(...sketchDelta(center,contact))];
+        });
+        const intersections = sketchCircleIntersections(...supports);
+        return intersections.length === 2 ? intersections[sense === 1 ? 0 : 1] : null;
+    }
     if (b.drawing) {
         const center = sketchCurveCenter(b.drawing.points);
         const radius = Math.hypot(...sketchDelta(center,b.contact));
@@ -238,9 +246,12 @@ function sketchDimensionGeometry(drawings,{ Kind,A,B,Sense }) {
             const vertex = sketchChamferCorner(legs,Sense);
             return vertex ? legs.map(({ contact }) => [vertex,contact]) : [];
         };
-        const measures = () => guides().map((pair,i) => i === 1 && legs[1].drawing ?
-            sketchArcRun(second.points,B.Point,...pair).length : Math.hypot(...sketchDelta(...pair)));
-        return { controls:[...edgeControls(first,A),...(legs[1].drawing ? second.points : edgeControls(second,B))],guides,measures,
+        const measures = () => guides().map((pair,i) => {
+            const { drawing,ref } = legs[i];
+            return drawing ? sketchArcRun(drawing.points,ref.Point,...pair).length : Math.hypot(...sketchDelta(...pair));
+        });
+        const controls = legs.flatMap(({ drawing,ref }) => drawing?.points ?? edgeControls(drawings.get(ref.Drawing),ref));
+        return { controls,guides,measures,
             measure:() => measures()[0] ?? NaN };
     }
     if (Kind === "Angle") {
@@ -1477,6 +1488,22 @@ function chamferSketchLineArc(corner,lineEnd,arc,endpoint,size) {
     const fraction = size/run.length;
     return { controls:[sketchMix(corner,lineEnd,size/length),run.at(size)],
         station:endpoint === 0 ? fraction : 1-fraction,sense:Math.sign(side) };
+}
+
+function chamferSketchArcs(first,second,corner,size) {
+    const legs = [first,second];
+    const runs = legs.map(({ points,vertex }) => sketchArcRun(points,vertex,corner,points[1-vertex]));
+    if (!(size >= .01 && runs.every(run => size < run.length-1e-6)))
+        throw new Error("The setback must fit along both arcs.");
+    const [a,b] = legs.map(({ points }) => sketchCurveCenter(points));
+    const axis = sketchDelta(a,b), radial = sketchDelta(a,corner);
+    const side = sketchCross2(axis,radial);
+    if (Math.abs(side) <= 1e-7*Math.hypot(...axis))
+        throw new Error("Pick two arcs that meet at a non-tangent corner.");
+    const controls = runs.map(run => run.at(size));
+    if (Math.hypot(...sketchDelta(...controls)) < 1e-7)
+        throw new Error("The setback would collapse the chamfer.");
+    return { controls,fractions:runs.map(run => size/run.length),sense:Math.sign(side) };
 }
 
 function filletSketchLineArc(corner,lineEnd,arc,endpoint,radius) {
