@@ -203,29 +203,44 @@ function sketchReferenceSegment(drawing,{ Edge }) {
 }
 function sketchChamferLegs(drawings,A,B) {
     return [A,B].map(ref => {
-        const drawing = drawings.get(ref.Drawing), segment = sketchReferenceSegment(drawing,ref);
+        const drawing = drawings.get(ref.Drawing);
+        if (drawing.shape === "Arc")
+            return { ref,drawing,contact:drawing.points[ref.Point],far:drawing.points[1-ref.Point],segment:drawing.points };
+        const segment = sketchReferenceSegment(drawing,ref);
         const atStart = ref.Point === ref.Edge;
         return { ref,segment,contact:segment[atStart ? 0 : 1],far:segment[atStart ? 1 : 0] };
     });
 }
-function sketchChamferCorner(legs) {
+function sketchChamferCorner(legs,sense) {
     const [a,b] = legs;
+    if (b.drawing) {
+        const center = sketchCurveCenter(b.drawing.points);
+        const radius = Math.hypot(...sketchDelta(center,b.contact));
+        const direction = sketchDelta(a.contact,a.far), length = Math.hypot(...direction);
+        if (!(length > 1e-8)) return null;
+        const unit = direction.map(value => value/length), offset = sketchDelta(a.contact,center);
+        const height2 = radius**2-sketchCross2(unit,offset)**2;
+        if (!(height2 > 0)) return null;
+        const along = offset[0]*unit[0]+offset[1]*unit[1]+sense*Math.sqrt(height2);
+        return a.contact.map((value,i) => value+along*unit[i]);
+    }
     const hit = sketchLineIntersection(a.contact,a.far,b.contact,b.far);
     return hit && sketchMix(a.contact,a.far,hit[0]);
 }
 
-function sketchDimensionGeometry(drawings,{ Kind,A,B }) {
+function sketchDimensionGeometry(drawings,{ Kind,A,B,Sense }) {
     const first = drawings.get(A.Drawing), second = B && drawings.get(B.Drawing);
     const edge = sketchReferenceSegment;
     const edgeControls = (drawing,ref) => hasGeneratedDimensionEdges(drawing) ? drawing.points : edge(drawing,ref);
     if (Kind === "Chamfer Setback") {
         const legs = sketchChamferLegs(drawings,A,B);
         const guides = () => {
-            const vertex = sketchChamferCorner(legs);
+            const vertex = sketchChamferCorner(legs,Sense);
             return vertex ? legs.map(({ contact }) => [vertex,contact]) : [];
         };
-        const measures = () => guides().map(pair => Math.hypot(...sketchDelta(...pair)));
-        return { controls:[...edgeControls(first,A),...edgeControls(second,B)],guides,measures,
+        const measures = () => guides().map((pair,i) => i === 1 && legs[1].drawing ?
+            sketchArcRun(second.points,B.Point,...pair).length : Math.hypot(...sketchDelta(...pair)));
+        return { controls:[...edgeControls(first,A),...(legs[1].drawing ? second.points : edgeControls(second,B))],guides,measures,
             measure:() => measures()[0] ?? NaN };
     }
     if (Kind === "Angle") {
@@ -623,6 +638,19 @@ function sketchArcAngles(points,center) {
     const end = (angular(points[1])-start+turn)%turn;
     const via = (angular(points[2])-start+turn)%turn;
     return [start,via <= end ? end : end-turn];
+}
+
+function sketchArcRun(points,endpoint,from,to) {
+    const center = sketchCurveCenter(points), radius = Math.hypot(...sketchDelta(center,points[0]));
+    const direction = Math.sign(sketchArcAngles(points,center)[1])*(endpoint === 0 ? 1 : -1);
+    const angle = point => Math.atan2(point[1]-center[1],point[0]-center[0]);
+    const initial = angle(from), turn = 2*Math.PI;
+    const delta = direction*(angle(to)-initial);
+    const length = radius*((delta%turn+turn)%turn);
+    return { length,at:distance => {
+        const t = initial+direction*distance/radius;
+        return [center[0]+radius*Math.cos(t),center[1]+radius*Math.sin(t)];
+    } };
 }
 
 function sketchDragAnchor(drawing,contact) {
@@ -1427,6 +1455,19 @@ function sketchCornerPoints(vertex,previous,next,size,rounded) {
     const direction = u.map((value,i) => value+v[i]);
     const offset = size*(1/Math.sin(angle/2)-1)/Math.hypot(...direction);
     return [a,b,vertex.map((value,i) => value+direction[i]*offset)];
+}
+
+function chamferSketchLineArc(corner,lineEnd,arc,endpoint,size) {
+    const line = sketchDelta(corner,lineEnd), length = Math.hypot(...line);
+    const run = sketchArcRun(arc.points,endpoint,corner,arc.points[1-endpoint]);
+    if (!(size >= .01 && size < Math.min(length,run.length)-1e-6))
+        throw new Error("The setback must fit along both the line and the arc.");
+    const center = sketchCurveCenter(arc.points), radial = sketchDelta(center,corner);
+    const side = (line[0]*radial[0]+line[1]*radial[1])/length;
+    if (Math.abs(side) < 1e-7) throw new Error("Pick a line and arc that meet at a non-tangent corner.");
+    const fraction = size/run.length;
+    return { controls:[sketchMix(corner,lineEnd,size/length),run.at(size)],
+        station:endpoint === 0 ? fraction : 1-fraction,sense:Math.sign(side) };
 }
 
 function filletSketchLineArc(corner,lineEnd,arc,endpoint,radius) {
