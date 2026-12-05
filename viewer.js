@@ -202,10 +202,13 @@ function startViewer() {
         uniform mat3 camera;
         uniform vec3 cameraTarget;
         uniform vec3 scale;
+        uniform float pointSize;
         varying float light;
         void main() {
             gl_Position = vec4(camera * (position - cameraTarget) * scale, 1.0);
-            light = 0.42 + 0.58 * abs(dot(camera * normal, normalize(vec3(-0.35, 0.5, -1.0))));
+            gl_PointSize = pointSize;
+            light = length(normal) == 0.0 ? 1.0 :
+                0.42 + 0.58 * abs(dot(camera * normal, normalize(vec3(-0.35, 0.5, -1.0))));
         }`);
     attach(gl.FRAGMENT_SHADER, `
         precision mediump float;
@@ -223,6 +226,9 @@ function startViewer() {
     const buffer = gl.createBuffer();
     const plateBuffer = gl.createBuffer();
     const previewBuffer = gl.createBuffer();
+    const meshEditorBuffer = gl.createBuffer();
+    const meshWireBuffer = gl.createBuffer();
+    const meshSurfaceBuffer = gl.createBuffer();
     const attributes = ["position", "normal"].map(name => gl.getAttribLocation(program, name));
     function bindGeometry(source) {
         gl.bindBuffer(gl.ARRAY_BUFFER, source);
@@ -236,6 +242,7 @@ function startViewer() {
     const cameraTarget = gl.getUniformLocation(program, "cameraTarget");
     const tint = gl.getUniformLocation(program, "tint");
     const opacity = gl.getUniformLocation(program, "opacity");
+    const pointSize = gl.getUniformLocation(program, "pointSize");
     let solidVertexCount = 0;
     let outsideRanges = [];
     let sceneTriangles = [], partRanges = [];
@@ -315,6 +322,7 @@ function startViewer() {
         gl.uniformMatrix3fv(camera, false, [0,1,2].flatMap(axis => frame.rows.map(row => row[axis])));
         gl.uniform3fv(cameraTarget, subtract(frame.target, modelCenter).map(value => value / modelRadius));
         gl.uniform3f(scale, fit / width, fit / height, 0.9 / Math.max(frame.depth,
+            meshDraft ? meshDraft.radius + Math.hypot(...subtract(frame.target,modelCenter))/modelRadius : 0,
             extrusionPreview ? extrusionPreview.radius + Math.hypot(...subtract(frame.target,modelCenter))/modelRadius : 0));
         gl.uniform1f(opacity, 1);
         if (!editor.hidden) positionSketch(frame, canvas.clientWidth, canvas.clientHeight);
@@ -345,7 +353,8 @@ function startViewer() {
         const hoveredRange = hover && drawingRanges[hover.index][hover.profileIndex];
         const included = pickingExtrusion ? new Set(extrudeFootprints.map(({ index,profileIndex }) =>
             drawingRanges[index]?.[profileIndex]).filter(range => range?.[1] > range?.[0])) : new Set();
-        const ordinaryHighlights = pickingExtrusion ? [] : activeRanges.filter(item => item?.[1] > item?.[0]);
+        const ordinaryHighlights = pickingExtrusion || meshMode ? [] : activeRanges.filter(item => item?.[1] > item?.[0]);
+        const meshRange = meshDraft && partRanges[selected]?.map(value => value*3);
         const highlights = [...outsideRanges.filter(item => !ordinaryHighlights.includes(item)).map(range => [range,[1,.51,.26]]),
             ...ordinaryHighlights.map(range => [range,[1,.75,.53]]),
             ...[...included].map(range => [range,extrudeCut ? [1,.51,.54] : [.43,1,.69]]),
@@ -353,7 +362,14 @@ function startViewer() {
             .sort(([a],[b]) => a[0]-b[0]);
         function drawRange(first, last, color) {
             gl.uniform3f(tint, ...color);
-            gl.drawArrays(gl.TRIANGLES, first, last - first);
+            if (meshRange && first < meshRange[1] && last > meshRange[0]) {
+                if (first < meshRange[0]) gl.drawArrays(gl.TRIANGLES,first,meshRange[0]-first);
+                if (last > meshRange[1]) gl.drawArrays(gl.TRIANGLES,meshRange[1],last-meshRange[1]);
+            } else gl.drawArrays(gl.TRIANGLES, first, last - first);
+        }
+        if (meshTopology) {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset(1,1);
         }
         for (const [first, last, color] of [
             [0, solidVertexCount, [0.76, 0.84, 0.94]],
@@ -369,6 +385,7 @@ function startViewer() {
             }
             drawRange(cursor,last,color);
         }
+        drawMeshEditor(ratio);
         if (extrusionPreview) {
             bindGeometry(previewBuffer);
             gl.enable(gl.BLEND);
@@ -555,8 +572,12 @@ function startViewer() {
                 const pick = document.createElement("button");
                 pick.textContent = part.Name;
                 pick.setAttribute("aria-pressed", selectedParts.size ? selectedParts.has(index) : index === selected);
-                pick.onclick = event => selectPart(index,-1,event.ctrlKey || event.metaKey);
+                pick.onclick = event => {
+                    selectPart(index,-1,!meshMode && (event.ctrlKey || event.metaKey));
+                    if (meshMode) describeMeshSelection();
+                };
                 row.oncontextmenu = event => {
+                    if (meshMode) { event.preventDefault(); return; }
                     if (!selectedParts.has(index)) selectPart(index);
                     openPartMenu(event);
                 };
@@ -623,6 +644,7 @@ function startViewer() {
         byId("redo").disabled = !editor.hidden || !redo.length;
         save.disabled = !project.Parts.length && !project.FeatureHistory?.Steps.length && !project.Parameters?.length;
         renderFeatureHistory();
+        refreshModeling();
     }
     function loadScene(next) {
         const result = parseProject(next);
@@ -852,6 +874,22 @@ function startViewer() {
     }
     function applyHistoryFeature(parts,step,moves,parameterReplay,deleted) {
         const { Args:args,Type:type } = step;
+        if (type === "mesh-copy") {
+            const source = featureIndex(parts,args.Target);
+            return [...parts.map((part,i) => i === source ? { ...part,Hidden:true } : part),
+                { ...args.Part,WebFeatureId:step.Id }];
+        }
+        if (type === "mesh-transform") {
+            const index = featureIndex(parts,args.Target), part = parts[index];
+            if (part.Kind !== "Mesh" || featureFingerprint([part.Mesh]) !== args.Input)
+                throw new Error("The mesh changed before this edit. Restore its geometry to rebuild the mesh edit.");
+            const { vertices,faces } = indexEditableMesh(meshVectors(part.Mesh.Triangles));
+            const ids = new Set(args.Ids ?? vertices.keys());
+            const result = transformEditableVertices(vertices,ids,args.Operation,args.Values);
+            const triangles = faces.map(face => face.map(id => result[id]));
+            const Mesh = { ...part.Mesh,Triangles:transformMesh(triangles,point => point) };
+            return parts.map((item,i) => i === index ? { ...part,Mesh,WebHoleCenters:undefined } : item);
+        }
         if (type === "capture") {
             // Earlier mesh-hole checkpoints recorded only the feature ID and center.
             if (featureFingerprint(parts) !== step.Input &&
@@ -1320,14 +1358,345 @@ function startViewer() {
     function stepHistory(from, to) {
         if (!from.length) return;
         const current = project;
-        try { loadScene(from.at(-1)); } catch (error) { status.textContent = error.message; return; }
+        const previous = selected;
+        const target = meshMode ? current.Parts[selected]?.WebFeatureId : null;
+        selected = target ? from.at(-1).Parts.findIndex(part => part.WebFeatureId === target && !part.Hidden) : -1;
+        try { loadScene(from.at(-1)); }
+        catch (error) { selected = previous; status.textContent = error.message; return; }
         from.pop();
         to.push(current);
-        selected = -1;
         refreshParts();
     }
     byId("undo").onclick = () => stepHistory(undo, redo);
     byId("redo").onclick = () => stepHistory(redo, undo);
+    const meshTools = byId("mesh-tools"), meshOperation = byId("mesh-operation");
+    const meshDragButton = byId("mesh-drag");
+    const meshFields = ["mesh-x","mesh-y","mesh-z"].map(byId);
+    const meshSelectButtons = [...meshTools.querySelectorAll("[data-mesh-select]")];
+    const meshSelection = new Set();
+    let meshMode = false, meshTopology = null, meshPart = null, meshCenter = null;
+    let meshKind = "Vertex", meshDraft = null, meshWireCount = 0, meshSelectionCount = 0;
+    let meshDrag = null, meshDragArmed = false;
+    function showModeling(active) {
+        meshMode = active;
+        byId("modeling-mode").setAttribute("aria-pressed",active);
+        byId("build-tools").hidden = active || !editor.hidden;
+        meshTools.hidden = !active;
+        byId("mode").textContent = active ? "Modeling Mode" : editor.hidden ? "Build Mode" : "Sketch";
+        byId("selection-tools").hidden = active;
+        partMenu.hidden = true;
+        if (active) {
+            chooseSketchPlane(false);
+            pickingFace = false;
+            if (featureDialog.open) featureDialog.close();
+            closeExtrude();
+            if (measurement) byId("measure").click();
+            selectedDetail = null;
+            selectedParts.clear();
+            selectedElements.clear();
+            setSelectionReadout(null);
+            describeMeshSelection();
+        } else {
+            status.textContent = "Build Mode.";
+        }
+        refreshParts();
+    }
+    byId("modeling-mode").onclick = () => showModeling(!meshMode);
+
+    function meshElements() {
+        return meshKind === "Vertex" ? meshTopology.vertices :
+            meshKind === "Edge" ? meshTopology.edges : meshTopology.faces;
+    }
+    function meshWorldPoint(point) {
+        return [point[0]+meshPart.X,point[1]+meshPart.Y,point[2]+meshPart.Z];
+    }
+    function uploadMeshLines(buffer,groups,vertices,count) {
+        const data = new Float32Array(count*6);
+        let offset = 0;
+        for (const group of groups) for (const id of group) {
+            const point = meshWorldPoint(vertices[id]);
+            for (let axis = 0; axis < 3; axis++) data[offset+axis] = (point[axis]-modelCenter[axis])/modelRadius;
+            offset += 6;
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+        gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+    }
+    function uploadMeshWire() {
+        const vertices = meshDraft?.vertices ?? meshTopology.vertices;
+        meshWireCount = meshTopology.edges.length*2;
+        uploadMeshLines(meshWireBuffer,meshTopology.edges,vertices,meshWireCount);
+    }
+    function uploadMeshSelection() {
+        meshSelectionCount = 0;
+        if (!meshTopology || !meshSelection.size) return;
+        const groups = meshKind === "Vertex" ? [...meshSelection].map(id => [id]) :
+            [...meshSelection].map(id => meshElements()[id]);
+        meshSelectionCount = groups.length*groups[0].length;
+        uploadMeshLines(meshEditorBuffer,groups,meshDraft?.vertices ?? meshTopology.vertices,meshSelectionCount);
+    }
+    function drawMeshEditor(ratio) {
+        if (!meshTopology) return;
+        if (meshDraft) {
+            bindGeometry(meshSurfaceBuffer);
+            gl.uniform3f(tint,.61,.86,.92);
+            gl.drawArrays(gl.TRIANGLES,0,meshTopology.faces.length*3);
+        }
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.depthFunc(gl.LEQUAL);
+        if (meshSelectionCount && meshKind === "Face") {
+            bindGeometry(meshEditorBuffer);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+            gl.uniform1f(opacity,.52);
+            gl.uniform3f(tint,1,.49,.19);
+            gl.drawArrays(gl.TRIANGLES,0,meshSelectionCount);
+            gl.uniform1f(opacity,1);
+            gl.depthMask(true);
+            gl.disable(gl.BLEND);
+        }
+        bindGeometry(meshWireBuffer);
+        gl.uniform3f(tint,.22,.40,.52);
+        gl.drawArrays(gl.LINES,0,meshWireCount);
+        if (meshKind === "Vertex") {
+            gl.uniform1f(pointSize,4*ratio);
+            gl.uniform3f(tint,.46,.78,.91);
+            gl.drawArrays(gl.POINTS,0,meshWireCount);
+        }
+        if (meshSelectionCount && meshKind !== "Face") {
+            bindGeometry(meshEditorBuffer);
+            gl.uniform1f(pointSize,8*ratio);
+            gl.uniform3f(tint,1,.61,.27);
+            gl.drawArrays(meshKind === "Vertex" ? gl.POINTS : gl.LINES,0,meshSelectionCount);
+            if (meshKind === "Edge") gl.drawArrays(gl.POINTS,0,meshSelectionCount);
+        }
+        gl.depthFunc(gl.LESS);
+    }
+    function refreshModeling() {
+        const toggle = byId("modeling-mode");
+        toggle.disabled = !editor.hidden;
+        const part = meshMode ? project.Parts[selected] : null;
+        const editable = part?.Kind === "Mesh" && !part.Hidden && part.Mesh?.Triangles?.length ? part : null;
+        if (meshPart !== editable || (editable && meshCenter !== modelCenter)) {
+            stopMeshDrag();
+            meshPart = editable;
+            meshCenter = modelCenter;
+            meshTopology = editable ? indexEditableMesh(meshVectors(editable.Mesh.Triangles)) : null;
+            meshSelection.clear();
+            meshDraft = null;
+            resetMeshFields();
+            if (meshTopology) uploadMeshWire();
+            uploadMeshSelection();
+        }
+        if (!meshMode) return;
+        byId("mesh-copy").hidden = !part || part.Hidden || ["Sketch","Mesh"].includes(part.Kind);
+        for (const button of meshSelectButtons) {
+            button.disabled = !meshTopology;
+            button.setAttribute("aria-pressed",button.dataset.meshSelect === meshKind);
+        }
+        byId("mesh-select-all").disabled = !meshTopology;
+        meshOperation.disabled = !meshTopology;
+        meshFields.forEach(input => { input.disabled = !meshSelection.size; });
+        meshDragButton.disabled = !meshSelection.size;
+        byId("mesh-apply").disabled = !meshDraft;
+        byId("mesh-undo").disabled = !undo.length;
+        byId("mesh-redo").disabled = !redo.length;
+    }
+    function describeMeshSelection() {
+        const part = project.Parts[selected];
+        const [singular,label] = { Vertex:["vertex","vertices"], Edge:["edge","edges"], Face:["triangle face","triangle faces"] }[meshKind];
+        status.textContent = meshSelection.size ?
+            `${meshSelection.size.toLocaleString()} ${meshSelection.size === 1 ? singular : label} selected.` :
+            !part || part.Hidden || part.Kind === "Sketch" ? "Select an STL mesh or a CAD body to start modeling." :
+            part.Kind === "Mesh" ? `Pick ${label}. Hold Shift or Ctrl to select several.` :
+                "Make an editable mesh copy of the selected CAD body.";
+    }
+    function resetMeshFields() {
+        meshFields.forEach(input => { input.value = meshOperation.value === "Scale" ? 1 : 0; });
+        byId("mesh-unit").textContent = meshOperation.value === "Rotate" ? "°" :
+            meshOperation.value === "Scale" ? "×" : units;
+    }
+    function updateMeshDraft() {
+        let draft = null;
+        if (meshSelection.size) {
+            const operation = meshOperation.value;
+            const values = meshFields.map(input => input.valueAsNumber * (operation === "Move" ? unitScale() : 1));
+            const neutral = operation === "Scale" ? 1 : 0;
+            if (values.every(value => Math.abs(value) <= 10000 && (neutral === 0 || value > 0)) &&
+                values.some(value => value !== neutral)) {
+                const ids = meshKind === "Vertex" ? meshSelection :
+                    new Set([...meshSelection].flatMap(id => meshElements()[id]));
+                const vertices = transformEditableVertices(meshTopology.vertices,ids,operation,values);
+                draft = { vertices,operation,values,ids };
+            }
+        }
+        if (draft) {
+            const triangles = meshTopology.faces.map(face => face.map(id => meshWorldPoint(draft.vertices[id])));
+            const data = meshBuffer(triangles,modelCenter,modelRadius);
+            let radius = 0;
+            for (let i = 0; i < data.length; i += 6)
+                radius = Math.max(radius,Math.hypot(data[i],data[i+1],data[i+2]));
+            gl.bindBuffer(gl.ARRAY_BUFFER,meshSurfaceBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+            meshDraft = { ...draft,radius };
+        } else if (meshDraft) meshDraft = null;
+        else {
+            byId("mesh-apply").disabled = true;
+            return;
+        }
+        uploadMeshWire();
+        uploadMeshSelection();
+        byId("mesh-apply").disabled = !meshDraft;
+        redraw();
+    }
+    function changeMeshSelection() {
+        stopMeshDrag();
+        resetMeshFields();
+        updateMeshDraft();
+        uploadMeshSelection();
+        refreshModeling();
+        describeMeshSelection();
+        redraw();
+    }
+    function selectMeshElement(x,y,pointer,bounds,frame,event) {
+        const hit = pickScenePoint(x,y,frame,"solids");
+        if (hit && hit.index !== selected) {
+            selectPart(hit.index);
+            describeMeshSelection();
+            return;
+        }
+        if (!meshTopology) return;
+        // The pending surface has different pick coordinates. Escape restores
+        // the committed surface before selecting more elements.
+        if (meshDraft) return;
+        const toggle = event.shiftKey || event.ctrlKey || event.metaKey;
+        let id;
+        const fit = viewportScale(bounds.width,bounds.height);
+        const tolerance = event.pointerType === "touch" ? 12 : 8;
+        const nearHits = [hit];
+        if (meshKind !== "Face" && !hit) {
+            for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]])
+                nearHits.push(pickScenePoint(x+dx*tolerance/fit,y+dy*tolerance/fit,frame,"solids"));
+        }
+        const projectPoint = screenProjector(frame,bounds.width,bounds.height);
+        const first = partRanges[selected][0];
+        let distance = tolerance;
+        for (const candidate of nearHits) {
+            if (!candidate || candidate.index !== selected) continue;
+            const face = candidate.i-first;
+            if (meshKind === "Face") { id = face; break; }
+            const candidates = meshKind === "Vertex" ? meshTopology.faces[face] : meshTopology.faceEdges[face];
+            const screen = id => projectPoint(meshWorldPoint(meshTopology.vertices[id]));
+            for (const element of candidates) {
+                let nearest;
+                if (meshKind === "Vertex") nearest = screen(element);
+                else {
+                    const [a,b] = meshTopology.edges[element].map(screen);
+                    const [dx,dy] = subtract(b,a);
+                    const [px,py] = subtract(pointer,a);
+                    const length = dx*dx+dy*dy;
+                    const t = length ? Math.max(0,Math.min(1,(px*dx+py*dy)/length)) : 0;
+                    nearest = [a[0]+t*dx,a[1]+t*dy];
+                }
+                const gap = Math.hypot(...subtract(nearest,pointer));
+                if (gap < distance) { distance = gap; id = element; }
+            }
+        }
+        if (!toggle) meshSelection.clear();
+        if (id !== undefined) {
+            if (toggle && meshSelection.has(id)) meshSelection.delete(id);
+            else meshSelection.add(id);
+        }
+        changeMeshSelection();
+    }
+    for (const button of meshSelectButtons) button.onclick = () => {
+        meshKind = button.dataset.meshSelect;
+        meshSelection.clear();
+        changeMeshSelection();
+    };
+    byId("mesh-select-all").onclick = () => {
+        if (!meshTopology) return;
+        meshElements().forEach((_,i) => meshSelection.add(i));
+        changeMeshSelection();
+    };
+    byId("mesh-copy").onclick = () => {
+        const source = project.Parts[selected];
+        try {
+            const Part = meshBody(source.Name + " · Mesh",transformMesh(solidMesh(source),point => point));
+            if (commitFeature("mesh-copy","Make Mesh Copy",{ Target:source.WebFeatureId,Part },parts => parts.length-1))
+                describeMeshSelection();
+        } catch (error) { status.textContent = error.message; }
+    };
+    meshOperation.onchange = () => { stopMeshDrag(); resetMeshFields(); updateMeshDraft(); };
+    let pendingMeshPreview = 0;
+    function queueMeshPreview() {
+        if (!pendingMeshPreview) pendingMeshPreview = requestAnimationFrame(flushMeshPreview);
+    }
+    function flushMeshPreview() {
+        cancelAnimationFrame(pendingMeshPreview);
+        pendingMeshPreview = 0;
+        updateMeshDraft();
+    }
+    meshFields.forEach(input => {
+        input.oninput = queueMeshPreview;
+        input.onchange = flushMeshPreview;
+    });
+    function stopMeshDrag() {
+        const id = meshDrag?.id;
+        meshDrag = null;
+        meshDragArmed = false;
+        meshDragButton.setAttribute("aria-pressed",false);
+        canvas.classList.remove("mesh-drag-ready");
+        if (id !== undefined && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
+    meshDragButton.onclick = () => {
+        if (meshDragArmed) { stopMeshDrag(); describeMeshSelection(); return; }
+        meshOperation.value = "Move";
+        resetMeshFields();
+        flushMeshPreview();
+        meshDragArmed = true;
+        canvas.classList.add("mesh-drag-ready");
+        meshDragButton.setAttribute("aria-pressed",true);
+        status.textContent = "Drag in the viewport to move the selection, then click Apply.";
+    };
+    canvas.addEventListener("pointerdown",event => {
+        if (!meshDragArmed || meshDrag || !event.isPrimary || event.button !== 0 || event.altKey || spaceHeld || panEnabled) return;
+        const [right,up] = cameraFrame().rows;
+        const scale = viewportScale(canvas.clientWidth,canvas.clientHeight)/(2*modelRadius);
+        meshDrag = { id:event.pointerId,x:event.clientX,y:event.clientY,right,up,scale };
+        canvas.setPointerCapture(event.pointerId);
+        tapStart = null;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    });
+    canvas.addEventListener("pointermove",event => {
+        if (meshDrag?.id !== event.pointerId) return;
+        const { x,y,right,up,scale } = meshDrag;
+        const dx = (event.clientX-x)/scale, dy = (y-event.clientY)/scale;
+        meshFields.forEach((input,i) => writeLength(input,dx*right[i]+dy*up[i]));
+        queueMeshPreview();
+    });
+    for (const type of ["pointerup","pointercancel","lostpointercapture"]) canvas.addEventListener(type,event => {
+        if (meshDrag?.id !== event.pointerId) return;
+        stopMeshDrag();
+        if (type !== "pointerup") resetMeshFields();
+        flushMeshPreview();
+        if (meshDraft) status.textContent = "Click Apply to keep the move, or press Esc to cancel.";
+        else describeMeshSelection();
+    });
+    byId("mesh-transform").onsubmit = event => {
+        event.preventDefault();
+        if (pendingMeshPreview) flushMeshPreview();
+        if (!meshDraft || !meshPart) return;
+        const { operation:Operation,values:Values,ids } = meshDraft;
+        const action = Operation + " Mesh Selection";
+        const Ids = ids.size === meshTopology.vertices.length ? null : [...ids];
+        if (commitFeature("mesh-transform",action,{ Target:meshPart.WebFeatureId,Operation,Values,Ids,
+            Input:featureFingerprint([meshPart.Mesh]) },selected))
+            status.textContent = action + " applied.";
+    };
+    byId("mesh-undo").onclick = () => { stepHistory(undo,redo); describeMeshSelection(); };
+    byId("mesh-redo").onclick = () => { stepHistory(redo,undo); describeMeshSelection(); };
     function canShell(part) {
         return part && !part.Hidden && (part.Kind === "Mesh" || ["Box","Cylinder"].includes(part.Kind) &&
             !part.Bevel && !part.BevelCuts && !part.Holes && !part.Threads);
@@ -7127,6 +7496,7 @@ function startViewer() {
         } catch (error) { status.textContent = error.message; }
     };
     function showSketch(active) {
+        if (meshMode) showModeling(false);
         if (!active && geometryDrag) stopGeometryDrag(false);
         selectedElements.clear();
         multiSelectEnabled = false;
@@ -8454,6 +8824,28 @@ function startViewer() {
             return;
         }
         const editable = event.target.closest?.("input, textarea, select, [contenteditable]");
+        if (meshMode) {
+            if (editable && key !== "escape") return;
+            let meshAction;
+            if (key === "escape") meshAction = () => {
+                if (meshDragArmed || meshDraft || pendingMeshPreview) {
+                    stopMeshDrag();
+                    resetMeshFields();
+                    flushMeshPreview();
+                    describeMeshSelection();
+                } else {
+                    meshSelection.clear();
+                    changeMeshSelection();
+                }
+            };
+            else if (command && key === "a") meshAction = () => byId("mesh-select-all").click();
+            else if (command && (key === "z" || key === "y"))
+                meshAction = () => byId(key === "y" || event.shiftKey ? "mesh-redo" : "mesh-undo").click();
+            else if (!command && !event.altKey && ["1","2","3"].includes(key))
+                meshAction = () => meshSelectButtons[Number(key)-1].click();
+            if (meshAction) { event.preventDefault(); meshAction(); }
+            return;
+        }
         const dimensionField = placementFields.indexOf(event.target);
         const labels = placementLabels();
         if (key === "tab" && labels.length && !command && !event.altKey &&
@@ -9209,7 +9601,7 @@ function startViewer() {
     }
     function showWholeObjectReadout() {
         const part = project.Parts[selected];
-        const whole = editor.hidden && selectedParts.size <= 1 && selectedDrawing < 0 &&
+        const whole = editor.hidden && !meshMode && selectedParts.size <= 1 && selectedDrawing < 0 &&
             part && !part.Hidden && part.Kind !== "Sketch";
         setSelectionReadout(whole ? { objectIndex:selected } : null);
     }
@@ -9313,6 +9705,7 @@ function startViewer() {
         byId(command).click();
     };
     canvas.oncontextmenu = event => {
+        if (meshMode) { event.preventDefault(); return; }
         if (event.pointerType === "touch" || !editor.hidden) return;
         const bounds = canvas.getBoundingClientRect(), scale = viewportScale(bounds.width,bounds.height);
         const hit = pickScenePoint((2*(event.clientX-bounds.left)-bounds.width)/scale,
@@ -9691,6 +10084,10 @@ function startViewer() {
             const pointer = [event.clientX-bounds.left,event.clientY-bounds.top];
             const touch = event.pointerType === "touch";
             const frame = cameraFrame();
+            if (meshMode) {
+                selectMeshElement(x,y,pointer,bounds,frame,event);
+                return;
+            }
             const [right,up,direction] = frame.rows;
             const origin = frame.target.map((value,i) => value+modelRadius *
                 (right[i]*x+up[i]*y-(frame.depth+1)*direction[i]));
@@ -9891,7 +10288,7 @@ function startViewer() {
             if (![0,1].includes(event.button)) return;
             surface.setPointerCapture(event.pointerId);
             const primaryPan = event.button === 0 && (panEnabled || spaceHeld);
-            const selectByDrag = surface === canvas && editor.hidden && !primaryPan && !measurement &&
+            const selectByDrag = surface === canvas && editor.hidden && !meshMode && !primaryPan && !measurement &&
                 !pickingFace && extrudePanel.hidden && !featureDialog.open && event.button === 0 &&
                 (event.pointerType !== "touch" || selectionMode === "lasso");
             const navigate = primaryPan || event.button === 1 || event.pointerType === "touch" && !selectByDrag &&
@@ -9995,6 +10392,13 @@ function startViewer() {
         if (byId("hole-type").value !== "Countersink") inputs.push("hole-seat-size");
         const previous = units, factor = unitScale();
         units = next;
+        if (meshOperation.value === "Move") {
+            for (const input of meshFields) {
+                if (Number.isFinite(input.valueAsNumber)) writeLength(input,input.valueAsNumber*factor);
+            }
+            byId("mesh-unit").textContent = units;
+            if (meshMode) updateMeshDraft();
+        }
         for (const id of inputs) {
             const input = byId(id);
             const value = input.valueAsNumber;
