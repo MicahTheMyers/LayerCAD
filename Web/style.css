@@ -12,6 +12,17 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; border-rad
 canvas { flex: 1; min-height: 0; width: 100%; background: #0a1422; touch-action: none; }
 #status { margin: 0; padding: 10px 12px; background: #101c2b; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
+#mesh-tools { overflow: visible; flex-wrap: wrap; }
+#mesh-tools .ribbon-row { align-items: center; flex-wrap: wrap; }
+#mesh-tools .history { margin-inline-start: auto; }
+#mesh-tools [data-mesh-select] { display: flex; align-items: center; gap: 5px; }
+#mesh-tools [data-mesh-select] svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+#mesh-transform { gap: 8px; }
+#mesh-transform label { display: flex; align-items: center; gap: 4px; }
+#mesh-transform input { width: 5em; }
+#mesh-unit { color: #a2b8cf; }
+#modeling-mode[aria-pressed=true] { color: #b8f6ea; box-shadow: inset 0 -2px #63dcca; }
+#view.mesh-drag-ready { cursor: move; }
 button:disabled { opacity: .5; cursor: default; }
 #sketch { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 8px; }
 #sketch-plane { flex: 1; width: 100%; min-height: 0; touch-action: none; cursor: crosshair; }

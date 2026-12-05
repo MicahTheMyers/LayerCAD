@@ -1,8 +1,8 @@
-const cacheName = "layercad-workspace-92";
+const cacheName = "layercad-workspace-93";
 const framework = "./engine/_framework/";
 const assets = [
     "./index.html","./style.css","./layercad.ico","./manifest.webmanifest","./offline-register.js",
-    "./viewer.js","./sketch.js","./boolean.mjs","./vendor/manifold/manifold.js","./vendor/manifold/manifold.wasm",
+    "./viewer.js","./sketch.js","./mesh-edit.js","./boolean.mjs","./vendor/manifold/manifold.js","./vendor/manifold/manifold.wasm",
     "./engine/engine.js",...[
         "LayerCAD.Browser.wasm","LayerCAD.Portable.wasm","LibTessDotNet.Double.wasm",
         "System.Collections.Concurrent.wasm","System.Collections.wasm","System.Linq.Expressions.wasm","System.Linq.wasm",

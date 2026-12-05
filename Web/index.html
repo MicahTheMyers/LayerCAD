@@ -4,9 +4,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-92">
+<link rel="stylesheet" href="style.css?v=workspace-93">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
+  <button id="modeling-mode" type="button" aria-pressed="false">Modeling</button>
   <button id="project-parameters" type="button">Parameters</button>
   <button id="export" type="button" disabled>Export STL</button>
   <button id="export-selected" type="button" disabled>Export selected STL</button>
@@ -22,6 +23,34 @@
   </div></details>
 </header>
 <div class="mode" id="mode">Build Mode</div>
+<nav id="mesh-tools" aria-label="Modeling tools" hidden>
+  <div class="ribbon-row" role="group" aria-label="Mesh selection">
+    <button id="mesh-copy" type="button">Make Mesh Copy</button>
+    <button type="button" data-mesh-select="Vertex" title="Select vertices (1)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/></svg><span>Vertex</span>
+    </button>
+    <button type="button" data-mesh-select="Edge" title="Select edges (2)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 19 14-14"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg><span>Edge</span>
+    </button>
+    <button type="button" data-mesh-select="Face" title="Select triangle faces (3)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 9 15H3Z"/></svg><span>Face</span>
+    </button>
+    <button id="mesh-select-all" type="button">Select All</button>
+  </div>
+  <form id="mesh-transform" class="ribbon-row">
+    <label>Transform <select id="mesh-operation"><option>Move</option><option>Rotate</option><option>Scale</option></select></label>
+    <button id="mesh-drag" type="button" aria-pressed="false">Drag to Move</button>
+    <label>X <input id="mesh-x" type="number" step="any" value="0"></label>
+    <label>Y <input id="mesh-y" type="number" step="any" value="0"></label>
+    <label>Z <input id="mesh-z" type="number" step="any" value="0"></label>
+    <span id="mesh-unit">mm</span>
+    <button id="mesh-apply" type="submit">Apply</button>
+  </form>
+  <div class="ribbon-row history">
+    <button id="mesh-undo" type="button" aria-label="Undo">Undo</button>
+    <button id="mesh-redo" type="button" aria-label="Redo">Redo</button>
+  </div>
+</nav>
 <nav id="build-tools" aria-label="Build tools"><div class="ribbon-group" role="group" aria-label="Create"><div class="ribbon-row"><button id="start-sketch" class="ribbon-icon" aria-label="Create sketch" title="Create sketch" type="button"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M 4,9 H 19 V 25 H 4 Z" fill="#263C50" stroke="#91C5EB" stroke-width="1.5" stroke-dasharray="3 3"/><path d="M 10,20 L 11,15 L 23,3 L 27,7 L 15,19 Z M 20,6 L 24,10" fill="#548DB4" stroke="#D7EBFF" stroke-width="1.5"/></svg></button><button id="extrude-part" class="ribbon-icon" aria-label="Extrude" title="Extrude" type="button" disabled><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M 3,13 L 13,8 L 23,13 V 23 L 13,28 L 3,23 Z" fill="#548DB4" stroke="none"/><path d="M 3,13 L 13,18 L 23,13 M 13,18 V 28 M 26,17 V 3 M 22,7 L 26,3 L 29,7" fill="none" stroke="#BDE6FF" stroke-width="1.5"/></svg></button><button id="hole" class="ribbon-icon" aria-label="Hole" title="Hole" type="button" disabled><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M 3,12 L 16,7 L 27,13 V 22 L 15,27 L 3,21 Z" fill="#548DB4" stroke="none"/><path d="M 3,12 L 15,18 L 27,13 M 15,18 V 27 M 16,2 V 10 M 12,6 L 16,10 L 20,6 M 11,13 Q 16,9 21,13 Q 16,17 11,13" fill="none" stroke="#BDE6FF" stroke-width="1.5"/></svg></button><button id="thread" class="ribbon-icon" aria-label="Thread" title="Thread" type="button" disabled><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M 7,6 Q 15,1 23,6 V 23 Q 15,28 7,23 Z" fill="#548DB4" stroke="none"/><path d="M 7,6 Q 15,11 23,6 M 7,11 L 23,8 M 7,16 L 23,13 M 7,21 L 23,18 M 7,23 Q 15,28 23,23" fill="none" stroke="#BDE6FF" stroke-width="1.5"/></svg></button></div><details class="ribbon-menu"><summary>Create <span aria-hidden="true">▾</span></summary><div class="tool-popover"><button id="edit-sketch" type="button" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h8v11H2zM6 10l1-3 6-6 2 2-6 6-3 1"/></svg><span>Edit sketch</span></button><fieldset id="model-tool" aria-label="Modeling tools" disabled>
     <button type="button" data-model-tool="Sphere"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M 8,1 A 7,7 0 1 1 7.99,1 M 8,1 A 3,7 0 1 1 7.99,1 M 1,8 Q 8,12 15,8"/></svg><span>Sphere</span></button>
     <button type="button" data-model-tool="Torus"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M 8,3 A 7,5 0 1 1 7.99,3 M 8,6 A 3,2 0 1 1 7.99,6"/></svg><span>Torus</span></button>
@@ -380,6 +409,7 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-39" defer></script><script src="viewer.js?v=workspace-92" defer></script>
+<script src="sketch.js?v=editor-39" defer></script><script src="mesh-edit.js?v=workspace-93" defer></script>
+<script src="viewer.js?v=workspace-93" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
