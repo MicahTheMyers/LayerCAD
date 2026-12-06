@@ -21,7 +21,6 @@ canvas { flex: 1; min-height: 0; width: 100%; background: #0a1422; touch-action:
 #mesh-transform label { display: flex; align-items: center; gap: 4px; }
 #mesh-transform input { width: 5em; }
 #mesh-unit { color: #a2b8cf; }
-#modeling-mode[aria-pressed=true] { color: #b8f6ea; box-shadow: inset 0 -2px #63dcca; }
 #view.mesh-drag-ready { cursor: move; }
 button:disabled { opacity: .5; cursor: default; }
 #sketch { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 8px; }
@@ -31,8 +30,7 @@ button:disabled { opacity: .5; cursor: default; }
 .sketch-tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center; }
 #height, #plane-offset { width: 72px; font: inherit; padding: 6px; }
 nav { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding: 6px; border: 1px solid #29415a; background: #101c2b; border-radius: 7px; }
-nav button, .mode { white-space: nowrap; }
-.mode { background: #123967; border: 1px solid #559fff; border-radius: 6px; padding: 5px 7px; font-size: 12px; }
+nav button { white-space: nowrap; }
 #workspace { display: flex; flex: 1; min-height: 0; }
 #viewport { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 aside { width: clamp(112px, 22vw, 218px); overflow: auto; padding: 8px; border-right: 1px solid #29415a; background: #101c2b; }
@@ -50,7 +48,6 @@ body { padding: 0; gap: 0; }
 header, main, nav { border-radius: 0; }
 header { min-height: 50px; background: #1b2432; }
 h1 { display: flex; gap: 8px; align-items: center; }
-.mode { align-self: flex-start; margin-left: 10px; padding: 5px 9px; border: 0; border-bottom: 2px solid #63dcca; border-radius: 0; background: transparent; text-transform: uppercase; }
 nav { min-height: 52px; background: #232e3e; padding: 5px 8px; }
 nav button, nav summary, header button, header .open { min-height: 36px; padding: 6px 9px; background: transparent; border-color: transparent; border-radius: 4px; }
 nav button:not(:disabled):hover, nav summary:hover, header button:not(:disabled):hover, header .open:hover { background: #334659; }
@@ -84,7 +81,12 @@ header #export, #finish-sketch { background: #1768bd; color: #fff; }
 header details { position: relative; z-index: 5; }
 header .settings .tool-popover { right: 0; }
 header summary { background: #253143; }
-.mode { border: 1px solid #3569a0; border-radius: 5px; background: #183b61; padding: 2px 7px; margin: 6px 8px 0; font-size: 11px; }
+#workspace-modes { align-self: flex-start; display: flex; gap: 4px; margin: 6px 8px 2px; }
+#workspace-modes button { min-height: 27px; padding: 3px 11px; border: 1px solid transparent; border-radius: 5px;
+  background: transparent; color: #a8bdd4; font-size: 12px; }
+#workspace-modes button:hover { background: #233549; color: #edf4ff; }
+#workspace-modes button[aria-pressed=true] { border-color: #3569a0; background: #183b61; color: #edf4ff; }
+@media (pointer: coarse) { #workspace-modes button { min-height: 38px; padding-inline: 13px; } }
 nav { margin: 0 6px 6px; min-height: 57px; gap: 5px; }
 #build-tools, #sketch-tools { background: #101c2b; overflow: visible; position: relative; z-index: 3; flex-wrap: wrap; }
 .ribbon-group { display: grid; justify-items: center; gap: 1px; padding: 0 8px; border-right: 1px solid #344458; }

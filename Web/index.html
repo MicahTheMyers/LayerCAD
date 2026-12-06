@@ -4,10 +4,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-93">
+<link rel="stylesheet" href="style.css?v=workspace-94">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
-  <button id="modeling-mode" type="button" aria-pressed="false">Modeling</button>
   <button id="project-parameters" type="button">Parameters</button>
   <button id="export" type="button" disabled>Export STL</button>
   <button id="export-selected" type="button" disabled>Export selected STL</button>
@@ -22,7 +21,11 @@
     </label>
   </div></details>
 </header>
-<div class="mode" id="mode">Build Mode</div>
+<div id="workspace-modes" role="group" aria-label="Workspace mode">
+  <button id="build-mode" type="button" aria-controls="build-tools" aria-pressed="true">Build</button>
+  <button id="edit-mode" type="button" aria-controls="sketch-tools" aria-pressed="false">Edit</button>
+  <button id="modeling-mode" type="button" aria-controls="mesh-tools" aria-pressed="false">Modeling</button>
+</div>
 <nav id="mesh-tools" aria-label="Modeling tools" hidden>
   <div class="ribbon-row" role="group" aria-label="Mesh selection">
     <button id="mesh-copy" type="button">Make Mesh Copy</button>
@@ -44,6 +47,7 @@
     <label>Y <input id="mesh-y" type="number" step="any" value="0"></label>
     <label>Z <input id="mesh-z" type="number" step="any" value="0"></label>
     <span id="mesh-unit">mm</span>
+    <button id="mesh-cancel-preview" type="button" hidden>Cancel Preview</button>
     <button id="mesh-apply" type="submit">Apply</button>
   </form>
   <div class="ribbon-row history">
@@ -410,6 +414,6 @@
   </form>
 </dialog>
 <script src="sketch.js?v=editor-39" defer></script><script src="mesh-edit.js?v=workspace-93" defer></script>
-<script src="viewer.js?v=workspace-93" defer></script>
+<script src="viewer.js?v=workspace-94" defer></script>
 <script src="offline-register.js" defer></script>
 </html>

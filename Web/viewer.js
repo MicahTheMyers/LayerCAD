@@ -1377,12 +1377,50 @@ function startViewer() {
     let meshMode = false, meshTopology = null, meshPart = null, meshCenter = null;
     let meshKind = "Vertex", meshDraft = null, meshWireCount = 0, meshSelectionCount = 0;
     let meshDrag = null, meshDragArmed = false;
+    const workspaceModes = ["build","edit","modeling"];
+    function updateWorkspaceMode() {
+        const active = meshMode ? "modeling" : !editor.hidden || choosingSketchPlane ? "edit" : "build";
+        for (const mode of workspaceModes) byId(mode+"-mode").setAttribute("aria-pressed",mode === active);
+    }
+    function switchWorkspaceMode(mode) {
+        if (byId(mode+"-mode").getAttribute("aria-pressed") === "true") return;
+        if (meshMode) {
+            if (pendingMeshPreview) flushMeshPreview();
+            if (meshDraft) {
+                status.textContent = "Apply the mesh change or cancel its preview before switching modes.";
+                return;
+            }
+            showModeling(false);
+        }
+        if (mode === "edit") {
+            const edit = byId("edit-sketch");
+            if (edit.disabled) byId("start-sketch").click();
+            else edit.click();
+            return;
+        }
+        const enterMode = () => { if (mode === "modeling") showModeling(true); };
+        if (!editor.hidden) {
+            if (!points.length && !drawings.length) {
+                if (editing >= 0 || reference || sketchProjections.length) {
+                    status.textContent = "Finish or cancel this sketch before switching modes.";
+                    return;
+                }
+                showSketch(false);
+                status.textContent = "Build Mode.";
+            } else {
+                finishSketch(false,false,enterMode);
+                return;
+            }
+        }
+        if (choosingSketchPlane && mode === "build") byId("cancel-plane").click();
+        enterMode();
+    }
+    for (const mode of workspaceModes) byId(mode+"-mode").onclick = () => switchWorkspaceMode(mode);
     function showModeling(active) {
         meshMode = active;
-        byId("modeling-mode").setAttribute("aria-pressed",active);
         byId("build-tools").hidden = active || !editor.hidden;
         meshTools.hidden = !active;
-        byId("mode").textContent = active ? "Modeling Mode" : editor.hidden ? "Build Mode" : "Sketch";
+        updateWorkspaceMode();
         byId("selection-tools").hidden = active;
         partMenu.hidden = true;
         if (active) {
@@ -1401,7 +1439,6 @@ function startViewer() {
         }
         refreshParts();
     }
-    byId("modeling-mode").onclick = () => showModeling(!meshMode);
 
     function meshElements() {
         return meshKind === "Vertex" ? meshTopology.vertices :
@@ -1473,8 +1510,6 @@ function startViewer() {
         gl.depthFunc(gl.LESS);
     }
     function refreshModeling() {
-        const toggle = byId("modeling-mode");
-        toggle.disabled = !editor.hidden;
         const part = meshMode ? project.Parts[selected] : null;
         const editable = part?.Kind === "Mesh" && !part.Hidden && part.Mesh?.Triangles?.length ? part : null;
         if (meshPart !== editable || (editable && meshCenter !== modelCenter)) {
@@ -1499,6 +1534,7 @@ function startViewer() {
         meshFields.forEach(input => { input.disabled = !meshSelection.size; });
         meshDragButton.disabled = !meshSelection.size;
         byId("mesh-apply").disabled = !meshDraft;
+        byId("mesh-cancel-preview").hidden = !meshDraft;
         byId("mesh-undo").disabled = !undo.length;
         byId("mesh-redo").disabled = !redo.length;
     }
@@ -1547,6 +1583,7 @@ function startViewer() {
         uploadMeshWire();
         uploadMeshSelection();
         byId("mesh-apply").disabled = !meshDraft;
+        byId("mesh-cancel-preview").hidden = !meshDraft;
         redraw();
     }
     function changeMeshSelection() {
@@ -1637,6 +1674,13 @@ function startViewer() {
         pendingMeshPreview = 0;
         updateMeshDraft();
     }
+    function cancelMeshPreview() {
+        stopMeshDrag();
+        resetMeshFields();
+        flushMeshPreview();
+        describeMeshSelection();
+    }
+    byId("mesh-cancel-preview").onclick = cancelMeshPreview;
     meshFields.forEach(input => {
         input.oninput = queueMeshPreview;
         input.onchange = flushMeshPreview;
@@ -7538,7 +7582,7 @@ function startViewer() {
         byId("volume-label").hidden = active;
         for (const detail of byId("sketch-tools").querySelectorAll("details")) detail.open = false;
         document.querySelector("#start-sketch").disabled = active;
-        byId("mode").textContent = active ? "Sketch" : "Build Mode";
+        updateWorkspaceMode();
         byId("primitive").disabled = active;
         modeling.disabled = active || !geometryEngine;
         refreshParts();
@@ -7548,6 +7592,7 @@ function startViewer() {
         choosingSketchPlane = active;
         byId("plane-selector").hidden = !active;
         byId("start-sketch").setAttribute("aria-pressed",active);
+        updateWorkspaceMode();
         redraw();
     }
     function beginSketch(sketchPlane = "XY", face = null) {
@@ -8829,10 +8874,7 @@ function startViewer() {
             let meshAction;
             if (key === "escape") meshAction = () => {
                 if (meshDragArmed || meshDraft || pendingMeshPreview) {
-                    stopMeshDrag();
-                    resetMeshFields();
-                    flushMeshPreview();
-                    describeMeshSelection();
+                    cancelMeshPreview();
                 } else {
                     meshSelection.clear();
                     changeMeshSelection();
@@ -8987,12 +9029,13 @@ function startViewer() {
                 source.Sketch === previous.WebFeatureId && (source.Profile < 0 || converted.has(source.Profile))));
         if (linkedBody || linkedFeature) throw new Error(message);
     }
-    function finishSketch(extrude,pickRegions = false) {
+    function finishSketch(extrude,pickRegions = false,onFinish = null) {
         if (sketchSelectionDrag) stopSketchSelectionDrag();
         if (geometryDrag) stopGeometryDrag(true);
         function leaveSketch(message) {
             showSketch(false);
             status.textContent = message;
+            onFinish?.();
             if (!pickRegions) return;
             const distance = byId("build-extrude-distance");
             distance.value = byId("height").value;
