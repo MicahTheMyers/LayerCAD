@@ -17,8 +17,12 @@ canvas { flex: 1; min-height: 0; width: 100%; background: #0a1422; touch-action:
 #mesh-tools .history { margin-inline-start: auto; }
 #mesh-tools :is([data-mesh-select], .mesh-repair-tool) { display: flex; align-items: center; gap: 5px; }
 #mesh-tools :is([data-mesh-select], .mesh-repair-tool) svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; }
-#mesh-smooth { touch-action: none; user-select: none; }
-#mesh-smooth:active { background: #245a59; }
+#mesh-brush-options { display: flex; align-items: center; gap: 6px; padding-inline: 4px; font-size: 12px; }
+#mesh-brush-size { width: 88px; accent-color: #6bd7cb; }
+#mesh-brush-cursor { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#mesh-brush-cursor circle { fill: #61dbc91c; stroke: #a2f3e7; stroke-width: 1.5; }
+#mesh-brush-cursor[data-tool="fill"] circle { fill: #5ee79629; stroke: #a0ffbe; stroke-dasharray: 5 3; }
+#view.mesh-brush-ready { cursor: crosshair; }
 #mesh-transform { gap: 8px; }
 #mesh-transform label { display: flex; align-items: center; gap: 4px; }
 #mesh-transform input { width: 5em; }

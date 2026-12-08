@@ -890,6 +890,14 @@ function startViewer() {
             if (args.Operation === "Fill Hole") {
                 const { caps } = fillEditableMeshHoles(topology,ids,extrudeProfile);
                 outputFaces = faces.concat(caps);
+            } else if (args.Operation === "Smooth Brush") {
+                result = vertices.slice();
+                for (const [id,...point] of args.Coordinates) {
+                    if (!Number.isInteger(id) || id < 0 || id >= vertices.length ||
+                        point.length !== 3 || !point.every(Number.isFinite))
+                        throw new Error("This brush stroke has invalid coordinates.");
+                    result[id] = point;
+                }
             } else if (args.Operation === "Smooth") {
                 const smooth = editableMeshSmoother(topology,ids);
                 const [passes] = args.Values;
@@ -1389,7 +1397,8 @@ function startViewer() {
     let meshMode = false, meshTopology = null, meshPart = null, meshCenter = null;
     let meshKind = "Vertex", meshDraft = null, meshWireCount = 0, meshSelectionCount = 0;
     let meshDrag = null, meshDragArmed = false;
-    let meshSmoothTimer = 0, meshFillPicking = false;
+    const meshBrushCursor = byId("mesh-brush-cursor"), meshBrushSize = byId("mesh-brush-size");
+    let meshBrush = null, meshStroke = null, meshBrushAdjacency = null, meshBoundary = [];
     const meshSmoothLimit = 120;
     const workspaceModes = ["build","edit","modeling"];
     function updateWorkspaceMode() {
@@ -1533,11 +1542,12 @@ function startViewer() {
         const editable = part?.Kind === "Mesh" && !part.Hidden && part.Mesh?.Triangles?.length ? part : null;
         if (meshPart !== editable || (editable && meshCenter !== modelCenter)) {
             stopMeshDrag();
-            stopMeshSmoothing();
-            setMeshFillPicking(false);
+            setMeshBrush(null);
+            meshBrushAdjacency = null;
             meshPart = editable;
             meshCenter = modelCenter;
             meshTopology = editable ? indexEditableMesh(meshVectors(editable.Mesh.Triangles)) : null;
+            meshBoundary = meshTopology?.edgeUse.flatMap((uses,id) => uses === 1 ? [id] : []) ?? [];
             meshSelection.clear();
             meshDraft = null;
             resetMeshFields();
@@ -1552,9 +1562,9 @@ function startViewer() {
         }
         byId("mesh-select-all").disabled = !meshTopology;
         meshSmoothButton.disabled = meshFillButton.disabled = !meshTopology;
-        meshOperation.disabled = !meshTopology;
-        meshFields.forEach(input => { input.disabled = !meshSelection.size; });
-        meshDragButton.disabled = !meshSelection.size;
+        meshOperation.disabled = !meshTopology || !!meshBrush;
+        meshFields.forEach(input => { input.disabled = !meshSelection.size || !!meshBrush; });
+        meshDragButton.disabled = !meshSelection.size || !!meshBrush;
         byId("mesh-apply").disabled = !meshDraft;
         byId("mesh-cancel-preview").hidden = !meshDraft;
         byId("mesh-undo").disabled = !undo.length;
@@ -1604,6 +1614,8 @@ function startViewer() {
             gl.bindBuffer(gl.ARRAY_BUFFER,meshSurfaceBuffer);
             gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
             meshDraft = { ...draft,radius };
+            if (draft.operation === "Smooth Brush")
+                Object.assign(meshDraft,{ triangles,bounds:meshBounds(triangles) });
         } else if (meshDraft) meshDraft = null;
         else return;
         uploadMeshWire();
@@ -1615,16 +1627,15 @@ function startViewer() {
     function changeMeshSelection() {
         stopMeshDrag();
         resetMeshFields();
-        if (meshFillPicking) previewMeshFill();
-        else updateMeshDraft();
+        updateMeshDraft();
         uploadMeshSelection();
         refreshModeling();
-        if (!meshFillPicking) describeMeshSelection();
+        describeMeshSelection();
         redraw();
     }
     function selectMeshElement(x,y,pointer,bounds,frame,event) {
         const hit = pickScenePoint(x,y,frame,"solids");
-        if (hit && hit.index !== selected && !meshFillPicking) {
+        if (hit && hit.index !== selected) {
             selectPart(hit.index);
             describeMeshSelection();
             return;
@@ -1632,13 +1643,13 @@ function startViewer() {
         if (!meshTopology) return;
         // The pending surface has different pick coordinates. Escape restores
         // the committed surface before selecting more elements.
-        if (meshDraft && !meshFillPicking) return;
+        if (meshDraft) return;
         const toggle = event.shiftKey || event.ctrlKey || event.metaKey;
         let id;
         const fit = viewportScale(bounds.width,bounds.height);
         const tolerance = event.pointerType === "touch" ? 12 : 8;
         const nearHits = [hit];
-        if (meshKind !== "Face" && (!hit || meshFillPicking)) {
+        if (meshKind !== "Face" && !hit) {
             for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]])
                 nearHits.push(pickScenePoint(x+dx*tolerance/fit,y+dy*tolerance/fit,frame,"solids"));
         }
@@ -1652,7 +1663,6 @@ function startViewer() {
             const candidates = meshKind === "Vertex" ? meshTopology.faces[face] : meshTopology.faceEdges[face];
             const screen = id => projectPoint(meshWorldPoint(meshTopology.vertices[id]));
             for (const element of candidates) {
-                if (meshFillPicking && meshTopology.edgeUse[element] !== 1) continue;
                 let nearest;
                 if (meshKind === "Vertex") nearest = screen(element);
                 else {
@@ -1675,13 +1685,22 @@ function startViewer() {
         changeMeshSelection();
     }
     for (const button of meshSelectButtons) button.onclick = () => {
-        setMeshFillPicking(false);
+        if (meshDraft && meshBrush) {
+            status.textContent = "Apply or cancel the brush preview before changing the selection.";
+            return;
+        }
+        setMeshBrush(null);
         meshKind = button.dataset.meshSelect;
         meshSelection.clear();
         changeMeshSelection();
     };
     byId("mesh-select-all").onclick = () => {
         if (!meshTopology) return;
+        if (meshDraft && meshBrush) {
+            status.textContent = "Apply or cancel the brush preview before changing the selection.";
+            return;
+        }
+        setMeshBrush(null);
         meshElements().forEach((_,i) => meshSelection.add(i));
         changeMeshSelection();
     };
@@ -1693,7 +1712,7 @@ function startViewer() {
                 describeMeshSelection();
         } catch (error) { status.textContent = error.message; }
     };
-    meshOperation.onchange = () => { stopMeshDrag(); setMeshFillPicking(false); resetMeshFields(); updateMeshDraft(); };
+    meshOperation.onchange = () => { stopMeshDrag(); setMeshBrush(null); resetMeshFields(); updateMeshDraft(); };
     let pendingMeshPreview = 0;
     function queueMeshPreview() {
         if (!pendingMeshPreview) pendingMeshPreview = requestAnimationFrame(flushMeshPreview);
@@ -1701,87 +1720,143 @@ function startViewer() {
     function flushMeshPreview() {
         cancelAnimationFrame(pendingMeshPreview);
         pendingMeshPreview = 0;
-        setMeshFillPicking(false);
+        setMeshBrush(null);
         updateMeshDraft();
     }
     function cancelMeshPreview() {
         stopMeshDrag();
-        stopMeshSmoothing();
-        setMeshFillPicking(false);
+        setMeshBrush(null);
         resetMeshFields();
         flushMeshPreview();
         describeMeshSelection();
     }
     byId("mesh-cancel-preview").onclick = cancelMeshPreview;
-    function setMeshFillPicking(active) {
-        meshFillPicking = active;
-        meshFillButton.setAttribute("aria-pressed",active);
+    function setMeshBrush(tool) {
+        endMeshStroke();
+        meshBrush = tool;
+        meshSmoothButton.setAttribute("aria-pressed",tool === "smooth");
+        meshFillButton.setAttribute("aria-pressed",tool === "fill");
+        byId("mesh-brush-options").hidden = !tool;
+        canvas.classList.toggle("mesh-brush-ready",!!tool);
+        meshBrushCursor.dataset.tool = tool ?? "";
+        meshBrushCursor.hidden = true;
+        const transforming = !tool && !!meshSelection.size;
+        meshFields.forEach(input => { input.disabled = !transforming; });
+        meshOperation.disabled = !!tool || !meshTopology;
+        meshDragButton.disabled = !transforming;
     }
-    function previewMeshFill() {
-        try {
-            const ids = new Set(meshSelection);
-            const { caps,holes } = fillEditableMeshHoles(meshTopology,ids,extrudeProfile);
-            if (caps.length+model.length > triangleLimit) throw new Error("The patch exceeds the project’s triangle limit.");
-            setMeshDraft({ vertices:meshTopology.vertices,operation:"Fill Hole",values:[],ids,caps });
-            status.textContent = holes === 1 ? "Previewing 1 filled opening. Click Apply." :
-                `Previewing ${holes} filled openings. Click Apply.`;
-        } catch (error) {
-            setMeshDraft(null);
-            status.textContent = error.message;
-        }
-    }
-    meshFillButton.onclick = () => {
-        if (meshFillPicking) { cancelMeshPreview(); return; }
+    for (const [button,tool] of [[meshSmoothButton,"smooth"],[meshFillButton,"fill"]]) button.onclick = () => {
         if (pendingMeshPreview) flushMeshPreview();
         if (meshDraft) {
-            status.textContent = "Apply or cancel the current preview before filling a hole.";
-            return;
-        }
-        stopMeshSmoothing();
-        stopMeshDrag();
-        resetMeshFields();
-        setMeshFillPicking(true);
-        if (meshKind !== "Edge") { meshKind = "Edge"; meshSelection.clear(); }
-        changeMeshSelection();
-    };
-    function stopMeshSmoothing() {
-        clearInterval(meshSmoothTimer);
-        meshSmoothTimer = 0;
-    }
-    function startMeshSmoothing(repeat) {
-        if (pendingMeshPreview) flushMeshPreview();
-        if (!meshTopology || meshDraft && meshDraft.operation !== "Smooth") {
-            status.textContent = "Apply or cancel the current preview before smoothing.";
+            status.textContent = "Apply or cancel the current preview before changing tools.";
             return;
         }
         stopMeshDrag();
-        setMeshFillPicking(false);
-        const ids = meshSelection.size ? selectedMeshVertices() : new Set(meshTopology.vertices.keys());
-        const smooth = editableMeshSmoother(meshTopology,ids);
-        if (!smooth) {
-            status.textContent = "Select vertices or faces away from open or non-manifold edges to smooth.";
+        setMeshBrush(meshBrush === tool ? null : tool);
+        if (!meshBrush) { describeMeshSelection(); return; }
+        status.textContent = tool === "smooth" ? "Press or drag over the mesh to smooth under the brush." :
+            "Brush over an open rim to preview its patch.";
+    };
+    function showMeshBrushCursor(pointer) {
+        meshBrushCursor.hidden = !meshBrush || !pointer;
+        if (meshBrushCursor.hidden) return;
+        const circle = meshBrushCursor.firstElementChild;
+        circle.setAttribute("cx",pointer[0]);
+        circle.setAttribute("cy",pointer[1]);
+        circle.setAttribute("r",meshBrushSize.valueAsNumber);
+    }
+    meshBrushSize.oninput = () => meshBrushCursor.firstElementChild.setAttribute("r",meshBrushSize.valueAsNumber);
+    function nearestOpenRim(pointer,frame,bounds,fit) {
+        const projectPoint = screenProjector(frame,bounds.width,bounds.height);
+        const candidates = [];
+        for (const id of meshBoundary) {
+            if (meshDraft?.rimEdges?.has(id)) continue;
+            const [a,b] = meshTopology.edges[id].map(id => meshWorldPoint(meshTopology.vertices[id]));
+            const [p,q] = [projectPoint(a),projectPoint(b)];
+            const [dx,dy] = subtract(q,p), [px,py] = subtract(pointer,p);
+            const length = dx*dx+dy*dy;
+            const t = length ? Math.max(0,Math.min(1,(px*dx+py*dy)/length)) : 0;
+            const x = p[0]+dx*t, y = p[1]+dy*t;
+            const gap = Math.hypot(pointer[0]-x,pointer[1]-y);
+            if (gap > meshBrushSize.valueAsNumber) continue;
+            const world = a.map((value,axis) => value+(b[axis]-value)*t);
+            const depth = dot(frame.rows[2],subtract(world,frame.target))/modelRadius;
+            candidates.push({ id,gap,depth,x,y });
+        }
+        candidates.sort((a,b) => a.gap-b.gap || a.depth-b.depth);
+        for (const { id,depth,x,y } of candidates.slice(0,8)) {
+            if (!pickScenePoint((2*x-bounds.width)/fit,(bounds.height-2*y)/fit,frame,"solids",depth-1e-7))
+                return id;
+        }
+    }
+    function paintMeshStroke() {
+        const stroke = meshStroke;
+        if (!stroke) return;
+        stroke.painted = true;
+        const frame = cameraFrame(), bounds = canvas.getBoundingClientRect();
+        const fit = viewportScale(bounds.width,bounds.height);
+        const radius = meshBrushSize.valueAsNumber;
+        const delta = subtract(stroke.pointer,stroke.last);
+        const count = Math.max(1,Math.min(4,Math.ceil(Math.hypot(...delta)/(radius*.55))));
+        const points = Array.from({ length:count },(_,i) =>
+            stroke.last.map((value,axis) => value+delta[axis]*(i+1)/count));
+        stroke.last = stroke.pointer;
+        if (meshBrush === "fill") {
+            for (const pointer of points) {
+                const rim = nearestOpenRim(pointer,frame,bounds,fit);
+                if (rim === undefined) continue;
+                try {
+                    const ids = new Set([...(meshDraft?.ids ?? []),rim]);
+                    const { caps,holes,rimEdges } = fillEditableMeshHoles(meshTopology,ids,extrudeProfile);
+                    if (caps.length+model.length > triangleLimit) throw new Error("The patch exceeds the project’s triangle limit.");
+                    setMeshDraft({ vertices:meshTopology.vertices,operation:"Fill Hole",values:[],ids,caps,rimEdges });
+                    status.textContent = `Previewing ${holes} filled ${holes === 1 ? "opening" : "openings"}. Click Apply.`;
+                } catch (error) { status.textContent = error.message; }
+            }
             return;
         }
-        function step() {
-            const passes = (meshDraft?.values[0] ?? 0)+1;
-            if (passes > meshSmoothLimit) { stopMeshSmoothing(); return; }
-            const vertices = smooth(meshDraft?.vertices ?? meshTopology.vertices);
-            setMeshDraft({ vertices,operation:"Smooth",values:[passes],ids });
-            status.textContent = `Smoothing preview · ${passes} ${passes === 1 ? "pass" : "passes"}. Click Apply to keep it.`;
+        let vertices = meshDraft?.vertices ?? meshTopology.vertices;
+        const before = vertices;
+        for (const [x,y] of points) {
+            const hit = pickScenePoint((2*x-bounds.width)/fit,(bounds.height-2*y)/fit,frame,"solids",Infinity,meshDraft);
+            if (hit?.index !== selected) continue;
+            const center = subtract(hit.point,[meshPart.X,meshPart.Y,meshPart.Z]);
+            const face = meshTopology.faces[hit.i-partRanges[selected][0]];
+            vertices = smoothEditableMeshBrush(meshBrushAdjacency,vertices,face,center,
+                radius*2*modelRadius/fit,stroke.mask);
         }
-        step();
-        if (repeat) meshSmoothTimer = setInterval(step,115);
+        if (vertices === before) return;
+        setMeshDraft({ vertices,operation:"Smooth Brush" });
+        status.textContent = "Smoothing preview. Keep brushing or click Apply.";
     }
-    meshSmoothButton.onpointerdown = event => {
-        if (!event.isPrimary || event.button !== 0) return;
-        meshSmoothButton.setPointerCapture(event.pointerId);
-        startMeshSmoothing(true);
-    };
-    for (const type of ["pointerup","pointercancel","lostpointercapture"])
-        meshSmoothButton.addEventListener(type,stopMeshSmoothing);
-    meshSmoothButton.oncontextmenu = event => event.preventDefault();
-    meshSmoothButton.onclick = event => { if (event.detail === 0) startMeshSmoothing(false); };
-    window.addEventListener("blur",stopMeshSmoothing);
+    function beginMeshStroke(event) {
+        const bounds = canvas.getBoundingClientRect();
+        const point = [event.clientX-bounds.left,event.clientY-bounds.top];
+        if (meshBrush === "smooth") meshBrushAdjacency ??= editableMeshAdjacency(meshTopology);
+        const touch = event.pointerType === "touch";
+        const stroke = { id:event.pointerId,pointer:point,last:point,before:meshDraft,
+            mask:meshSelection.size ? selectedMeshVertices() : null };
+        meshStroke = stroke;
+        showMeshBrushCursor(point);
+        if (!touch) paintMeshStroke();
+        stroke.timer = setInterval(paintMeshStroke,90);
+    }
+    function endMeshStroke(cancel = false) {
+        if (!meshStroke) return;
+        const stroke = meshStroke;
+        meshStroke = null;
+        clearInterval(stroke.timer);
+        if (cancel && stroke.before !== meshDraft) setMeshDraft(stroke.before);
+    }
+    canvas.addEventListener("pointermove",event => {
+        if (!meshBrush || !event.isPrimary) return;
+        const bounds = canvas.getBoundingClientRect();
+        const point = [event.clientX-bounds.left,event.clientY-bounds.top];
+        if (meshStroke?.id === event.pointerId) meshStroke.pointer = point;
+        showMeshBrushCursor(pointers.size < 2 && !spaceHeld && !panEnabled && !(event.buttons & 4) ? point : null);
+    });
+    canvas.addEventListener("pointerleave",() => showMeshBrushCursor(null));
+    window.addEventListener("blur",() => { endMeshStroke(); showMeshBrushCursor(null); });
     meshFields.forEach(input => {
         input.oninput = queueMeshPreview;
         input.onchange = flushMeshPreview;
@@ -1833,13 +1908,24 @@ function startViewer() {
         event.preventDefault();
         if (pendingMeshPreview) flushMeshPreview();
         if (!meshDraft || !meshPart) return;
-        stopMeshSmoothing();
+        endMeshStroke();
         const { operation:Operation,values:Values,ids } = meshDraft;
-        const action = Operation === "Fill Hole" ? "Fill Mesh Hole" : Operation + " Mesh Selection";
-        const Ids = Operation !== "Fill Hole" && ids.size === meshTopology.vertices.length ? null : [...ids];
-        if (commitFeature("mesh-transform",action,{ Target:meshPart.WebFeatureId,Operation,Values,Ids,
-            Input:featureFingerprint([meshPart.Mesh]) },selected))
+        const action = Operation === "Fill Hole" ? "Fill Mesh Hole" :
+            Operation === "Smooth Brush" ? "Smooth Mesh" : Operation + " Mesh Selection";
+        const args = { Target:meshPart.WebFeatureId,Operation,Input:featureFingerprint([meshPart.Mesh]) };
+        if (Operation === "Smooth Brush") {
+            args.Coordinates = meshDraft.vertices.flatMap((point,id) =>
+                point.some((value,axis) => value !== meshTopology.vertices[id][axis]) ? [[id,...point]] : []);
+            if (!args.Coordinates.length) { cancelMeshPreview(); return; }
+        } else {
+            args.Values = Values;
+            args.Ids = Operation !== "Fill Hole" && ids.size === meshTopology.vertices.length ? null : [...ids];
+        }
+        const brush = meshBrush;
+        if (commitFeature("mesh-transform",action,args,selected)) {
+            if (brush && meshTopology) setMeshBrush(brush);
             status.textContent = action + " applied.";
+        }
     };
     byId("mesh-undo").onclick = () => { stepHistory(undo,redo); describeMeshSelection(); };
     byId("mesh-redo").onclick = () => { stepHistory(redo,undo); describeMeshSelection(); };
@@ -8975,7 +9061,7 @@ function startViewer() {
             if (editable && key !== "escape") return;
             let meshAction;
             if (key === "escape") meshAction = () => {
-                if (meshDragArmed || meshDraft || pendingMeshPreview || meshFillPicking) {
+                if (meshDragArmed || meshDraft || pendingMeshPreview || meshBrush) {
                     cancelMeshPreview();
                 } else {
                     meshSelection.clear();
@@ -9476,7 +9562,7 @@ function startViewer() {
         refreshParts();
         status.textContent = pickingFace ? "Click or tap a planar face to start a sketch." : "Face selection canceled.";
     };
-    function pickScenePoint(x,y,frame,kind = "all",frontOf = Infinity) {
+    function pickScenePoint(x,y,frame,kind = "all",frontOf = Infinity,meshPreview = null) {
         const [right,up,direction] = frame.rows;
         const origin = frame.target.map((value,axis) => value+modelRadius*(x*right[axis]+y*up[axis]));
         const ray = direction.map(value => value*modelRadius);
@@ -9503,12 +9589,13 @@ function startViewer() {
         let hit = null;
         for (const [index,[start,end]] of partRanges.entries()) {
             const part = project.Parts[index];
+            const preview = index === selected && meshPreview?.triangles ? meshPreview : null;
             if (kind === "regions" && !canExtrude(part) || kind === "solids" && part?.Kind === "Sketch" ||
-                !inBounds(partBounds[index],hit?.depth ?? frontOf)) continue;
+                !inBounds(preview?.bounds ?? partBounds[index],hit?.depth ?? frontOf)) continue;
             const ranges = kind === "regions" ? sketchRegionIndices(part).map(profileIndex =>
                 [drawingRanges[index][profileIndex],profileIndex]) : [[[start,end],-1]];
             for (const [[first,last],profileIndex] of ranges) for (let i = first; i < last; i++) {
-                const triangle = sceneTriangles[i];
+                const triangle = preview ? preview.triangles[i-start] : sceneTriangles[i];
                 const [a,b,c] = triangle.map(projectPoint);
                 const ux = b[0]-a[0], uy = b[1]-a[1], vx = c[0]-a[0], vy = c[1]-a[1];
                 const denominator = ux*vy-uy*vx;
@@ -10443,6 +10530,15 @@ function startViewer() {
             pointers.set(event.pointerId, { start, last: start, orbit: navigate, moved: primaryPan, primaryPan,
                 touch: event.pointerType === "touch", middle: event.button === 1, selectByDrag });
             tapStart = pointers.size === 1 && event.button === 0 && !primaryPan ? start : null;
+            if (surface === canvas && meshBrush) {
+                if (pointers.size > 1) {
+                    endMeshStroke(true);
+                    showMeshBrushCursor(null);
+                } else if (tapStart && !event.altKey) {
+                    tapStart = null;
+                    beginMeshStroke(event);
+                }
+            }
             if (pointers.size > 1) for (const pointer of pointers.values()) pointer.moved = pointer.multi = true;
             const pair = touchPair();
             touchGesture = pair ? { ...pair, roll, zoom, pan: cameraPan } : null;
@@ -10450,6 +10546,7 @@ function startViewer() {
         surface.addEventListener("pointermove", event => {
             const pointer = pointers.get(event.pointerId);
             if (!pointer) return;
+            if (meshStroke?.id === event.pointerId) return;
             const next = [event.clientX,event.clientY];
             const delta = next.map((coordinate,i) => coordinate - pointer.last[i]);
             pointer.last = next;
@@ -10501,6 +10598,12 @@ function startViewer() {
         });
         for (const type of ["pointerup", "pointercancel", "lostpointercapture"])
             surface.addEventListener(type, event => {
+                if (meshStroke?.id === event.pointerId) {
+                    if (type === "pointerup" && (!meshStroke.painted || meshStroke.last !== meshStroke.pointer))
+                        paintMeshStroke();
+                    endMeshStroke(type !== "pointerup");
+                    if (event.pointerType === "touch") showMeshBrushCursor(null);
+                }
                 if (areaSelection?.id === event.pointerId) {
                     if (type === "pointerup") completeAreaSelection(areaSelection);
                     areaSelection = null;
@@ -10542,7 +10645,7 @@ function startViewer() {
                 if (Number.isFinite(input.valueAsNumber)) writeLength(input,input.valueAsNumber*factor);
             }
             byId("mesh-unit").textContent = units;
-            if (meshMode) updateMeshDraft();
+            if (meshMode && !meshBrush) updateMeshDraft();
         }
         for (const id of inputs) {
             const input = byId(id);

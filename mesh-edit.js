@@ -50,27 +50,50 @@ function transformEditableVertices(vertices, ids, operation, values) {
     });
 }
 
-function editableMeshSmoother({ edges,edgeUse },ids) {
-    const neighbors = new Map([...ids].map(id => [id,[]])), pinned = new Set();
+function editableMeshAdjacency({ vertices,edges,edgeUse }) {
+    const neighbors = vertices.map(() => []), pinned = new Set();
     for (const [i,[a,b]] of edges.entries()) {
         if (edgeUse[i] !== 2) { pinned.add(a); pinned.add(b); }
-        neighbors.get(a)?.push(b);
-        neighbors.get(b)?.push(a);
+        neighbors[a].push(b);
+        neighbors[b].push(a);
     }
-    for (const [id,adjacent] of neighbors)
-        if (pinned.has(id) || adjacent.length < 3) neighbors.delete(id);
+    return { neighbors,pinned };
+}
+
+function smoothEditableMesh(vertices,neighbors,weights) {
     function pass(vertices,weight) {
         const next = vertices.slice();
-        for (const [id,adjacent] of neighbors) {
+        for (const [id,falloff] of weights) {
+            const adjacent = neighbors[id];
             const origin = vertices[id], offset = [0,0,0];
             for (const other of adjacent)
                 for (let axis = 0; axis < 3; axis++) offset[axis] += vertices[other][axis]-origin[axis];
-            next[id] = origin.map((value,axis) => value+weight*offset[axis]/adjacent.length);
+            next[id] = origin.map((value,axis) => value+weight*falloff*offset[axis]/adjacent.length);
         }
         return next;
     }
     // The second, expanding pass reduces the shrinkage of averaging alone.
-    return neighbors.size ? vertices => pass(pass(vertices,.35),-.37) : null;
+    return pass(pass(vertices,.35),-.37);
+}
+
+function editableMeshSmoother(topology,ids) {
+    const { neighbors,pinned } = editableMeshAdjacency(topology);
+    const weights = new Map([...ids].filter(id => !pinned.has(id) && neighbors[id].length >= 3).map(id => [id,1]));
+    return weights.size ? vertices => smoothEditableMesh(vertices,neighbors,weights) : null;
+}
+
+function smoothEditableMeshBrush({ neighbors,pinned },vertices,face,center,radius,mask) {
+    // Walk outward from the hit face so nearby disconnected surfaces stay untouched.
+    const visit = new Set(face), weights = new Map(), radiusSquared = radius*radius;
+    for (const id of visit) {
+        const point = vertices[id];
+        const d2 = point.reduce((sum,value,axis) => sum+(value-center[axis])**2,0);
+        if (d2 >= radiusSquared) continue;
+        for (const other of neighbors[id]) visit.add(other);
+        if (pinned.has(id) || neighbors[id].length < 3 || mask && !mask.has(id)) continue;
+        weights.set(id,(1-d2/radiusSquared)**2);
+    }
+    return weights.size ? smoothEditableMesh(vertices,neighbors,weights) : vertices;
 }
 
 function fillEditableMeshHoles({ vertices,faces,edges,edgeUse },selected,triangulate) {
@@ -144,9 +167,10 @@ function fillEditableMeshHoles({ vertices,faces,edges,edgeUse },selected,triangu
         for (const key of diagonals) existing.add(key);
         holes++;
     }
-    return { caps,holes };
+    return { caps,holes,rimEdges:visited };
 }
 
 if (typeof module !== "undefined") module.exports = {
-    indexEditableMesh,transformEditableVertices,editableMeshSmoother,fillEditableMeshHoles
+    indexEditableMesh,transformEditableVertices,editableMeshAdjacency,editableMeshSmoother,
+    smoothEditableMeshBrush,fillEditableMeshHoles
 };
