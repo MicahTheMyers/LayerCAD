@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LayerCAD Web</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=workspace-94">
+<link rel="stylesheet" href="style.css?v=workspace-95">
 <header><details><summary>File ▾</summary><div class="tool-popover"><button type="button" id="new-project">New project</button><label class="open">Open model<input id="file" type="file" accept=".layercad,.stl"></label><button id="save" type="button" disabled>Save project</button></div></details>
   <h1><img src="layercad.ico" width="36" height="36" alt="">LayerCAD</h1>
   <button id="project-parameters" type="button">Parameters</button>
@@ -39,6 +39,14 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 9 15H3Z"/></svg><span>Face</span>
     </button>
     <button id="mesh-select-all" type="button">Select All</button>
+  </div>
+  <div class="ribbon-row" role="group" aria-label="Mesh repair">
+    <button id="mesh-smooth" class="mesh-repair-tool" type="button" title="Hold to smooth the mesh">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 15 5-8 4 5 5-6 6 9M2 20c5 0 6-5 11-5s6 5 9 5"/></svg><span>Smooth</span>
+    </button>
+    <button id="mesh-fill-hole" class="mesh-repair-tool" type="button" aria-pressed="false" title="Fill an opening from its rim">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5-9 5zm0 0v8l9 5 9-5V8m-9 5v8M8 8h8m-4-2v4"/></svg><span>Fill Hole</span>
+    </button>
   </div>
   <form id="mesh-transform" class="ribbon-row">
     <label>Transform <select id="mesh-operation"><option>Move</option><option>Rotate</option><option>Scale</option></select></label>
@@ -413,7 +421,7 @@
       <button type="submit">Use Replacement</button></div>
   </form>
 </dialog>
-<script src="sketch.js?v=editor-39" defer></script><script src="mesh-edit.js?v=workspace-93" defer></script>
-<script src="viewer.js?v=workspace-94" defer></script>
+<script src="sketch.js?v=editor-39" defer></script><script src="mesh-edit.js?v=workspace-95" defer></script>
+<script src="viewer.js?v=workspace-95" defer></script>
 <script src="offline-register.js" defer></script>
 </html>
