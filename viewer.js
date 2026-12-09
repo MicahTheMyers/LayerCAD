@@ -1,6 +1,8 @@
 "use strict";
 
 const triangleLimit = 250000;
+const sceneTriangleLimit = 2_000_000;
+const sharedMeshVertices = new WeakSet();
 let geometryEngine;
 let booleanEngine;
 const sketchProfiles = part => [part?.Profile, ...(part?.AdditionalProfiles ?? [])].filter(Boolean);
@@ -73,7 +75,12 @@ function parseProject(project) {
     const drawingRanges = [];
     const extrude = typeof module === "undefined" ? extrudeProfile : require("./sketch.js").extrudeProfile;
     const makeShape = typeof module === "undefined" ? shapeProfile : require("./sketch.js").shapeProfile;
-    let skipped = 0;
+    let skipped = 0, generated = 0;
+    function reserveGenerated(count) {
+        generated += count;
+        if (generated > triangleLimit || triangles.length+count > sceneTriangleLimit)
+            throw new Error("The project exceeds the triangle limit for generated geometry.");
+    }
     for (const part of project.Parts) {
         starts.push([triangles.length, sketchTriangles.length]);
         const drawings = [];
@@ -103,8 +110,7 @@ function parseProject(project) {
             } else {
                 solid = extrude(outline, part.Height);
             }
-            if (triangles.length + solid.length > triangleLimit)
-                throw new Error("This project exceeds the viewer's triangle limit.");
+            reserveGenerated(solid.length);
             for (const triangle of solid)
                 triangles.push(triangle.map(([x,y,z]) => [x+part.X,y+part.Y,z+part.Z]));
             continue;
@@ -145,7 +151,7 @@ function parseProject(project) {
         if (part.Kind === "Extrusion" &&
             !part.Holes && !part.Threads && !part.Bevel && !part.BevelCuts && Array.isArray(part.Profile)) {
             const solid = extrude(part.Profile.map(({X,Y}) => [X,Y]), part.Height);
-            if (triangles.length + solid.length > triangleLimit) throw new Error("This project exceeds the viewer's triangle limit.");
+            reserveGenerated(solid.length);
             for (const triangle of solid)
                 triangles.push(triangle.map(point => modelPoint(part, point)));
             continue;
@@ -153,8 +159,7 @@ function parseProject(project) {
         if (!Array.isArray(part.Mesh?.Triangles)) {
             if (geometryEngine && part.Kind !== "Sketch") {
                 const mesh = JSON.parse(geometryEngine.buildPart(JSON.stringify(part)));
-                if (triangles.length + mesh.length > triangleLimit)
-                    throw new Error("This project exceeds the viewer's triangle limit.");
+                reserveGenerated(mesh.length);
                 for (const { A, B, C } of mesh)
                     triangles.push([A, B, C].map(({ X, Y, Z }) => [X, Y, Z]));
                 continue;
@@ -162,10 +167,19 @@ function parseProject(project) {
             skipped++;
             continue;
         }
-        for (const triangle of part.Mesh.Triangles) {
-            if (triangles.length >= triangleLimit) throw new Error("This project exceeds the viewer's triangle limit.");
-            triangles.push([triangle.A, triangle.B, triangle.C].map(point =>
-                [point.X + part.X, point.Y + part.Y, point.Z + part.Z]));
+        if (triangles.length+part.Mesh.Triangles.length > sceneTriangleLimit)
+            throw new Error(`The project exceeds the ${sceneTriangleLimit.toLocaleString()}-triangle mesh limit.`);
+        const shared = sharedMeshVertices.has(part.Mesh.Triangles) ? new WeakMap() : null;
+        function worldPoint(point) {
+            let world = shared?.get(point);
+            if (!world) {
+                world = [point.X+part.X,point.Y+part.Y,point.Z+part.Z];
+                shared?.set(point,world);
+            }
+            return world;
+        }
+        for (const { A,B,C } of part.Mesh.Triangles) {
+            triangles.push([worldPoint(A),worldPoint(B),worldPoint(C)]);
         }
     }
     const ranges = starts.map(([solid, sketch], i) => {
@@ -223,7 +237,7 @@ function startViewer() {
     }
     gl.useProgram(program);
     gl.enable(gl.DEPTH_TEST);
-    const buffer = gl.createBuffer();
+    let buffer = gl.createBuffer();
     const plateBuffer = gl.createBuffer();
     const previewBuffer = gl.createBuffer();
     const meshEditorBuffer = gl.createBuffer();
@@ -468,11 +482,13 @@ function startViewer() {
     }).catch(() => {
         status.textContent = "The advanced geometry engine could not load. Basic editing is available.";
     });
-    function meshBuffer(triangles, center, radius) {
-        const data = new Float32Array(triangles.length * 18);
+    function meshBuffer(triangles, center, radius, start = 0, end = triangles.length) {
+        const data = new Float32Array((end-start)*18);
         let offset = 0;
-        for (const [a,b,c] of triangles) {
-            const [x,y,z] = subtract(b,a), [u,v,w] = subtract(c,a);
+        for (let i = start; i < end; i++) {
+            const [a,b,c] = triangles[i];
+            const x = b[0]-a[0], y = b[1]-a[1], z = b[2]-a[2];
+            const u = c[0]-a[0], v = c[1]-a[1], w = c[2]-a[2];
             const normal = [y*w-z*v,z*u-x*w,x*v-y*u];
             const length = Math.hypot(...normal) || 1;
             for (const point of [a,b,c]) {
@@ -493,7 +509,7 @@ function startViewer() {
         return { min,max };
     }
     function upload(solids, sketches = [], ranges = [[0, solids.length]], drawings = []) {
-    const triangles = solids.concat(sketches);
+    const triangles = sketches.length ? solids.concat(sketches) : solids;
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     for (const triangle of triangles) for (const point of triangle) for (let i = 0; i < 3; i++) {
         if (!Number.isFinite(point[i])) throw new Error("The model contains invalid coordinates.");
@@ -502,11 +518,26 @@ function startViewer() {
     }
     const center = min.map((value, i) => (value + max[i]) / 2);
     const radius = Math.max(0.001, Math.hypot(...max.map((value, i) => value - center[i])));
-    const data = meshBuffer(triangles,center,radius);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-    if (gl.getError() !== gl.NO_ERROR) throw new Error("The model exceeds available graphics memory.");
-    vertexCount = data.length / 6;
+    const nextBuffer = gl.createBuffer(), batchSize = 32768, bytesPerFace = 18*Float32Array.BYTES_PER_ELEMENT;
+    if (!nextBuffer) throw new Error("The model exceeds available graphics memory.");
+    gl.bindBuffer(gl.ARRAY_BUFFER,nextBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,triangles.length*bytesPerFace,gl.STATIC_DRAW);
+    if (gl.getError() === gl.NO_ERROR) {
+        for (let start = 0; start < triangles.length; start += batchSize) {
+            const end = Math.min(start+batchSize,triangles.length);
+            gl.bufferSubData(gl.ARRAY_BUFFER,start*bytesPerFace,meshBuffer(triangles,center,radius,start,end));
+        }
+    } else {
+        gl.deleteBuffer(nextBuffer);
+        throw new Error("The model exceeds available graphics memory.");
+    }
+    if (gl.getError() !== gl.NO_ERROR) {
+        gl.deleteBuffer(nextBuffer);
+        throw new Error("The model exceeds available graphics memory.");
+    }
+    gl.deleteBuffer(buffer);
+    buffer = nextBuffer;
+    vertexCount = triangles.length*3;
         sceneTriangles = triangles;
         objectVolumes.clear();
         measurementGeometry = null;
@@ -1808,7 +1839,7 @@ function startViewer() {
                 try {
                     const ids = new Set([...(meshDraft?.ids ?? []),rim]);
                     const { caps,holes,rimEdges } = fillEditableMeshHoles(meshTopology,ids,extrudeProfile);
-                    if (caps.length+model.length > triangleLimit) throw new Error("The patch exceeds the project’s triangle limit.");
+                    if (caps.length+model.length > sceneTriangleLimit) throw new Error("The patch exceeds the project’s triangle limit.");
                     setMeshDraft({ vertices:meshTopology.vertices,operation:"Fill Hole",values:[],ids,caps,rimEdges });
                     status.textContent = `Previewing ${holes} filled ${holes === 1 ? "opening" : "openings"}. Click Apply.`;
                 } catch (error) { status.textContent = error.message; }
@@ -1942,12 +1973,19 @@ function startViewer() {
         return { Kind: "Mesh", Name: name, X: 0, Y: 0, Z: 0, Width: 0, Depth: 0, Height: 0,
             Mesh: { Triangles: triangles } };
     }
-    function transformMesh(mesh, transform, reverse = false) {
+    function transformMesh(mesh, transform, reverse = false, shareVertices = false) {
+        const shared = shareVertices ? new WeakMap() : null;
         const point = vertex => {
+            const previous = shared?.get(vertex);
+            if (previous) return previous;
             const [X,Y,Z] = transform(vertex);
-            return { X,Y,Z };
+            const result = { X,Y,Z };
+            shared?.set(vertex,result);
+            return result;
         };
-        return mesh.map(([a,b,c]) => ({ A: point(a), B: point(reverse ? c : b), C: point(reverse ? b : c) }));
+        const triangles = mesh.map(([a,b,c]) => ({ A: point(a), B: point(reverse ? c : b), C: point(reverse ? b : c) }));
+        if (shared) sharedMeshVertices.add(triangles);
+        return triangles;
     }
     const meshVectors = triangles => triangles.map(({ A, B, C }) => [A, B, C].map(({ X,Y,Z }) => [X,Y,Z]));
     function sweepSketchReference(part,index) {
@@ -9393,10 +9431,11 @@ function startViewer() {
     byId("export-selected").onclick = () => {
         const part = project.Parts[selected];
         if (!part || part.Hidden || part.Kind === "Sketch") return;
-        const triangles = solidMesh(part);
-        const bounds = meshBounds(triangles);
+        const [start,end] = partRanges[selected];
+        if (end <= start) return;
+        const bounds = partBounds[selected];
         const origin = [(bounds.min[0]+bounds.max[0])/2,(bounds.min[1]+bounds.max[1])/2,bounds.min[2]];
-        download(new Blob([binaryStl(triangles.map(triangle => triangle.map(point => subtract(point,origin))))],
+        download(new Blob([binaryStl(sceneTriangles,origin,start,end)],
             { type:"model/stl" }), (part.Name || "LayerCAD-part").replace(/[<>:"/\\|?*]/g,"_") + ".stl");
     };
     byId("drop-to-bed").onclick = () => {
@@ -9525,7 +9564,7 @@ function startViewer() {
         const sequence = ++loadSequence;
         try {
             const name = file.name.toLowerCase(), projectFile = name.endsWith(".layercad");
-            const sizeLimit = projectFile ? 64 : 256;
+            const sizeLimit = projectFile ? 512 : 256;
             if (file.size > sizeLimit * 1024 * 1024) throw new Error(`Choose a file up to ${sizeLimit} MB.`);
             let opened, result;
             if (projectFile) {
@@ -9534,7 +9573,7 @@ function startViewer() {
                 result = parseProject(opened);
             } else {
                 const bytes = await file.arrayBuffer();
-                const glb = name.endsWith(".glb") ? parseGlb(bytes,triangleLimit) : null;
+                const glb = name.endsWith(".glb") ? parseGlb(bytes,sceneTriangleLimit) : null;
                 const meshes = glb?.meshes ?? [{ triangles:parseStl(bytes).triangles }];
                 const triangles = [], ranges = [];
                 const Parts = meshes.map((mesh,i) => {
@@ -9542,7 +9581,7 @@ function startViewer() {
                     for (const face of mesh.triangles) triangles.push(face);
                     ranges.push([start,triangles.length]);
                     const label = mesh.name || (meshes.length === 1 ? file.name : `${file.name} · ${i+1}`);
-                    return meshBody(label,transformMesh(mesh.triangles,point => point));
+                    return meshBody(label,transformMesh(mesh.triangles,point => point,false,!!glb));
                 });
                 if (!triangles.length) throw new Error("This file has no triangles.");
                 opened = { ...emptyProject(),Parts };
