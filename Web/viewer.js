@@ -9524,20 +9524,33 @@ function startViewer() {
         event.target.value = "";
         const sequence = ++loadSequence;
         try {
-            const projectFile = file.name.toLowerCase().endsWith(".layercad");
+            const name = file.name.toLowerCase(), projectFile = name.endsWith(".layercad");
             const sizeLimit = projectFile ? 64 : 256;
             if (file.size > sizeLimit * 1024 * 1024) throw new Error(`Choose a file up to ${sizeLimit} MB.`);
-            const opened = projectFile ? JSON.parse(await file.text()) : null;
-            if (projectFile) await Promise.all([engineReady,booleanReady]);
-            const result = projectFile ? parseProject(opened) : parseStl(await file.arrayBuffer());
+            let opened, result;
+            if (projectFile) {
+                opened = JSON.parse(await file.text());
+                await Promise.all([engineReady,booleanReady]);
+                result = parseProject(opened);
+            } else {
+                const bytes = await file.arrayBuffer();
+                const glb = name.endsWith(".glb") ? parseGlb(bytes,triangleLimit) : null;
+                const meshes = glb?.meshes ?? [{ triangles:parseStl(bytes).triangles }];
+                const triangles = [], ranges = [];
+                const Parts = meshes.map((mesh,i) => {
+                    const start = triangles.length;
+                    for (const face of mesh.triangles) triangles.push(face);
+                    ranges.push([start,triangles.length]);
+                    const label = mesh.name || (meshes.length === 1 ? file.name : `${file.name} · ${i+1}`);
+                    return meshBody(label,transformMesh(mesh.triangles,point => point));
+                });
+                if (!triangles.length) throw new Error("This file has no triangles.");
+                opened = { ...emptyProject(),Parts };
+                result = { triangles,ranges,skipped:glb?.skipped,posed:glb?.posed };
+            }
             if (sequence !== loadSequence) return;
-            if (!projectFile && !result.triangles.length) throw new Error("This file has no triangles.");
             upload(result.triangles, result.sketchTriangles, result.ranges, result.drawings);
-            project = opened ?? { ...emptyProject(), Parts: [{ Kind: "Mesh", Name: file.name, Width: 0, Depth: 0, Height: 0, X: 0, Y: 0, Z: 0,
-                Mesh: { Triangles: result.triangles.map(([a,b,c]) => {
-                    const point = ([X,Y,Z]) => ({X,Y,Z});
-                    return { A: point(a), B: point(b), C: point(c) };
-                }) } }] };
+            project = opened;
             project = { ...project,Parts:assignFeatureIds(project.Parts,crypto.randomUUID()) };
             const history = project.FeatureHistory;
             if (history && (history.Schema !== 1 || !Array.isArray(history.Base) || !Array.isArray(history.Steps)))
@@ -9549,7 +9562,8 @@ function startViewer() {
             pickingFace = false;
             showSketch(false);
             status.textContent = `${file.name} · ${result.triangles.length.toLocaleString()} triangles · Drag to orbit · Pinch or scroll to zoom` +
-                (result.skipped ? ` · ${result.skipped} visible non-mesh items omitted` : "");
+                (result.skipped ? ` · ${result.skipped} non-triangle items omitted` : "") +
+                (result.posed ? " · Imported base mesh geometry" : "");
             fit();
         } catch (error) {
             if (sequence === loadSequence) status.textContent = error.message;
