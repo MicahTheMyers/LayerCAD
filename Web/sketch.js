@@ -162,16 +162,22 @@ function extrudeProfile(profile, height) {
     return triangles;
 }
 
-function binaryStl(triangles) {
-    const bytes=new ArrayBuffer(84+50*triangles.length);
-    const view=new DataView(bytes);
-    view.setUint32(80,triangles.length,true);
-    triangles.forEach(([a,b,c],i)=>{
-        const [x,y,z]=b.map((value,j)=>value-a[j]), [u,v,w]=c.map((value,j)=>value-a[j]);
-        const normal=[y*w-z*v,z*u-x*w,x*v-y*u];
-        const length=Math.hypot(...normal)||1;
-        [...normal.map(value=>value/length),...a,...b,...c].forEach((value,j)=>view.setFloat32(84+i*50+j*4,value,true));
-    });
+function binaryStl(triangles,origin = [0,0,0],start = 0,end = triangles.length) {
+    const bytes = new ArrayBuffer(84+50*(end-start)), view = new DataView(bytes);
+    view.setUint32(80,end-start,true);
+    for (let i = start, offset = 84; i < end; i++, offset += 50) {
+        const [a,b,c] = triangles[i];
+        const x = b[0]-a[0], y = b[1]-a[1], z = b[2]-a[2];
+        const u = c[0]-a[0], v = c[1]-a[1], w = c[2]-a[2];
+        const normal = [y*w-z*v,z*u-x*w,x*v-y*u];
+        const length = Math.hypot(...normal) || 1;
+        for (let axis = 0; axis < 3; axis++) {
+            view.setFloat32(offset+axis*4,normal[axis]/length,true);
+            view.setFloat32(offset+12+axis*4,a[axis]-origin[axis],true);
+            view.setFloat32(offset+24+axis*4,b[axis]-origin[axis],true);
+            view.setFloat32(offset+36+axis*4,c[axis]-origin[axis],true);
+        }
+    }
     return bytes;
 }
 

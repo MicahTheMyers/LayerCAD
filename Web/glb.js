@@ -150,8 +150,10 @@ function parseGlb(buffer,triangleLimit) {
             const indices = primitive.indices === undefined ? null : access(primitive.indices,"SCALAR");
             const count = indices?.count ?? position.count;
             if (count < 3 || mode === 4 && count%3) throw new Error("The GLB has incomplete triangles.");
-            total += mode === 4 ? count/3 : count-2;
-            if (total > triangleLimit) throw new Error("This GLB exceeds the viewer’s triangle limit.");
+            function limitError() {
+                return new Error(`This GLB exceeds the ${triangleLimit.toLocaleString()}-triangle import limit.`);
+            }
+            if (!indices && mode === 4 && total+count/3 > triangleLimit) throw limitError();
             const weights = node.weights ?? source.weights ?? [];
             const targets = (primitive.targets ?? []).flatMap((target,i) => weights[i] && target.POSITION !== undefined ?
                 [[access(target.POSITION,"VEC3"),weights[i]]] : []);
@@ -172,6 +174,7 @@ function parseGlb(buffer,triangleLimit) {
             for (let i = 2; i < count; i += mode === 4 ? 3 : 1) {
                 const a = point(mode === 6 ? 0 : i-2), b = point(i-1), c = point(i);
                 if (a === b || a === c || b === c) continue;
+                if (++total > triangleLimit) throw limitError();
                 triangles.push(reverse !== (mode === 5 && i%2 === 1) ? [a,c,b] : [a,b,c]);
             }
         }
